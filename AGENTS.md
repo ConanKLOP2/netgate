@@ -21,5 +21,10 @@ See `docs/BRIEF.md` (goal, milestones), `docs/DESIGN.md`, `docs/DECISIONS.md` (l
 - Every new behaviour is an option with a safe default.
 
 ## Git
-Branch + PR per group, no stacked PRs, merge when CI is green on the exact head. No GitHub repo yet: propose a name and
-ask before creating or pushing anything.
+Branch + PR per group, no stacked PRs.
+- **Auto merge (the user's standing rule, 2026-11-28):** the lead session merges every PR it opens, including docs-only
+  ones, by itself once CI is green on the exact head sha (`gh pr merge --match-head-commit <sha>`). Never end a turn
+  asking "merge now?". Never merge with red or pending CI.
+- **Auto fix (same rule):** when CI fails, a merge conflict appears or a review comment arrives on a PR we opened, fix it
+  on the same branch without asking (merge `origin/master` into the branch, never rebase or force-push), push, and re-check CI.
+- Repo: https://github.com/ConanKLOP2/netgate (public, default branch `master`). Do not publish secrets or personal data.
