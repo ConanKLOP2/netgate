@@ -1,0 +1,10 @@
+[package]
+name = "netgate-wfp"
+description = "Thin unsafe layer over the Windows Filtering Platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "netgate-core"
+description = "Rule model, validation and atomic JSON config (no Windows dependency)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
