@@ -32,3 +32,12 @@ Limits: only block rules exist in the service, so "Ứng dụng mới" lists app
 gate connections; the log holds at most 2000 rows; the UI needs the same elevation as the CLI to open the pipe; it was
 built and unit tested but never run against the real service in this session.
 Reverse: delete `crates/ui`; `core::client` stays useful for the CLI.
+
+## D5 (2026-11-28): M5 install and autostart
+What: PowerShell `scripts/install.ps1` and `uninstall.ps1` (both `-WhatIf`-capable, refuse without elevation). Autostart is a
+scheduled task running `netgate-service.exe run` at boot as SYSTEM, opt-in (`-Autostart`), not a Windows service.
+Why: the service is an ordinary console-style process; a scheduled task needs no SCM entry point code, is easy to remove
+and keeps the "new behaviour is an option with a safe default" rule. Uninstall deletes only a folder named `netgate`,
+stops only processes running from it, and keeps the rules unless `-RemoveConfig`.
+Fixes D3's open point: the config folder is now SYSTEM/Administrators only.
+Not done: signed installer, PATH entry, SCM service. Reverse: delete `scripts/`, run uninstall first.
