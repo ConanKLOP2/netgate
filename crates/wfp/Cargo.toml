@@ -8,3 +8,7 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+netgate-core = { version = "0.0.1", path = "../core" }
+windows = { version = "0.62.2", features = ["Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Foundation", "Win32_System_Rpc", "Win32_Security", "Win32_System_Threading"] }
