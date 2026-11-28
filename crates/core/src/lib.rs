@@ -1,5 +1,6 @@
 //! Rule model, validation and atomic config. No Windows dependency, fully unit-testable.
 
+pub mod client;
 pub mod config;
 pub mod events;
 pub mod path;

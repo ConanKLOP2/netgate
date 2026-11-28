@@ -19,3 +19,16 @@ Known gaps: a dynamic session means filters vanish when the service stops (safe,
 persistent filters); the `%ProgramData%\netgate` folder uses inherited ACLs, M5's installer must tighten it to
 SYSTEM/Administrators; the expiry timer checks every 5 s.
 Reverse: delete `crates/service`, `crates/cli` and `core::proto`; `core` model and `wfp` stay valid.
+
+## D4 (2026-11-28): M4 desktop UI with egui/eframe, no tray yet
+What: `crates/ui` (`netgate-ui`) is an egui/eframe app. Pure logic (seen-app aggregation, log filter, bounded log buffer,
+remaining-time and row formatting, rule building) lives in `model.rs` without egui types and is unit tested; drawing is thin.
+All pipe calls run on one worker thread (std::thread + mpsc): `Events{after}` about every second, `List` every 3 s; the
+UI thread never touches the pipe. The pipe client moved to `netgate_core::client::call` (std only), shared with the CLI.
+Why egui: one pure-Rust dependency tree, no WebView or extra toolchain, immediate mode fits polled state.
+Skipped on purpose: tray icon (`tray-icon` needs its own menu-event pump next to winit and a hide-to-tray window policy;
+fragile on Windows and not worth the risk now), local time (log shows UTC), persisting UI settings.
+Limits: only block rules exist in the service, so "Ứng dụng mới" lists apps seen in events that have no rule, it does not
+gate connections; the log holds at most 2000 rows; the UI needs the same elevation as the CLI to open the pipe; it was
+built and unit tested but never run against the real service in this session.
+Reverse: delete `crates/ui`; `core::client` stays useful for the CLI.

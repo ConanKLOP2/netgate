@@ -1,0 +1,136 @@
+//! Background thread that owns all pipe calls so the UI thread never blocks on them.
+
+use netgate_core::client::call;
+use netgate_core::proto::{Request, Response};
+use netgate_core::{LoggedEvent, Mode, Rule};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+const EVENTS_EVERY: Duration = Duration::from_secs(1);
+const LIST_EVERY: Duration = Duration::from_secs(3);
+
+/// What the UI asks for (besides the automatic polling).
+pub enum Cmd {
+    Panic,
+    Add(Rule),
+    Remove(u64),
+}
+
+/// What the worker reports back.
+pub enum Msg {
+    /// Pipe reachable or not (`Err` carries the friendly reason).
+    Link(Result<(), String>),
+    State {
+        mode: Mode,
+        rules: Vec<Rule>,
+    },
+    Events(Vec<LoggedEvent>),
+    /// The service restarted or we reconnected: sequence numbers start over, drop the old log.
+    LogReset,
+    /// Result of a user command; `Err` is the service (or pipe) message to show.
+    Done(Result<String, String>),
+}
+
+pub struct Worker {
+    pub tx: Sender<Cmd>,
+    pub rx: Receiver<Msg>,
+}
+
+/// Starts the worker. `wake` is called after each message so the UI repaints.
+pub fn spawn(wake: impl Fn() + Send + 'static) -> Worker {
+    let (tx, cmd_rx) = channel::<Cmd>();
+    let (msg_tx, rx) = channel::<Msg>();
+    std::thread::spawn(move || run(cmd_rx, msg_tx, wake));
+    Worker { tx, rx }
+}
+
+fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
+    let send = |m: Msg| {
+        let ok = out.send(m).is_ok();
+        wake();
+        ok
+    };
+    let mut last_seq = 0u64;
+    let mut connected = false;
+    let mut next_events = Instant::now();
+    let mut next_list = Instant::now();
+    loop {
+        let wait = next_events
+            .min(next_list)
+            .saturating_duration_since(Instant::now());
+        match cmds.recv_timeout(wait) {
+            Ok(cmd) => {
+                let req = match cmd {
+                    Cmd::Panic => Request::Panic,
+                    Cmd::Add(rule) => Request::Add { rule },
+                    Cmd::Remove(id) => Request::Remove { id },
+                };
+                let res = match call(&req) {
+                    Ok(Response::Ok { message }) => Ok(message),
+                    Ok(Response::Error { message }) => Err(message),
+                    Ok(_) => Err("phản hồi không mong đợi từ dịch vụ".to_string()),
+                    Err(e) => Err(e),
+                };
+                if !send(Msg::Done(res)) {
+                    return;
+                }
+                // Refresh the rule table right away after a change.
+                next_list = Instant::now();
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let now = Instant::now();
+        if now >= next_list {
+            next_list = now + LIST_EVERY;
+            match call(&Request::List) {
+                Ok(Response::State { mode, rules }) => {
+                    if !connected {
+                        connected = true;
+                        last_seq = 0;
+                        if !send(Msg::LogReset) {
+                            return;
+                        }
+                    }
+                    if !send(Msg::Link(Ok(()))) || !send(Msg::State { mode, rules }) {
+                        return;
+                    }
+                }
+                Ok(Response::Error { message }) => {
+                    if !send(Msg::Link(Err(message))) {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    connected = false;
+                    if !send(Msg::Link(Err(e))) {
+                        return;
+                    }
+                }
+            }
+        }
+        if connected && now >= next_events {
+            next_events = now + EVENTS_EVERY;
+            match call(&Request::Events { after: last_seq }) {
+                Ok(Response::Events { events }) => {
+                    if let Some(m) = events.iter().map(|e| e.seq).max() {
+                        last_seq = last_seq.max(m);
+                    }
+                    if !events.is_empty() && !send(Msg::Events(events)) {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    connected = false;
+                    if !send(Msg::Link(Err(e))) {
+                        return;
+                    }
+                }
+            }
+        } else if !connected {
+            next_events = now + EVENTS_EVERY;
+        }
+    }
+}

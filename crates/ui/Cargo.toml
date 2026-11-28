@@ -1,0 +1,18 @@
+[package]
+name = "netgate-ui"
+description = "netgate desktop UI (egui)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "netgate-ui"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+eframe = "0.37.0"
+netgate-core = { version = "0.0.1", path = "../core" }
