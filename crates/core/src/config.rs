@@ -1,0 +1,234 @@
+//! Config with atomic JSON persistence.
+
+use crate::rule::{Rule, RuleError};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+pub const CONFIG_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Everything allowed except blocked apps. Safe default: never cuts the machine off.
+    BlockList,
+    /// Everything blocked except allowed apps. Enabling it needs explicit confirmation upstream.
+    AllowList,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Config {
+    pub version: u32,
+    pub mode: Mode,
+    pub next_id: u64,
+    pub rules: Vec<Rule>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            mode: Mode::BlockList,
+            next_id: 1,
+            rules: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Io(std::io::Error),
+    Parse(serde_json::Error),
+    Version(u32),
+    Rule(u64, RuleError),
+    DuplicateId(u64),
+    NotFound(u64),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "config io: {e}"),
+            Self::Parse(e) => write!(f, "config parse: {e}"),
+            Self::Version(v) => write!(f, "unsupported config version {v}"),
+            Self::Rule(id, e) => write!(f, "rule {id}: {e}"),
+            Self::DuplicateId(id) => write!(f, "duplicate rule id {id}"),
+            Self::NotFound(id) => write!(f, "no rule with id {id}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl Config {
+    /// Validate and add a rule; the id is assigned here. Returns the new id.
+    pub fn add(&mut self, mut rule: Rule) -> Result<u64, ConfigError> {
+        let id = self.next_id;
+        rule.id = id;
+        rule.validate().map_err(|e| ConfigError::Rule(id, e))?;
+        self.next_id = id.checked_add(1).ok_or(ConfigError::DuplicateId(id))?;
+        self.rules.push(rule);
+        Ok(id)
+    }
+
+    pub fn remove(&mut self, id: u64) -> Result<Rule, ConfigError> {
+        let i = self
+            .rules
+            .iter()
+            .position(|r| r.id == id)
+            .ok_or(ConfigError::NotFound(id))?;
+        Ok(self.rules.remove(i))
+    }
+
+    /// Drop expired rules, return how many were removed.
+    pub fn purge_expired(&mut self, now: u64) -> usize {
+        let before = self.rules.len();
+        self.rules.retain(|r| !r.is_expired(now));
+        before - self.rules.len()
+    }
+
+    /// Check version, ids and every rule. Rules are normalised in place.
+    pub fn validate(&mut self) -> Result<(), ConfigError> {
+        if self.version != CONFIG_VERSION {
+            return Err(ConfigError::Version(self.version));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for r in &mut self.rules {
+            if !seen.insert(r.id) {
+                return Err(ConfigError::DuplicateId(r.id));
+            }
+            let id = r.id;
+            r.validate().map_err(|e| ConfigError::Rule(id, e))?;
+        }
+        let max = self.rules.iter().map(|r| r.id).max().unwrap_or(0);
+        if self.next_id <= max {
+            self.next_id = max.checked_add(1).ok_or(ConfigError::DuplicateId(max))?;
+        }
+        Ok(())
+    }
+
+    /// A missing file yields the safe default config.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = match fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(ConfigError::Io(e)),
+        };
+        let mut cfg: Config = serde_json::from_str(&text).map_err(ConfigError::Parse)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Write to a temp file in the same directory, flush to disk, then rename over the target.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        let json = serde_json::to_string_pretty(self).map_err(ConfigError::Parse)?;
+        let tmp = path.with_extension("json.tmp");
+        let write = || -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            fs::rename(&tmp, path)
+        };
+        write().map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            ConfigError::Io(e)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rule::{AppId, Direction, RuleAction, Scope};
+
+    fn r(app: AppId) -> Rule {
+        Rule {
+            id: 0,
+            app,
+            direction: Direction::Both,
+            action: RuleAction::Allow,
+            scope: Scope::default(),
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn default_is_safe_blocklist() {
+        assert_eq!(Config::default().mode, Mode::BlockList);
+    }
+
+    #[test]
+    fn add_remove_purge() {
+        let mut c = Config::default();
+        let a = c.add(r(AppId::Exe("C:\\a.exe".into()))).unwrap();
+        let mut t = r(AppId::Service("svc".into()));
+        t.expires_at = Some(50);
+        let b = c.add(t).unwrap();
+        assert_eq!((a, b), (1, 2));
+        assert!(c.add(r(AppId::Exe("bad".into()))).is_err());
+        assert_eq!(c.next_id, 3, "failed add must not burn an id");
+        assert_eq!(c.purge_expired(50), 1);
+        assert!(matches!(c.remove(b), Err(ConfigError::NotFound(2))));
+        assert_eq!(c.remove(a).unwrap().id, 1);
+    }
+
+    #[test]
+    fn save_load_roundtrip_and_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("netgate.json");
+        assert_eq!(Config::load(&p).unwrap(), Config::default());
+        let mut c = Config::default();
+        c.add(r(AppId::Exe("C:\\a.exe".into()))).unwrap();
+        c.save(&p).unwrap();
+        assert!(!p.with_extension("json.tmp").exists());
+        assert_eq!(Config::load(&p).unwrap(), c);
+    }
+
+    #[test]
+    fn load_rejects_corrupt_and_hostile() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.json");
+        fs::write(&p, "{ not json").unwrap();
+        assert!(matches!(Config::load(&p), Err(ConfigError::Parse(_))));
+
+        let c = Config {
+            version: 99,
+            ..Config::default()
+        };
+        c.save(&p).unwrap();
+        assert!(matches!(Config::load(&p), Err(ConfigError::Version(99))));
+
+        let mut c = Config::default();
+        c.rules.push(Rule {
+            id: 1,
+            ..r(AppId::Exe("C:\\..\\a.exe".into()))
+        });
+        c.save(&p).unwrap();
+        assert!(matches!(Config::load(&p), Err(ConfigError::Rule(1, _))));
+
+        let mut c = Config::default();
+        let dup = Rule {
+            id: 1,
+            ..r(AppId::Service("s".into()))
+        };
+        c.rules.push(dup.clone());
+        c.rules.push(dup);
+        c.save(&p).unwrap();
+        assert!(matches!(Config::load(&p), Err(ConfigError::DuplicateId(1))));
+    }
+
+    #[test]
+    fn load_repairs_stale_next_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.json");
+        let mut c = Config::default();
+        c.rules.push(Rule {
+            id: 7,
+            ..r(AppId::Service("s".into()))
+        });
+        c.save(&p).unwrap();
+        assert_eq!(Config::load(&p).unwrap().next_id, 8);
+    }
+}
