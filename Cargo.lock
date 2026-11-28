@@ -1917,6 +1917,7 @@ version = "0.0.1"
 dependencies = [
  "eframe",
  "netgate-core",
+ "windows",
 ]
 
 [[package]]

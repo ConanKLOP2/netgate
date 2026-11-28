@@ -16,6 +16,32 @@ fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Current local UTC offset in seconds (daylight saving included); 0 (UTC) if unknown.
+#[cfg(windows)]
+fn local_utc_offset_secs() -> i64 {
+    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    let mut tz = TIME_ZONE_INFORMATION::default();
+    // SAFETY: `tz` is a valid, writable TIME_ZONE_INFORMATION that outlives the call.
+    let id = unsafe { GetTimeZoneInformation(&mut tz) };
+    // Return codes of GetTimeZoneInformation (not exported as constants by the windows crate here).
+    let extra = match id {
+        // TIME_ZONE_ID_DAYLIGHT
+        2 => tz.DaylightBias,
+        // TIME_ZONE_ID_STANDARD
+        1 => tz.StandardBias,
+        // TIME_ZONE_ID_UNKNOWN: zone without daylight saving, only the base bias applies.
+        0 => 0,
+        // TIME_ZONE_ID_INVALID (0xFFFFFFFF): do not trust the buffer.
+        _ => return 0,
+    };
+    model::offset_from_bias(tz.Bias, extra)
+}
+
+#[cfg(not(windows))]
+fn local_utc_offset_secs() -> i64 {
+    0
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Rules,
@@ -77,9 +103,10 @@ impl App {
                     self.rules = rules;
                 }
                 Msg::Events(events) => {
+                    let offset = local_utc_offset_secs();
                     for e in &events {
                         self.seen.record(e);
-                        self.log.push(model::event_to_row(e));
+                        self.log.push(model::event_to_row(e, offset));
                     }
                 }
                 Msg::LogReset => {
@@ -231,7 +258,7 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Grid::new("log").striped(true).show(ui, |ui| {
-                    for h in ["Giờ (UTC)", "Loại", "Ứng dụng", "Giao thức", "Địa chỉ đích"]
+                    for h in ["Giờ", "Loại", "Ứng dụng", "Giao thức", "Địa chỉ đích"]
                     {
                         ui.strong(h);
                     }
