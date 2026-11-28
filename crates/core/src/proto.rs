@@ -1,0 +1,392 @@
+//! IPC protocol (one JSON object per line over the local named pipe) and the pure controller that
+//! applies requests to the config through an [`Enforcer`]. No Windows dependency.
+
+use crate::config::{Config, ConfigError, Mode};
+use crate::rule::{AppId, Rule, RuleAction, Scope};
+use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead};
+
+pub const PIPE_NAME: &str = r"\\.\pipe\netgate";
+/// Longest accepted message line. Untrusted input: reading never allocates more than this.
+pub const MAX_LINE: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Request {
+    Status,
+    List,
+    Add { rule: Rule },
+    Remove { id: u64 },
+    SetMode { mode: Mode },
+    Panic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Response {
+    Ok { message: String },
+    State { mode: Mode, rules: Vec<Rule> },
+    Error { message: String },
+}
+
+impl Response {
+    fn err(m: impl Into<String>) -> Self {
+        Self::Error { message: m.into() }
+    }
+    fn ok(m: impl Into<String>) -> Self {
+        Self::Ok { message: m.into() }
+    }
+}
+
+/// Reads one line of at most [`MAX_LINE`] bytes (without the newline). `Ok(None)` on clean EOF.
+pub fn read_line_limited(r: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let chunk = r.fill_buf()?;
+        if chunk.is_empty() {
+            return if buf.is_empty() {
+                Ok(None)
+            } else {
+                String::from_utf8(buf)
+                    .map(Some)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not utf-8"))
+            };
+        }
+        let (take, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => (i, true),
+            None => (chunk.len(), false),
+        };
+        if buf.len().saturating_add(take) > MAX_LINE {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+        }
+        buf.extend_from_slice(&chunk[..take]);
+        r.consume(if done { take + 1 } else { take });
+        if done {
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not utf-8"));
+        }
+    }
+}
+
+/// Applies rules to the real system. The service implements it with WFP; tests use a fake.
+pub trait Enforcer {
+    fn block(&mut self, rule: &Rule) -> Result<(), String>;
+    fn unblock(&mut self, rule_id: u64) -> Result<(), String>;
+    /// Remove everything we own; returns how many filters went away.
+    fn panic(&mut self) -> Result<usize, String>;
+}
+
+pub struct Controller<E: Enforcer> {
+    pub cfg: Config,
+    pub enforcer: E,
+}
+
+/// What this version can actually enforce. Everything else is refused, never silently stored.
+fn unsupported(rule: &Rule) -> Option<&'static str> {
+    if rule.action != RuleAction::Block {
+        return Some("allow rules need allow-list mode, not supported yet");
+    }
+    if !matches!(rule.app, AppId::Exe(_)) {
+        return Some("only exe rules are enforced for now");
+    }
+    if rule.scope != Scope::default() {
+        return Some("protocol, port and address scopes are not enforced yet");
+    }
+    None
+}
+
+impl<E: Enforcer> Controller<E> {
+    pub fn new(cfg: Config, enforcer: E) -> Self {
+        Self { cfg, enforcer }
+    }
+
+    /// Apply the stored rules after a start. Returns one warning per rule that failed.
+    pub fn startup(&mut self, now: u64) -> Vec<String> {
+        self.cfg.purge_expired(now);
+        let mut warnings = Vec::new();
+        for r in &self.cfg.rules {
+            if let Some(why) = unsupported(r) {
+                warnings.push(format!("rule {} skipped: {why}", r.id));
+            } else if let Err(e) = self.enforcer.block(r) {
+                warnings.push(format!("rule {} not applied: {e}", r.id));
+            }
+        }
+        warnings
+    }
+
+    /// Remove expired rules (and their filters). Returns true when the config changed.
+    pub fn tick(&mut self, now: u64) -> bool {
+        let expired: Vec<u64> = self
+            .cfg
+            .rules
+            .iter()
+            .filter(|r| r.is_expired(now))
+            .map(|r| r.id)
+            .collect();
+        for id in &expired {
+            let _ = self.enforcer.unblock(*id);
+        }
+        self.cfg.purge_expired(now) > 0
+    }
+
+    /// Returns the response and whether the config must be saved.
+    pub fn handle(&mut self, req: Request, now: u64) -> (Response, bool) {
+        let mut changed = self.tick(now);
+        let resp = match req {
+            Request::Status => Response::ok(format!(
+                "mode {:?}, {} rule(s)",
+                self.cfg.mode,
+                self.cfg.rules.len()
+            )),
+            Request::List => Response::State {
+                mode: self.cfg.mode,
+                rules: self.cfg.rules.clone(),
+            },
+            Request::Add { rule } => {
+                if let Some(why) = unsupported(&rule) {
+                    return (Response::err(why), changed);
+                }
+                match self.cfg.add(rule) {
+                    Err(e) => Response::err(e.to_string()),
+                    Ok(id) => {
+                        let applied = self
+                            .cfg
+                            .rules
+                            .last()
+                            .map_or(Err("rule vanished".to_string()), |r| {
+                                self.enforcer.block(r)
+                            });
+                        match applied {
+                            Ok(()) => {
+                                changed = true;
+                                Response::ok(format!("rule {id} added"))
+                            }
+                            Err(e) => {
+                                let _ = self.cfg.remove(id);
+                                Response::err(format!("could not apply: {e}"))
+                            }
+                        }
+                    }
+                }
+            }
+            Request::Remove { id } => match self.cfg.remove(id) {
+                Err(ConfigError::NotFound(_)) => Response::err(format!("no rule with id {id}")),
+                Err(e) => Response::err(e.to_string()),
+                Ok(_) => {
+                    changed = true;
+                    match self.enforcer.unblock(id) {
+                        Ok(()) => Response::ok(format!("rule {id} removed")),
+                        Err(e) => Response::err(format!("rule {id} removed from config, filter: {e}")),
+                    }
+                }
+            },
+            Request::SetMode { mode: Mode::BlockList } => {
+                if self.cfg.mode != Mode::BlockList {
+                    self.cfg.mode = Mode::BlockList;
+                    changed = true;
+                }
+                Response::ok("mode block_list")
+            }
+            Request::SetMode { mode: Mode::AllowList } => Response::err(
+                "allow-list mode is not supported yet (needs fixed DHCP/DNS/loopback permits first)",
+            ),
+            Request::Panic => match self.enforcer.panic() {
+                Ok(n) => {
+                    self.cfg.rules.clear();
+                    changed = true;
+                    Response::ok(format!("panic: {n} filter(s) removed, all rules cleared"))
+                }
+                Err(e) => Response::err(format!("panic failed: {e}")),
+            },
+        };
+        (resp, changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rule::{Direction, Protocol};
+    use std::collections::BTreeSet;
+    use std::io::Cursor;
+
+    #[derive(Default)]
+    struct Fake {
+        live: BTreeSet<u64>,
+        fail_block: bool,
+    }
+    impl Enforcer for Fake {
+        fn block(&mut self, r: &Rule) -> Result<(), String> {
+            if self.fail_block {
+                return Err("boom".into());
+            }
+            self.live.insert(r.id);
+            Ok(())
+        }
+        fn unblock(&mut self, id: u64) -> Result<(), String> {
+            self.live.remove(&id);
+            Ok(())
+        }
+        fn panic(&mut self) -> Result<usize, String> {
+            let n = self.live.len();
+            self.live.clear();
+            Ok(n)
+        }
+    }
+
+    fn exe_rule(p: &str) -> Rule {
+        Rule {
+            id: 0,
+            app: AppId::Exe(p.into()),
+            direction: Direction::Outbound,
+            action: RuleAction::Block,
+            scope: Scope::default(),
+            expires_at: None,
+        }
+    }
+
+    fn ctl() -> Controller<Fake> {
+        Controller::new(Config::default(), Fake::default())
+    }
+
+    #[test]
+    fn add_list_remove() {
+        let mut c = ctl();
+        let (r, ch) = c.handle(
+            Request::Add {
+                rule: exe_rule("C:\\a.exe"),
+            },
+            0,
+        );
+        assert!(ch && matches!(r, Response::Ok { .. }));
+        assert_eq!(c.enforcer.live.len(), 1);
+        let (r, _) = c.handle(Request::List, 0);
+        assert!(matches!(r, Response::State { ref rules, .. } if rules.len() == 1));
+        let (r, ch) = c.handle(Request::Remove { id: 1 }, 0);
+        assert!(ch && matches!(r, Response::Ok { .. }));
+        assert!(c.enforcer.live.is_empty());
+        let (r, _) = c.handle(Request::Remove { id: 1 }, 0);
+        assert!(matches!(r, Response::Error { .. }));
+    }
+
+    #[test]
+    fn refuses_what_it_cannot_enforce() {
+        let mut c = ctl();
+        let mut allow = exe_rule("C:\\a.exe");
+        allow.action = RuleAction::Allow;
+        let mut scoped = exe_rule("C:\\a.exe");
+        scoped.scope.protocol = Protocol::Tcp;
+        let svc = Rule {
+            app: AppId::Service("x".into()),
+            ..exe_rule("C:\\a.exe")
+        };
+        for rule in [allow, scoped, svc] {
+            let (r, ch) = c.handle(Request::Add { rule }, 0);
+            assert!(!ch && matches!(r, Response::Error { .. }));
+        }
+        assert!(c.cfg.rules.is_empty());
+        let (r, _) = c.handle(
+            Request::SetMode {
+                mode: Mode::AllowList,
+            },
+            0,
+        );
+        assert!(matches!(r, Response::Error { .. }));
+        assert_eq!(c.cfg.mode, Mode::BlockList);
+    }
+
+    #[test]
+    fn enforcer_failure_rolls_back() {
+        let mut c = ctl();
+        c.enforcer.fail_block = true;
+        let (r, ch) = c.handle(
+            Request::Add {
+                rule: exe_rule("C:\\a.exe"),
+            },
+            0,
+        );
+        assert!(!ch && matches!(r, Response::Error { .. }));
+        assert!(c.cfg.rules.is_empty());
+    }
+
+    #[test]
+    fn invalid_path_is_rejected() {
+        let mut c = ctl();
+        let (r, _) = c.handle(
+            Request::Add {
+                rule: exe_rule("..\\a.exe"),
+            },
+            0,
+        );
+        assert!(matches!(r, Response::Error { .. }));
+    }
+
+    #[test]
+    fn expired_rules_are_removed() {
+        let mut c = ctl();
+        let mut r = exe_rule("C:\\a.exe");
+        r.expires_at = Some(100);
+        c.handle(Request::Add { rule: r }, 0);
+        assert_eq!(c.enforcer.live.len(), 1);
+        let (_, ch) = c.handle(Request::Status, 100);
+        assert!(ch);
+        assert!(c.enforcer.live.is_empty() && c.cfg.rules.is_empty());
+    }
+
+    #[test]
+    fn panic_clears_everything() {
+        let mut c = ctl();
+        c.handle(
+            Request::Add {
+                rule: exe_rule("C:\\a.exe"),
+            },
+            0,
+        );
+        c.handle(
+            Request::Add {
+                rule: exe_rule("C:\\b.exe"),
+            },
+            0,
+        );
+        let (r, ch) = c.handle(Request::Panic, 0);
+        assert!(ch && matches!(r, Response::Ok { .. }));
+        assert!(c.enforcer.live.is_empty() && c.cfg.rules.is_empty());
+    }
+
+    #[test]
+    fn startup_applies_and_warns() {
+        let mut cfg = Config::default();
+        cfg.add(exe_rule("C:\\a.exe")).unwrap();
+        let mut c = Controller::new(cfg, Fake::default());
+        assert!(c.startup(0).is_empty());
+        assert_eq!(c.enforcer.live.len(), 1);
+        let mut c = Controller::new(
+            c.cfg,
+            Fake {
+                fail_block: true,
+                ..Fake::default()
+            },
+        );
+        assert_eq!(c.startup(0).len(), 1);
+    }
+
+    #[test]
+    fn line_reader_limits() {
+        let mut ok = Cursor::new(b"abc\ndef".to_vec());
+        assert_eq!(read_line_limited(&mut ok).unwrap().as_deref(), Some("abc"));
+        assert_eq!(read_line_limited(&mut ok).unwrap().as_deref(), Some("def"));
+        assert_eq!(read_line_limited(&mut ok).unwrap(), None);
+        let mut big = Cursor::new(vec![b'x'; MAX_LINE + 1]);
+        assert!(read_line_limited(&mut big).is_err());
+        let mut bad = Cursor::new(vec![0xff, b'\n']);
+        assert!(read_line_limited(&mut bad).is_err());
+    }
+
+    #[test]
+    fn request_json_shape() {
+        let j = serde_json::to_string(&Request::Remove { id: 3 }).unwrap();
+        assert_eq!(j, r#"{"cmd":"remove","id":3}"#);
+        assert!(serde_json::from_str::<Request>(r#"{"cmd":"nope"}"#).is_err());
+    }
+}
