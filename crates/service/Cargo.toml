@@ -1,0 +1,10 @@
+[package]
+name = "netgate-service"
+description = "Elevated service that owns the filters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
