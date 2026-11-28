@@ -9,6 +9,7 @@
 //! Every `unsafe` block carries a `SAFETY:` comment.
 #![cfg(windows)]
 
+pub mod events;
 use netgate_core::validate_exe_path;
 use std::fmt;
 use std::mem::zeroed;
@@ -46,7 +47,7 @@ impl fmt::Display for WfpError {
 
 impl std::error::Error for WfpError {}
 
-fn check(op: &'static str, code: u32) -> Result<(), WfpError> {
+pub(crate) fn check(op: &'static str, code: u32) -> Result<(), WfpError> {
     if code == ERROR_SUCCESS {
         Ok(())
     } else {
@@ -99,7 +100,7 @@ pub struct FilterInfo {
 }
 
 pub struct Engine {
-    handle: HANDLE,
+    pub(crate) handle: HANDLE,
 }
 
 // SAFETY: a WFP engine handle is an RPC handle that the platform documents as usable from any

@@ -1,6 +1,6 @@
 //! `netgate` command line client. Talks to the elevated service over the local named pipe.
 //!
-//! netgate status | list | panic
+//! netgate status | list | panic | events [after-seq]
 //! netgate add --exe <path> [--out|--in|--both] [--minutes N]    (always a block rule for now)
 //! netgate remove <id>
 //! netgate mode block_list
@@ -12,7 +12,7 @@ use std::io::{BufReader, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage:
-  netgate status | list | panic
+  netgate status | list | panic | events [after-seq]
   netgate add --exe <path> [--out|--in|--both] [--minutes N]
   netgate remove <id>
   netgate mode block_list";
@@ -25,6 +25,12 @@ fn parse(args: &[String]) -> Result<Request, String> {
         Some("status") => Ok(Request::Status),
         Some("list") => Ok(Request::List),
         Some("panic") => Ok(Request::Panic),
+        Some("events") => Ok(Request::Events {
+            after: match args.get(1) {
+                Some(n) => n.parse().map_err(|_| "after must be a number")?,
+                None => 0,
+            },
+        }),
         Some("remove") => {
             let id = args.get(1).ok_or("remove needs an id")?;
             Ok(Request::Remove {
@@ -123,6 +129,21 @@ fn main() {
                 println!(
                     "{:>4}  {:?} {:?} {:?}  expires {:?}",
                     r.id, r.action, r.direction, r.app, r.expires_at
+                );
+            }
+        }
+        Ok(Response::Events { events }) => {
+            for e in events {
+                let x = e.event;
+                println!(
+                    "{:>6}  {:?}  {}  proto {}  -> {}:{}  {}",
+                    e.seq,
+                    x.kind,
+                    x.time,
+                    x.protocol,
+                    x.remote.map_or("?".into(), |a| a.to_string()),
+                    x.remote_port,
+                    x.app.as_deref().unwrap_or("?")
                 );
             }
         }
