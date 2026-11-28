@@ -102,6 +102,10 @@ pub struct Engine {
     handle: HANDLE,
 }
 
+// SAFETY: a WFP engine handle is an RPC handle that the platform documents as usable from any
+// thread; `Engine` has no other state. It is Send but deliberately not Sync-shared without a lock.
+unsafe impl Send for Engine {}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         // SAFETY: the handle came from FwpmEngineOpen0 and is closed exactly once here.
@@ -312,6 +316,14 @@ impl Engine {
             Some(e) => Err(e),
             None => Ok(out),
         }
+    }
+
+    /// Delete one filter by id (only ids we created are ever passed in).
+    pub fn remove_filter(&self, id: u64) -> Result<(), WfpError> {
+        // SAFETY: plain call on a valid handle.
+        check("FwpmFilterDeleteById0", unsafe {
+            FwpmFilterDeleteById0(self.handle, id)
+        })
     }
 
     /// Panic button: delete every filter of ours, then our sublayer and provider.

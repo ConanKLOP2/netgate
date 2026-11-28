@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod path;
+pub mod proto;
 pub mod rule;
 
 pub use config::{Config, ConfigError, Mode};
