@@ -41,3 +41,14 @@ and keeps the "new behaviour is an option with a safe default" rule. Uninstall d
 stops only processes running from it, and keeps the rules unless `-RemoveConfig`.
 Fixes D3's open point: the config folder is now SYSTEM/Administrators only.
 Not done: signed installer, PATH entry, SCM service. Reverse: delete `scripts/`, run uninstall first.
+
+## D6 (2026-11-28): UI shows local time; tray icon still skipped
+What: the connection log shows local `HH:MM:SS`. `model::format_time(unix, utc_offset_secs)` and
+`model::offset_from_bias` are pure and unit tested; the offset comes from `GetTimeZoneInformation` (Bias plus the
+standard or daylight bias that currently applies), 0 if the call fails or on non-Windows. It is read when a batch of events
+arrives and applied to that batch (only matters for a DST switch while the UI is open).
+Tray: not added. `tray-icon` menu events would need handlers waking eframe, and eframe/winit does not reliably run `update`
+for a hidden window, so "Hiện cửa sổ" could not be guaranteed to bring the window back; hide-to-tray with a window that may
+never return is worse than no tray. It could not be run or seen here (build/test only), so no half-working code was added.
+Revisit with a tray hosted in its own thread/message loop or an eframe version that keeps updating hidden windows.
+Reverse: revert the PR; D4 behaviour (UTC log) returns.

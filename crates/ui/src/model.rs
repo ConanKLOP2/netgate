@@ -18,10 +18,19 @@ pub struct LogRow {
     pub remote: String,
 }
 
-/// `HH:MM:SS` in UTC for a unix timestamp.
-pub fn format_time(unix: u64) -> String {
-    let s = unix % 86_400;
+/// `HH:MM:SS` for a unix timestamp shifted by `utc_offset_secs` (positive = east of UTC).
+pub fn format_time(unix: u64, utc_offset_secs: i64) -> String {
+    let local = i64::try_from(unix)
+        .unwrap_or(i64::MAX)
+        .saturating_add(utc_offset_secs);
+    let s = local.rem_euclid(86_400);
     format!("{:02}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
+}
+
+/// UTC offset in seconds from Windows time-zone biases (minutes, `UTC = local + bias`).
+/// `extra_bias_minutes` is the standard or daylight bias that currently applies.
+pub fn offset_from_bias(bias_minutes: i32, extra_bias_minutes: i32) -> i64 {
+    -(i64::from(bias_minutes) + i64::from(extra_bias_minutes)) * 60
 }
 
 pub fn proto_name(p: u8) -> String {
@@ -41,12 +50,12 @@ pub fn kind_label(k: EventKind) -> &'static str {
     }
 }
 
-pub fn event_to_row(e: &LoggedEvent) -> LogRow {
+pub fn event_to_row(e: &LoggedEvent, utc_offset_secs: i64) -> LogRow {
     let x = &e.event;
     let ip = x.remote.map_or_else(|| "?".to_string(), |a| a.to_string());
     LogRow {
         seq: e.seq,
-        time: format_time(x.time),
+        time: format_time(x.time, utc_offset_secs),
         kind: x.kind,
         app: x.app.clone().unwrap_or_else(|| "?".into()),
         proto: proto_name(x.protocol),
@@ -276,8 +285,17 @@ mod tests {
 
     #[test]
     fn time_and_remaining() {
-        assert_eq!(format_time(3661), "01:01:01");
-        assert_eq!(format_time(86_400 + 5), "00:00:05");
+        assert_eq!(format_time(3661, 0), "01:01:01");
+        assert_eq!(format_time(86_400 + 5, 0), "00:00:05");
+        // UTC+7 crosses midnight forward, UTC-5 crosses it backward.
+        assert_eq!(format_time(20 * 3600, 7 * 3600), "03:00:00");
+        assert_eq!(format_time(3600, -5 * 3600), "20:00:00");
+        assert_eq!(format_time(0, -1), "23:59:59");
+        assert_eq!(format_time(u64::MAX, 3600).len(), 8);
+        // Vietnam: bias -420; US Pacific: bias 480 standard, -60 daylight.
+        assert_eq!(offset_from_bias(-420, 0), 7 * 3600);
+        assert_eq!(offset_from_bias(480, 0), -8 * 3600);
+        assert_eq!(offset_from_bias(480, -60), -7 * 3600);
         assert_eq!(format_remaining(None, 10), "vĩnh viễn");
         assert_eq!(format_remaining(Some(10), 10), "đã hết hạn");
         assert_eq!(format_remaining(Some(70), 10), "còn 1 phút");
@@ -286,16 +304,20 @@ mod tests {
 
     #[test]
     fn row_formatting() {
-        let r = event_to_row(&ev(7, Some("C:\\a.exe"), EventKind::Drop, 60));
+        let r = event_to_row(&ev(7, Some("C:\\a.exe"), EventKind::Drop, 60), 0);
         assert_eq!(r.seq, 7);
         assert_eq!(r.time, "00:01:00");
+        assert_eq!(
+            event_to_row(&ev(8, None, EventKind::Drop, 60), 3600).time,
+            "01:01:00"
+        );
         assert_eq!(r.proto, "TCP");
         assert_eq!(r.remote, "1.2.3.4:443");
         assert_eq!(r.app, "C:\\a.exe");
         let mut e = ev(1, None, EventKind::Allow, 0);
         e.event.remote = None;
         e.event.protocol = 99;
-        let r = event_to_row(&e);
+        let r = event_to_row(&e, 0);
         assert_eq!(
             (r.app.as_str(), r.proto.as_str(), r.remote.as_str()),
             ("?", "99", "?:443")
@@ -304,7 +326,7 @@ mod tests {
 
     #[test]
     fn filtering() {
-        let r = event_to_row(&ev(1, Some("C:\\Tools\\Curl.exe"), EventKind::Drop, 0));
+        let r = event_to_row(&ev(1, Some("C:\\Tools\\Curl.exe"), EventKind::Drop, 0), 0);
         assert!(row_matches(&r, ""));
         assert!(row_matches(&r, "  "));
         assert!(row_matches(&r, "curl"));
@@ -319,7 +341,7 @@ mod tests {
     fn buffer_is_bounded_and_pauses() {
         let mut b = LogBuffer::default();
         for i in 0..(MAX_ROWS as u64 + 50) {
-            b.push(event_to_row(&ev(i, Some("a"), EventKind::Drop, 0)));
+            b.push(event_to_row(&ev(i, Some("a"), EventKind::Drop, 0), 0));
         }
         assert_eq!(b.len(), MAX_ROWS);
         assert_eq!(
@@ -328,9 +350,9 @@ mod tests {
         );
 
         let mut b = LogBuffer::default();
-        b.push(event_to_row(&ev(1, Some("a"), EventKind::Drop, 0)));
+        b.push(event_to_row(&ev(1, Some("a"), EventKind::Drop, 0), 0));
         b.set_paused(true);
-        b.push(event_to_row(&ev(2, Some("a"), EventKind::Drop, 0)));
+        b.push(event_to_row(&ev(2, Some("a"), EventKind::Drop, 0), 0));
         assert_eq!(b.len(), 1);
         b.set_paused(false);
         assert_eq!(b.len(), 2);
