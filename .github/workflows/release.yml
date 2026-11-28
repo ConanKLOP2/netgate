@@ -1,0 +1,49 @@
+name: Release
+# Runs only when a version tag is pushed (v*) or by hand. Nothing is published otherwise.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --release
+      - run: cargo build --release --workspace
+      - name: Package
+        run: |
+          name="netgate-${GITHUB_REF_NAME:-manual}-windows-x64"
+          mkdir -p "dist/$name"
+          cp target/release/netgate.exe target/release/netgate-service.exe "dist/$name/"
+          [ -f target/release/netgate-ui.exe ] && cp target/release/netgate-ui.exe "dist/$name/"
+          cp -r scripts "dist/$name/scripts"
+          cp README.md LICENSE docs/INSTALL.md "dist/$name/"
+          (cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null)
+          (cd dist && sha256sum "$name.zip" > "$name.zip.sha256")
+          echo "ASSET=dist/$name.zip" >> "$GITHUB_ENV"
+          echo "SUM=dist/$name.zip.sha256" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netgate-windows-x64
+          path: |
+            ${{ env.ASSET }}
+            ${{ env.SUM }}
+      - name: Publish GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$ASSET" "$SUM" \
+            --title "netgate $GITHUB_REF_NAME" \
+            --notes "Unsigned Windows x64 build. Not yet verified on real machines: read docs/INSTALL.md and the manual test notes first. Verify the SHA-256 file."
