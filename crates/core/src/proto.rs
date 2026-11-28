@@ -2,9 +2,11 @@
 //! applies requests to the config through an [`Enforcer`]. No Windows dependency.
 
 use crate::config::{Config, ConfigError, Mode};
+use crate::events::{EventLog, LoggedEvent};
 use crate::rule::{AppId, Rule, RuleAction, Scope};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead};
+use std::sync::{Arc, Mutex};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\netgate";
 /// Longest accepted message line. Untrusted input: reading never allocates more than this.
@@ -15,10 +17,20 @@ pub const MAX_LINE: usize = 64 * 1024;
 pub enum Request {
     Status,
     List,
-    Add { rule: Rule },
-    Remove { id: u64 },
-    SetMode { mode: Mode },
+    Add {
+        rule: Rule,
+    },
+    Remove {
+        id: u64,
+    },
+    SetMode {
+        mode: Mode,
+    },
     Panic,
+    /// Connection events with `seq` greater than `after` (poll with the last seq you saw).
+    Events {
+        after: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +38,7 @@ pub enum Request {
 pub enum Response {
     Ok { message: String },
     State { mode: Mode, rules: Vec<Rule> },
+    Events { events: Vec<LoggedEvent> },
     Error { message: String },
 }
 
@@ -80,6 +93,8 @@ pub trait Enforcer {
 pub struct Controller<E: Enforcer> {
     pub cfg: Config,
     pub enforcer: E,
+    /// Shared with the thread that receives WFP events.
+    pub events: Arc<Mutex<EventLog>>,
 }
 
 /// What this version can actually enforce. Everything else is refused, never silently stored.
@@ -98,7 +113,11 @@ fn unsupported(rule: &Rule) -> Option<&'static str> {
 
 impl<E: Enforcer> Controller<E> {
     pub fn new(cfg: Config, enforcer: E) -> Self {
-        Self { cfg, enforcer }
+        Self {
+            cfg,
+            enforcer,
+            events: Arc::default(),
+        }
     }
 
     /// Apply the stored rules after a start. Returns one warning per rule that failed.
@@ -191,6 +210,13 @@ impl<E: Enforcer> Controller<E> {
             Request::SetMode { mode: Mode::AllowList } => Response::err(
                 "allow-list mode is not supported yet (needs fixed DHCP/DNS/loopback permits first)",
             ),
+            Request::Events { after } => Response::Events {
+                events: self
+                    .events
+                    .lock()
+                    .map(|l| l.since(after, 500))
+                    .unwrap_or_default(),
+            },
             Request::Panic => match self.enforcer.panic() {
                 Ok(n) => {
                     self.cfg.rules.clear();

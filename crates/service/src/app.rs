@@ -1,5 +1,6 @@
 use netgate_core::proto::{read_line_limited, Controller, Enforcer, Request, Response, PIPE_NAME};
-use netgate_core::{Config, Direction, Rule};
+use netgate_core::{Config, Direction, EventLog, Rule};
+use netgate_wfp::events::Subscription;
 use netgate_wfp::{Dir, Engine};
 use std::collections::HashMap;
 use std::fs::File;
@@ -25,6 +26,8 @@ use windows::Win32::System::Pipes::{
 const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 
 struct WfpEnforcer {
+    // Declared before `engine`: fields drop in order, the subscription must go first.
+    _subscription: Option<Subscription>,
     engine: Engine,
     ids: HashMap<u64, Vec<u64>>,
 }
@@ -81,13 +84,28 @@ pub fn run() -> Result<(), String> {
     let cfg = Config::load(&path).map_err(|e| e.to_string())?;
     let engine = Engine::open_dynamic().map_err(|e| e.to_string())?;
     engine.ensure_provider().map_err(|e| e.to_string())?;
+    let log = Arc::new(Mutex::new(EventLog::default()));
+    let sink_log = Arc::clone(&log);
+    let subscription = match engine.subscribe_events(move |e| {
+        if let Ok(mut l) = sink_log.lock() {
+            l.push(e);
+        }
+    }) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("warning: no network events: {e}");
+            None
+        }
+    };
     let mut ctl = Controller::new(
         cfg,
         WfpEnforcer {
+            _subscription: subscription,
             engine,
             ids: HashMap::new(),
         },
     );
+    ctl.events = log;
     for w in ctl.startup(now()) {
         eprintln!("warning: {w}");
     }
