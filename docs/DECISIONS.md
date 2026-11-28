@@ -19,3 +19,12 @@ Known gaps: a dynamic session means filters vanish when the service stops (safe,
 persistent filters); the `%ProgramData%\netgate` folder uses inherited ACLs, M5's installer must tighten it to
 SYSTEM/Administrators; the expiry timer checks every 5 s.
 Reverse: delete `crates/service`, `crates/cli` and `core::proto`; `core` model and `wfp` stay valid.
+
+## D5 (2026-11-28): M5 install and autostart
+What: PowerShell `scripts/install.ps1` and `uninstall.ps1` (both `-WhatIf`-capable, refuse without elevation). Autostart is a
+scheduled task running `netgate-service.exe run` at boot as SYSTEM, opt-in (`-Autostart`), not a Windows service.
+Why: the service is an ordinary console-style process; a scheduled task needs no SCM entry point code, is easy to remove
+and keeps the "new behaviour is an option with a safe default" rule. Uninstall deletes only a folder named `netgate`,
+stops only processes running from it, and keeps the rules unless `-RemoveConfig`.
+Fixes D3's open point: the config folder is now SYSTEM/Administrators only.
+Not done: signed installer, PATH entry, SCM service. Reverse: delete `scripts/`, run uninstall first.
