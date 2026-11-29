@@ -307,11 +307,16 @@ impl<E: Enforcer> Controller<E> {
             match self.add_rule(rule) {
                 Ok(id) => added.push(id),
                 Err(e) => {
+                    let mut all_unblocked = true;
                     for id in added.iter().rev() {
-                        let _ = self.enforcer.unblock(*id);
+                        all_unblocked &= self.enforcer.unblock(*id).is_ok();
                         let _ = self.cfg.remove(*id);
                     }
-                    self.cfg.next_id = saved_next_id;
+                    // Reuse the ids only when every filter is really gone: an id whose filter
+                    // could not be deleted must not be handed to a different rule.
+                    if all_unblocked {
+                        self.cfg.next_id = saved_next_id;
+                    }
                     return Err(format!(
                         "import refused at rule #{i}: {e}; nothing was imported"
                     ));
@@ -332,7 +337,7 @@ impl<E: Enforcer> Controller<E> {
         if self.cfg.mode == Mode::AllowList {
             return (
                 Response::err(match self.pending_secs_left(now) {
-                    Some(0) => "allow-list mode is reverting to block_list (retrying every second);                          `netgate panic` also works"
+                    Some(0) => "allow-list mode is reverting to block_list (retrying every second); `netgate panic` also works"
                         .to_string(),
                     Some(s) => format!(
                         "allow-list mode is already on and waiting for confirmation ({s} s left): run `netgate confirm`"
