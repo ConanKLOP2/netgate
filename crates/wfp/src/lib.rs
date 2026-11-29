@@ -10,9 +10,10 @@
 #![cfg(windows)]
 
 pub mod events;
-use netgate_core::validate_exe_path;
+use netgate_core::{scope_conditions, validate_exe_path, Family, Scope, ScopeCondition};
 use std::fmt;
 use std::mem::zeroed;
+use std::net::IpAddr;
 use windows::core::{GUID, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
@@ -179,11 +180,14 @@ impl Engine {
         Ok(())
     }
 
-    /// Block one executable in the given direction(s), IPv4 and IPv6. Returns the new filter ids.
+    /// Block one executable in the given direction(s), narrowed by `scope`. Returns the new filter ids.
+    ///
+    /// With a default scope both IPv4 and IPv6 layers get a filter. A remote address only gets
+    /// filters on the layers of its own family (the other family cannot match it).
     ///
     /// The path is validated lexically, then must equal its own canonical form on disk (this
     /// rejects links, junctions and 8.3 names). Use with [`Engine::open_dynamic`] for experiments.
-    pub fn block_exe(&self, path: &str, dir: Dir) -> Result<Vec<u64>, WfpError> {
+    pub fn block_exe(&self, path: &str, dir: Dir, scope: &Scope) -> Result<Vec<u64>, WfpError> {
         let clean = validate_exe_path(path).map_err(|e| WfpError::Path(e.to_string()))?;
         let canon = std::fs::canonicalize(&clean).map_err(|e| WfpError::Path(e.to_string()))?;
         let canon = canon.to_string_lossy();
@@ -201,7 +205,7 @@ impl Engine {
             FwpmGetAppIdFromFileName0(windows::core::PCWSTR(wpath.as_ptr()), &mut app_id)
         };
         check("FwpmGetAppIdFromFileName0", rc)?;
-        let result = self.add_block_filters(&clean, app_id, dir);
+        let result = self.add_block_filters(&clean, app_id, dir, scope);
         // SAFETY: `app_id` was allocated by WFP and is freed exactly once, after the last use.
         unsafe { FwpmFreeMemory0(std::ptr::from_mut(&mut app_id).cast()) };
         result
@@ -212,15 +216,26 @@ impl Engine {
         clean: &str,
         app_id: *mut FWP_BYTE_BLOB,
         dir: Dir,
+        scope: &Scope,
     ) -> Result<Vec<u64>, WfpError> {
         let mut layers = Vec::new();
         if matches!(dir, Dir::Outbound | Dir::Both) {
-            layers.push(FWPM_LAYER_ALE_AUTH_CONNECT_V4);
-            layers.push(FWPM_LAYER_ALE_AUTH_CONNECT_V6);
+            layers.push((FWPM_LAYER_ALE_AUTH_CONNECT_V4, Family::V4));
+            layers.push((FWPM_LAYER_ALE_AUTH_CONNECT_V6, Family::V6));
         }
         if matches!(dir, Dir::Inbound | Dir::Both) {
-            layers.push(FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4);
-            layers.push(FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6);
+            layers.push((FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, Family::V4));
+            layers.push((FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, Family::V6));
+        }
+        // Decide the conditions per layer before touching the engine; a layer whose family cannot
+        // match the scope gets no filter. Empty means nothing to add (cannot happen for a valid
+        // scope, but never open a transaction for nothing).
+        let layers: Vec<_> = layers
+            .into_iter()
+            .filter_map(|(layer, fam)| scope_conditions(scope, fam).map(|c| (layer, c)))
+            .collect();
+        if layers.is_empty() {
+            return Ok(Vec::new());
         }
         let name = wide(&format!("netgate block {clean}"));
         let mut ids = Vec::new();
@@ -229,14 +244,68 @@ impl Engine {
         check("FwpmTransactionBegin0", unsafe {
             FwpmTransactionBegin0(self.handle, 0)
         })?;
-        for layer in layers {
-            let mut cond: FWPM_FILTER_CONDITION0 = FWPM_FILTER_CONDITION0 {
+        for (layer, extra) in layers {
+            // Everything a condition points at lives in these locals (or in `app_id`) until the end
+            // of this iteration, i.e. past FwpmFilterAdd0. They are declared before `conds`, never
+            // moved after a pointer to them is taken, and `conds` is fully built (capacity reserved,
+            // no push after) before its pointer is taken, so nothing reallocates.
+            let mut range = FWP_RANGE0::default();
+            let mut addr6 = FWP_BYTE_ARRAY16::default();
+            let mut conds: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(extra.len() + 1);
+            let mut app = FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_ALE_APP_ID,
                 matchType: FWP_MATCH_EQUAL,
                 ..Default::default()
             };
-            cond.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
-            cond.conditionValue.Anonymous.byteBlob = app_id;
+            app.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
+            app.conditionValue.Anonymous.byteBlob = app_id;
+            conds.push(app);
+            for c in &extra {
+                let mut cond = FWPM_FILTER_CONDITION0 {
+                    matchType: FWP_MATCH_EQUAL,
+                    ..Default::default()
+                };
+                match *c {
+                    ScopeCondition::Protocol(p) => {
+                        cond.fieldKey = FWPM_CONDITION_IP_PROTOCOL;
+                        cond.conditionValue.r#type = FWP_UINT8;
+                        cond.conditionValue.Anonymous.uint8 = p;
+                    }
+                    ScopeCondition::RemotePort(lo, hi) if lo == hi => {
+                        cond.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+                        cond.conditionValue.r#type = FWP_UINT16;
+                        cond.conditionValue.Anonymous.uint16 = lo;
+                    }
+                    ScopeCondition::RemotePort(lo, hi) => {
+                        range.valueLow.r#type = FWP_UINT16;
+                        range.valueLow.Anonymous.uint16 = lo;
+                        range.valueHigh.r#type = FWP_UINT16;
+                        range.valueHigh.Anonymous.uint16 = hi;
+                        cond.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+                        cond.matchType = FWP_MATCH_RANGE;
+                        cond.conditionValue.r#type = FWP_RANGE_TYPE;
+                        cond.conditionValue.Anonymous.rangeValue = &mut range;
+                    }
+                    ScopeCondition::RemoteAddr(IpAddr::V4(a)) => {
+                        cond.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+                        cond.conditionValue.r#type = FWP_UINT32;
+                        // WFP wants IPv4 addresses as a host byte order integer.
+                        cond.conditionValue.Anonymous.uint32 = u32::from(a);
+                    }
+                    ScopeCondition::RemoteAddr(IpAddr::V6(a)) => {
+                        addr6.byteArray16 = a.octets();
+                        cond.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+                        cond.conditionValue.r#type = FWP_BYTE_ARRAY16_TYPE;
+                        cond.conditionValue.Anonymous.byteArray16 = &mut addr6;
+                    }
+                }
+                conds.push(cond);
+            }
+            let Ok(n_conds) = u32::try_from(conds.len()) else {
+                // SAFETY: plain call on a valid handle; the transaction is rolled back.
+                unsafe { FwpmTransactionAbort0(self.handle) };
+                return Err(WfpError::Path("too many conditions".into()));
+            };
             let mut pkey = PROVIDER_KEY;
             // SAFETY: an all-zero FWPM_FILTER0 is the documented "empty" initial state.
             let mut filter: FWPM_FILTER0 = unsafe { zeroed() };
@@ -244,11 +313,12 @@ impl Engine {
             filter.providerKey = &mut pkey;
             filter.layerKey = layer;
             filter.subLayerKey = SUBLAYER_KEY;
-            filter.numFilterConditions = 1;
-            filter.filterCondition = &mut cond;
+            filter.numFilterConditions = n_conds;
+            filter.filterCondition = conds.as_mut_ptr();
             filter.action.r#type = FWP_ACTION_BLOCK;
             let mut id = 0u64;
-            // SAFETY: every pointer stored in `filter` (name, pkey, cond, app_id) outlives the call.
+            // SAFETY: every pointer stored in `filter` (name, pkey, conds) and in the conditions
+            // (app_id, range, addr6) outlives the call; see the comment at the top of this loop body.
             let rc = unsafe { FwpmFilterAdd0(self.handle, &filter, None, Some(&mut id)) };
             if let Err(e) = check("FwpmFilterAdd0", rc) {
                 // SAFETY: plain call on a valid handle; the transaction is rolled back.

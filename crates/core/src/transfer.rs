@@ -335,4 +335,21 @@ mod tests {
         b.direction = Direction::Both;
         assert_ne!(rule_key(&a), rule_key(&b));
     }
+
+    #[test]
+    fn scoped_rules_round_trip_through_export_and_import() {
+        let mut r = rule(r"C:\x\a.exe");
+        r.scope = Scope {
+            protocol: crate::rule::Protocol::Udp,
+            remote_port: Some((5000, 5010)),
+            remote_addr: Some("2001:db8::1".parse().unwrap()),
+        };
+        let cfg = Config {
+            rules: vec![r.clone()],
+            ..Config::default()
+        };
+        let back = import_rules(&export_rules(&cfg), 0).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].scope, r.scope);
+    }
 }

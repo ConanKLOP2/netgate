@@ -19,7 +19,7 @@ bằng Windows Filtering Platform (WFP).
 
 - Chế độ **allow-list** (chặn mặc định) chưa có: cần luật cho phép cố định DHCP, DNS, loopback để không cắt mạng của bạn.
 - Hộp hỏi "ứng dụng mới muốn ra mạng" chưa chặn trước được kết nối (WFP chỉ báo sự kiện sau khi đã quyết định).
-- Luật theo giao thức, cổng, địa chỉ, theo gói UWP hoặc service chưa được áp dụng; nhập/xuất danh sách luật chưa có.
+- Luật theo gói UWP hoặc service chưa được áp dụng. Phạm vi chỉ gồm giao thức, cổng đích và địa chỉ đích đơn lẻ; chưa có cổng/địa chỉ cục bộ, dải CIDR, danh sách địa chỉ, ICMP.
 - Luật theo **đường dẫn exe có thể bị vượt qua** bằng cách đổi tên hoặc thay file exe. Đây là hạn chế của cách làm này.
 - Bản build chưa ký số: Windows SmartScreen sẽ cảnh báo.
 
@@ -33,6 +33,21 @@ netgate import luat.json          # nhập luật từ file, chạy từ shell c
 Nhập là "được cả hoặc không gì cả": một luật sai thì cả file bị từ chối, luật trùng (cùng ứng dụng, chiều, hành động,
 phạm vi) được bỏ qua, luật đã hết hạn bị bỏ. File tối đa 1 MiB và 5000 luật; một lần nhập qua pipe chỉ chứa được vài trăm luật
 (giới hạn 64 KiB), file lớn hơn cần chia nhỏ. Chi tiết: quyết định D8 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## Phạm vi của luật chặn
+
+`netgate add` nhận thêm các tùy chọn thu hẹp luật (mặc định không có = chặn mọi thứ của exe):
+
+```powershell
+netgate add --exe "C:\Path\App.exe" --proto tcp                  # chỉ TCP
+netgate add --exe "C:\Path\App.exe" --proto tcp --port 443       # chỉ cổng đích 443
+netgate add --exe "C:\Path\App.exe" --proto udp --port 5000-5010 # dải cổng đích (gồm hai đầu)
+netgate add --exe "C:\Path\App.exe" --addr 203.0.113.7           # chỉ địa chỉ đích này (IPv4 hoặc IPv6)
+```
+
+`--port` cần `--proto tcp|udp`; cổng 0 và dải ngược (A lớn hơn B) bị từ chối. Địa chỉ IPv4 chỉ áp dụng cho đường IPv4,
+địa chỉ IPv6 chỉ cho đường IPv6. `netgate list` hiển thị phạm vi của từng luật. Chưa kiểm chứng trên máy thật; xem
+quyết định D9 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Dùng thử
 

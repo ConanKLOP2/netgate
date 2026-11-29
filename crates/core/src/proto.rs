@@ -3,7 +3,7 @@
 
 use crate::config::{Config, ConfigError, Mode};
 use crate::events::{EventLog, LoggedEvent};
-use crate::rule::{AppId, Rule, RuleAction, Scope};
+use crate::rule::{AppId, Rule, RuleAction};
 use crate::transfer::{rule_key, MAX_RULES as MAX_IMPORT_RULES};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -110,9 +110,6 @@ fn unsupported(rule: &Rule) -> Option<&'static str> {
     }
     if !matches!(rule.app, AppId::Exe(_)) {
         return Some("only exe rules are enforced for now");
-    }
-    if rule.scope != Scope::default() {
-        return Some("protocol, port and address scopes are not enforced yet");
     }
     None
 }
@@ -288,7 +285,7 @@ impl<E: Enforcer> Controller<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rule::{Direction, Protocol};
+    use crate::rule::{Direction, Protocol, Scope};
     use std::collections::BTreeSet;
     use std::io::Cursor;
 
@@ -352,6 +349,27 @@ mod tests {
     }
 
     #[test]
+    fn accepts_scoped_exe_block_rules() {
+        let mut c = ctl();
+        let mut r = exe_rule(r"C:\a.exe");
+        r.scope = Scope {
+            protocol: Protocol::Tcp,
+            remote_port: Some((80, 90)),
+            remote_addr: Some("10.0.0.1".parse().unwrap()),
+        };
+        let (resp, ch) = c.handle(Request::Add { rule: r.clone() }, 0);
+        assert!(ch && matches!(resp, Response::Ok { .. }), "{resp:?}");
+        assert_eq!(c.cfg.rules[0].scope, r.scope);
+        assert_eq!(c.enforcer.live.len(), 1);
+        // a port without protocol is still refused by validation
+        let mut bad = exe_rule(r"C:\b.exe");
+        bad.scope.remote_port = Some((80, 80));
+        let (resp, ch) = c.handle(Request::Add { rule: bad }, 0);
+        assert!(!ch && matches!(resp, Response::Error { .. }));
+        assert_eq!(c.cfg.rules.len(), 1);
+    }
+
+    #[test]
     fn refuses_what_it_cannot_enforce() {
         let mut c = ctl();
         let mut allow = exe_rule("C:\\a.exe");
@@ -362,7 +380,7 @@ mod tests {
             app: AppId::Service("x".into()),
             ..exe_rule("C:\\a.exe")
         };
-        for rule in [allow, scoped, svc] {
+        for rule in [allow, svc] {
             let (r, ch) = c.handle(Request::Add { rule }, 0);
             assert!(!ch && matches!(r, Response::Error { .. }));
         }
