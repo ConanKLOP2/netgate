@@ -68,7 +68,7 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
                 let res = match call(&req) {
                     Ok(Response::Ok { message }) => Ok(message),
                     Ok(Response::Error { message }) => Err(message),
-                    Ok(_) => Err("phản hồi không mong đợi từ dịch vụ".to_string()),
+                    Ok(_) => Err(crate::i18n::UNEXPECTED_REPLY.to_string()),
                     Err(e) => Err(e),
                 };
                 if !send(Msg::Done(res)) {

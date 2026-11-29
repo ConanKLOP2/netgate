@@ -52,3 +52,16 @@ for a hidden window, so "Hiện cửa sổ" could not be guaranteed to bring the
 never return is worse than no tray. It could not be run or seen here (build/test only), so no half-working code was added.
 Revisit with a tray hosted in its own thread/message loop or an eframe version that keeps updating hidden windows.
 Reverse: revert the PR; D4 behaviour (UTC log) returns.
+
+## D7 (2026-11-29): UI languages (en, vi), settings file, layout polish
+What: `crates/ui/src/i18n.rs` holds one string table (`strings!` macro: key, English, Vietnamese) with `Lang`, `Key`, `tr`,
+`tr_fmt`; no egui types. Language setting is Auto / English / Tiếng Việt from a menu in the top bar. Auto reads the Windows
+user locale with `GetUserDefaultLocaleName`; `vi*` gives Vietnamese, anything else or any failure gives English
+(`detect_lang` is pure and tested). The choice is stored in `%APPDATA%\netgate\ui.json` (`settings.rs`, temp file + rename
+like `core::config`); a missing or corrupt file means Auto, a failed save is ignored (D4's "persisting UI settings" skip is lifted
+for this one setting). Known English errors from `netgate_core::client` are matched by `i18n::known_error` and shown translated;
+unknown ones show the raw text behind a localized "Error" prefix. Core and service strings are unchanged.
+Layout: bigger text (body 15 px), framed sections, add-rule form and "new apps" in a left column, rules/log in the main area,
+status dot plus one line in the top bar, direction defaults to Out. Worker, polling and model logic are unchanged.
+Adding a language: one `Lang` variant plus one column in the table.
+Limits: layout was built and tested but not seen on screen in this session. Reverse: revert the PR.
