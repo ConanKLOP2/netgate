@@ -67,3 +67,20 @@ Layout: bigger text (body 15 px), framed sections, add-rule form and "new apps" 
 status dot plus one line in the top bar, direction defaults to Out. Worker, polling and model logic are unchanged.
 Adding a language: one `Lang` variant plus one column in the table.
 Limits: layout was built and tested but not seen on screen in this session. Reverse: revert the PR.
+
+## D8 (2026-11-29): Import and export of the rule list
+What: `netgate_core::transfer` (std + serde_json, pure). `export_rules(&Config)` writes pretty JSON
+`{ "format": "netgate-rules", "version": 1, "rules": [...] }` with no ids, mode or `next_id`; expiry timestamps are exported
+as is. `import_rules(text, now)` accepts at most 1 MiB and 5000 rules, rejects unknown format/version, runs `Rule::validate` on
+every rule (paths normalised), ignores ids in the file, rejects duplicates inside the file (same app+direction+action+scope,
+compared case-insensitively) and drops rules already expired at `now`. One bad rule rejects the whole file with its index.
+Service: `Request::Import { rules }` goes through the same `add_rule` path as `Request::Add` (unsupported refused, enforcer
+failure rolls back). Rules that already exist are skipped; the reply is `imported N, skipped M (duplicates), refused 0`. The
+import is all-or-nothing: the first refused or failed rule unblocks and removes the ones applied in this request, restores
+`next_id` and returns an Error naming that rule (so K is always 0 on success). No `Request::Export`: the CLI uses `List`.
+CLI: `netgate export [file] [--force]` (stdout when no file; never overwrites without `--force`) and `netgate import <file>`
+(reads at most 1 MiB, validates locally first, then sends one request).
+Limits: the pipe line cap is 64 KiB (`MAX_LINE`), so one import carries only a few hundred rules; the CLI says so and the file
+must be split. Imported rules are only as enforceable as `Add` ones (block + exe + no scope today); a file with allow rules is
+refused as a whole. Case-insensitive duplicate matching may skip a rule that differs only by case. No UI yet.
+Reverse: revert the PR; `core` model and config are untouched.

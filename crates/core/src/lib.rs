@@ -6,6 +6,7 @@ pub mod events;
 pub mod path;
 pub mod proto;
 pub mod rule;
+pub mod transfer;
 
 pub use config::{Config, ConfigError, Mode};
 pub use events::{EventKind, EventLog, LoggedEvent, NetEvent};

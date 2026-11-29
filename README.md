@@ -12,7 +12,7 @@ bằng Windows Filtering Platform (WFP).
 - Chặn **một file exe** theo chiều ra, vào hoặc cả hai (IPv4 và IPv6), vĩnh viễn hoặc tạm thời (N phút).
 - Mọi filter thuộc provider và sublayer riêng của netgate, nên gỡ bỏ không đụng đến luật của Windows Firewall hay phần mềm khác.
 - Nút **panic** xóa toàn bộ filter của netgate. Filter nằm trong phiên WFP *dynamic*: dừng service hoặc khởi động lại máy là filter biến mất.
-- CLI `netgate` (`status`, `list`, `add`, `remove`, `mode`, `panic`, `events`), giao diện egui (luật, nhật ký kết nối, ứng dụng đã thấy).
+- CLI `netgate` (`status`, `list`, `add`, `remove`, `mode`, `panic`, `events`, `export`, `import`), giao diện egui (luật, nhật ký kết nối, ứng dụng đã thấy).
 - Giao tiếp giữa CLI/giao diện và service qua named pipe cục bộ, chỉ SYSTEM và Administrators truy cập được. Không mở cổng TCP nào.
 
 ## Chưa làm / giới hạn thật
@@ -22,6 +22,17 @@ bằng Windows Filtering Platform (WFP).
 - Luật theo giao thức, cổng, địa chỉ, theo gói UWP hoặc service chưa được áp dụng; nhập/xuất danh sách luật chưa có.
 - Luật theo **đường dẫn exe có thể bị vượt qua** bằng cách đổi tên hoặc thay file exe. Đây là hạn chế của cách làm này.
 - Bản build chưa ký số: Windows SmartScreen sẽ cảnh báo.
+
+## Nhập và xuất danh sách luật
+
+```powershell
+netgate export luat.json          # ghi luật ra file (bỏ tên file thì in ra màn hình); thêm --force để ghi đè
+netgate import luat.json          # nhập luật từ file, chạy từ shell có quyền admin
+```
+
+Nhập là "được cả hoặc không gì cả": một luật sai thì cả file bị từ chối, luật trùng (cùng ứng dụng, chiều, hành động,
+phạm vi) được bỏ qua, luật đã hết hạn bị bỏ. File tối đa 1 MiB và 5000 luật; một lần nhập qua pipe chỉ chứa được vài trăm luật
+(giới hạn 64 KiB), file lớn hơn cần chia nhỏ. Chi tiết: quyết định D8 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Dùng thử
 
