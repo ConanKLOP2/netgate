@@ -4,7 +4,9 @@
 use crate::config::{Config, ConfigError, Mode};
 use crate::events::{EventLog, LoggedEvent};
 use crate::rule::{AppId, Rule, RuleAction, Scope};
+use crate::transfer::{rule_key, MAX_RULES as MAX_IMPORT_RULES};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::io::{self, BufRead};
 use std::sync::{Arc, Mutex};
 
@@ -27,6 +29,10 @@ pub enum Request {
         mode: Mode,
     },
     Panic,
+    /// Add many rules at once (from an exported file), all or nothing. Duplicates are skipped.
+    Import {
+        rules: Vec<Rule>,
+    },
     /// Connection events with `seq` greater than `after` (poll with the last seq you saw).
     Events {
         after: u64,
@@ -149,6 +155,68 @@ impl<E: Enforcer> Controller<E> {
         self.cfg.purge_expired(now) > 0
     }
 
+    /// The one path for adding a rule: refuse unsupported, validate and store, enforce, roll back on failure.
+    fn add_rule(&mut self, rule: Rule) -> Result<u64, String> {
+        if let Some(why) = unsupported(&rule) {
+            return Err(why.to_string());
+        }
+        let id = self.cfg.add(rule).map_err(|e| e.to_string())?;
+        let applied = self
+            .cfg
+            .rules
+            .last()
+            .map_or(Err("rule vanished".to_string()), |r| self.enforcer.block(r));
+        match applied {
+            Ok(()) => Ok(id),
+            Err(e) => {
+                let _ = self.cfg.remove(id);
+                Err(format!("could not apply: {e}"))
+            }
+        }
+    }
+
+    /// All-or-nothing import. Returns the summary and whether anything was added.
+    fn import(&mut self, rules: Vec<Rule>) -> Result<(String, bool), String> {
+        if rules.len() > MAX_IMPORT_RULES {
+            return Err(format!(
+                "{} rules, at most {MAX_IMPORT_RULES} allowed",
+                rules.len()
+            ));
+        }
+        let saved_next_id = self.cfg.next_id;
+        let mut known: HashSet<String> = self.cfg.rules.iter().map(rule_key).collect();
+        let mut added: Vec<u64> = Vec::new();
+        let mut skipped = 0usize;
+        for (i, mut rule) in rules.into_iter().enumerate() {
+            // Normalise first so the duplicate check sees the same path Add would store.
+            // An invalid rule falls through to add_rule, which reports the reason.
+            if rule.validate().is_ok() && !known.insert(rule_key(&rule)) {
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
+            match self.add_rule(rule) {
+                Ok(id) => added.push(id),
+                Err(e) => {
+                    for id in added.iter().rev() {
+                        let _ = self.enforcer.unblock(*id);
+                        let _ = self.cfg.remove(*id);
+                    }
+                    self.cfg.next_id = saved_next_id;
+                    return Err(format!(
+                        "import refused at rule #{i}: {e}; nothing was imported"
+                    ));
+                }
+            }
+        }
+        Ok((
+            format!(
+                "imported {}, skipped {skipped} (duplicates), refused 0",
+                added.len()
+            ),
+            !added.is_empty(),
+        ))
+    }
+
     /// Returns the response and whether the config must be saved.
     pub fn handle(&mut self, req: Request, now: u64) -> (Response, bool) {
         let mut changed = self.tick(now);
@@ -162,33 +230,20 @@ impl<E: Enforcer> Controller<E> {
                 mode: self.cfg.mode,
                 rules: self.cfg.rules.clone(),
             },
-            Request::Add { rule } => {
-                if let Some(why) = unsupported(&rule) {
-                    return (Response::err(why), changed);
+            Request::Add { rule } => match self.add_rule(rule) {
+                Ok(id) => {
+                    changed = true;
+                    Response::ok(format!("rule {id} added"))
                 }
-                match self.cfg.add(rule) {
-                    Err(e) => Response::err(e.to_string()),
-                    Ok(id) => {
-                        let applied = self
-                            .cfg
-                            .rules
-                            .last()
-                            .map_or(Err("rule vanished".to_string()), |r| {
-                                self.enforcer.block(r)
-                            });
-                        match applied {
-                            Ok(()) => {
-                                changed = true;
-                                Response::ok(format!("rule {id} added"))
-                            }
-                            Err(e) => {
-                                let _ = self.cfg.remove(id);
-                                Response::err(format!("could not apply: {e}"))
-                            }
-                        }
-                    }
+                Err(e) => Response::err(e),
+            },
+            Request::Import { rules } => match self.import(rules) {
+                Ok((summary, any)) => {
+                    changed |= any;
+                    Response::ok(summary)
                 }
-            }
+                Err(e) => Response::err(e),
+            },
             Request::Remove { id } => match self.cfg.remove(id) {
                 Err(ConfigError::NotFound(_)) => Response::err(format!("no rule with id {id}")),
                 Err(e) => Response::err(e.to_string()),
@@ -395,6 +450,150 @@ mod tests {
             },
         );
         assert_eq!(c.startup(0).len(), 1);
+    }
+
+    fn import_with(c: &mut Controller<Fake>, rules: Vec<Rule>) -> Response {
+        c.handle(Request::Import { rules }, 0).0
+    }
+
+    #[test]
+    fn import_adds_skips_duplicates_and_reports() {
+        let mut c = ctl();
+        c.handle(
+            Request::Add {
+                rule: exe_rule("C:\\a.exe"),
+            },
+            0,
+        );
+        let r = import_with(
+            &mut c,
+            vec![
+                exe_rule("c:/A.exe"),
+                exe_rule("C:\\b.exe"),
+                exe_rule("C:\\c.exe"),
+            ],
+        );
+        assert_eq!(
+            r,
+            Response::Ok {
+                message: "imported 2, skipped 1 (duplicates), refused 0".into()
+            }
+        );
+        assert_eq!(c.cfg.rules.len(), 3);
+        assert_eq!(c.enforcer.live.len(), 3);
+        let ids: Vec<u64> = c.cfg.rules.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![1, 2, 3], "fresh ids assigned");
+        let (r, ch) = c.handle(
+            Request::Import {
+                rules: vec![exe_rule("C:\\b.exe")],
+            },
+            0,
+        );
+        assert!(!ch);
+        assert!(
+            matches!(r, Response::Ok { ref message } if message.starts_with("imported 0, skipped 1"))
+        );
+    }
+
+    #[test]
+    fn import_repeat_inside_request_is_skipped() {
+        let mut c = ctl();
+        let r = import_with(&mut c, vec![exe_rule("C:\\a.exe"), exe_rule("C:\\a.exe")]);
+        assert!(
+            matches!(r, Response::Ok { ref message } if message.starts_with("imported 1, skipped 1"))
+        );
+        assert_eq!(c.cfg.rules.len(), 1);
+    }
+
+    #[test]
+    fn import_is_all_or_nothing_on_refusal() {
+        let mut c = ctl();
+        c.handle(
+            Request::Add {
+                rule: exe_rule("C:\\keep.exe"),
+            },
+            0,
+        );
+        let mut allow = exe_rule("C:\\z.exe");
+        allow.action = RuleAction::Allow;
+        let (r, ch) = c.handle(
+            Request::Import {
+                rules: vec![
+                    exe_rule("C:\\a.exe"),
+                    exe_rule("C:\\b.exe"),
+                    allow,
+                    exe_rule("C:\\d.exe"),
+                ],
+            },
+            0,
+        );
+        assert!(!ch);
+        assert!(matches!(r, Response::Error { ref message } if message.contains("#2")));
+        assert_eq!(c.cfg.rules.len(), 1);
+        assert_eq!(c.enforcer.live, BTreeSet::from([1]));
+        assert_eq!(
+            c.cfg.next_id, 2,
+            "ids are not burned by a rolled back import"
+        );
+    }
+
+    #[test]
+    fn import_rolls_back_on_invalid_rule_and_enforcer_failure() {
+        let mut c = ctl();
+        let r = import_with(&mut c, vec![exe_rule("C:\\a.exe"), exe_rule("..\\bad.exe")]);
+        assert!(matches!(r, Response::Error { ref message } if message.contains("#1")));
+        assert!(c.cfg.rules.is_empty() && c.enforcer.live.is_empty());
+
+        // The enforcer fails on the second rule: the first must be unblocked again.
+        struct Flaky(BTreeSet<u64>, u32);
+        impl Enforcer for Flaky {
+            fn block(&mut self, r: &Rule) -> Result<(), String> {
+                self.1 += 1;
+                if self.1 == 2 {
+                    return Err("boom".into());
+                }
+                self.0.insert(r.id);
+                Ok(())
+            }
+            fn unblock(&mut self, id: u64) -> Result<(), String> {
+                self.0.remove(&id);
+                Ok(())
+            }
+            fn panic(&mut self) -> Result<usize, String> {
+                Ok(0)
+            }
+        }
+        let mut c = Controller::new(Config::default(), Flaky(BTreeSet::new(), 0));
+        let (r, ch) = c.handle(
+            Request::Import {
+                rules: vec![exe_rule("C:\\a.exe"), exe_rule("C:\\b.exe")],
+            },
+            0,
+        );
+        assert!(!ch);
+        assert!(
+            matches!(r, Response::Error { ref message } if message.contains("#1") && message.contains("boom"))
+        );
+        assert!(c.cfg.rules.is_empty() && c.enforcer.0.is_empty());
+    }
+
+    #[test]
+    fn import_empty_and_oversized() {
+        let mut c = ctl();
+        let (r, ch) = c.handle(Request::Import { rules: vec![] }, 0);
+        assert!(!ch);
+        assert!(
+            matches!(r, Response::Ok { ref message } if message.starts_with("imported 0, skipped 0"))
+        );
+        let many = vec![exe_rule("C:\\a.exe"); MAX_IMPORT_RULES + 1];
+        assert!(matches!(import_with(&mut c, many), Response::Error { .. }));
+        assert!(c.cfg.rules.is_empty());
+    }
+
+    #[test]
+    fn import_json_shape() {
+        let j = serde_json::to_string(&Request::Import { rules: vec![] }).unwrap();
+        assert_eq!(j, r#"{"cmd":"import","rules":[]}"#);
     }
 
     #[test]
