@@ -238,10 +238,18 @@ impl<E: Enforcer> Controller<E> {
             .filter(|r| r.is_expired(now))
             .map(|r| r.id)
             .collect();
-        for id in &expired {
-            let _ = self.enforcer.unblock(*id);
-        }
-        self.cfg.purge_expired(now) > 0 || mode_changed
+        // A rule whose filter could not be deleted stays (expired but listed) so the next tick
+        // retries; purging it now would orphan a live filter that nothing tracks any more.
+        let stuck: Vec<u64> = expired
+            .iter()
+            .copied()
+            .filter(|id| self.enforcer.unblock(*id).is_err())
+            .collect();
+        let before = self.cfg.rules.len();
+        self.cfg
+            .rules
+            .retain(|r| !r.is_expired(now) || stuck.contains(&r.id));
+        self.cfg.rules.len() != before || mode_changed
     }
 
     /// The one path for adding a rule: refuse unsupported, validate and store, enforce, roll back on failure.
@@ -389,6 +397,7 @@ impl<E: Enforcer> Controller<E> {
             Err(e) if was_allow && left.is_ok() => {
                 self.cfg.mode = Mode::BlockList;
                 self.pending_until = None;
+                self.revert_error = None;
                 (
                     Response::err(format!(
                         "panic failed: {e} (allow-list mode was left, rules kept)"
@@ -396,7 +405,14 @@ impl<E: Enforcer> Controller<E> {
                     true,
                 )
             }
-            Err(e) => (Response::err(format!("panic failed: {e}")), false),
+            Err(e) => {
+                if was_allow {
+                    // Still on and possibly confirmed: make the tick retry leaving every second
+                    // (an already expired deadline), so a failed panic can never strand the mode.
+                    self.pending_until = Some(0);
+                }
+                (Response::err(format!("panic failed: {e}")), false)
+            }
         }
     }
 
@@ -508,6 +524,7 @@ mod tests {
         fail_enter: bool,
         fail_leave: bool,
         fail_panic: bool,
+        fail_unblock: bool,
         /// True while block-all and the fixed permits are installed.
         in_allow: bool,
         enter_calls: u32,
@@ -533,6 +550,9 @@ mod tests {
             Ok(())
         }
         fn unblock(&mut self, id: u64) -> Result<(), String> {
+            if self.fail_unblock {
+                return Err("unblock failed".into());
+            }
             self.live.remove(&id);
             self.allowed.remove(&id);
             Ok(())
@@ -896,6 +916,59 @@ mod tests {
         assert!(!ch && is_err(&r));
         assert_eq!(c.cfg.mode, Mode::AllowList);
         assert!(c.pending_secs_left(1).is_some());
+    }
+
+    #[test]
+    fn failed_panic_on_confirmed_allow_list_keeps_retrying_leave() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        c.handle(Request::ConfirmMode, 1);
+        c.enforcer.fail_panic = true;
+        c.enforcer.fail_leave = true;
+        let (r, _) = c.handle(Request::Panic, 2);
+        assert!(is_err(&r));
+        assert_eq!(c.cfg.mode, Mode::AllowList);
+        // Nothing pending from the user's side, yet the tick must retry the leave now.
+        c.tick(3);
+        assert!(c.enforcer.leave_calls >= 2);
+        // Once leaving works again the next tick gets the machine out of allow-list.
+        c.enforcer.fail_leave = false;
+        c.tick(4);
+        assert_eq!(c.cfg.mode, Mode::BlockList);
+        assert!(!c.enforcer.in_allow);
+    }
+
+    #[test]
+    fn panic_partial_failure_clears_stale_revert_warning() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        c.enforcer.fail_leave = true;
+        c.tick(61); // expiry revert fails, warning recorded
+        assert!(status_text(&mut c, 62).contains("WARNING"));
+        c.enforcer.fail_leave = false;
+        c.enforcer.fail_panic = true;
+        let (r, _) = c.handle(Request::Panic, 63);
+        assert!(is_err(&r));
+        assert_eq!(c.cfg.mode, Mode::BlockList);
+        assert!(!status_text(&mut c, 64).contains("WARNING"));
+    }
+
+    #[test]
+    fn expired_rule_whose_filter_cannot_be_removed_is_kept_and_retried() {
+        let mut c = ctl();
+        let mut r = exe_rule("C:\\a.exe");
+        r.expires_at = Some(100);
+        c.handle(Request::Add { rule: r }, 0);
+        c.enforcer.fail_unblock = true;
+        c.tick(100);
+        assert_eq!(
+            c.cfg.rules.len(),
+            1,
+            "must not forget a rule with a live filter"
+        );
+        c.enforcer.fail_unblock = false;
+        assert!(c.tick(101));
+        assert!(c.cfg.rules.is_empty() && c.enforcer.live.is_empty());
     }
 
     #[test]

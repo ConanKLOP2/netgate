@@ -120,7 +120,10 @@ pub struct FilterInfo {
 /// Ids of the filters installed by [`Engine::enter_allow_list`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AllowListIds {
-    /// Block-all and the fixed permits.
+    /// The block-all filters (one per ALE layer). Kept apart so leaving the mode can remove
+    /// these FIRST: once they are gone the machine is open again, whatever else fails.
+    pub block_all: Vec<u64>,
+    /// The fixed permits.
     pub set: Vec<u64>,
     /// One id list per allow rule, in the order the rules were passed in.
     pub rules: Vec<Vec<u64>>,
@@ -290,6 +293,8 @@ impl Engine {
     /// The filters carry the explicit weight [`WEIGHT_BLOCK_RULE`].
     pub fn block_exe(&self, path: &str, dir: Dir, scope: &Scope) -> Result<Vec<u64>, WfpError> {
         let (clean, app) = prepare_exe(path)?;
+        // After a panic our sublayer and provider are gone; recreate them (cheap, idempotent).
+        self.ensure_provider()?;
         let txn = Txn::begin(self)?;
         let ids = self.add_exe_filters(
             "block",
@@ -309,6 +314,7 @@ impl Engine {
     /// the filters carry the explicit weight [`WEIGHT_ALLOW_RULE`].
     pub fn allow_exe(&self, path: &str, dir: Dir, scope: &Scope) -> Result<Vec<u64>, WfpError> {
         let (clean, app) = prepare_exe(path)?;
+        self.ensure_provider()?;
         let txn = Txn::begin(self)?;
         let ids = self.add_exe_filters(
             "allow",
@@ -348,9 +354,10 @@ impl Engine {
         }
         let txn = Txn::begin(self)?;
         let mut set = Vec::new();
+        let mut block_all = Vec::new();
         let block_all_name = wide("netgate allow-list block-all");
         for layer in PermitLayer::ALL {
-            set.push(self.add_filter(
+            block_all.push(self.add_filter(
                 &block_all_name,
                 layer_guid(layer),
                 &mut [],
@@ -374,7 +381,11 @@ impl Engine {
             )?);
         }
         txn.commit()?;
-        Ok(AllowListIds { set, rules })
+        Ok(AllowListIds {
+            block_all,
+            set,
+            rules,
+        })
     }
 
     /// One fixed permit. Every condition value is stored inline in the condition (no pointers), so
@@ -644,11 +655,23 @@ impl Engine {
     /// Returns the number of filters removed. Objects of other providers are never touched.
     pub fn remove_all(&self) -> Result<usize, WfpError> {
         let filters = self.list_filters()?;
+        let mut removed = 0usize;
+        let mut first_err = None;
+        // Keep going after a failure: leaving block-all behind because an unrelated delete failed
+        // is the worst outcome, so every filter gets its chance.
         for f in &filters {
             // SAFETY: plain call on a valid handle with an id we just enumerated.
-            check("FwpmFilterDeleteById0", unsafe {
+            match check("FwpmFilterDeleteById0", unsafe {
                 FwpmFilterDeleteById0(self.handle, f.id)
-            })?;
+            }) {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
         }
         // Sublayer and provider may not exist; that is fine.
         // SAFETY: plain calls with pointers to constants that outlive them.
@@ -656,6 +679,6 @@ impl Engine {
             FwpmSubLayerDeleteByKey0(self.handle, &SUBLAYER_KEY);
             FwpmProviderDeleteByKey0(self.handle, &PROVIDER_KEY);
         }
-        Ok(filters.len())
+        Ok(removed)
     }
 }

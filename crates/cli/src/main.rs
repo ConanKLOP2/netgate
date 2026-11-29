@@ -141,13 +141,20 @@ fn parse(args: &[String]) -> Result<Request, String> {
         Some("add") => {
             let (mut exe, mut dir, mut minutes) = (None, Direction::Outbound, None::<u64>);
             let mut action = RuleAction::Block;
+            let (mut saw_allow, mut saw_block) = (false, false);
             let mut scope = Scope::default();
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--exe" => exe = Some(it.next().ok_or("--exe needs a path")?.clone()),
-                    "--allow" => action = RuleAction::Allow,
-                    "--block" => action = RuleAction::Block,
+                    "--allow" => {
+                        saw_allow = true;
+                        action = RuleAction::Allow;
+                    }
+                    "--block" => {
+                        saw_block = true;
+                        action = RuleAction::Block;
+                    }
                     "--out" => dir = Direction::Outbound,
                     "--in" => dir = Direction::Inbound,
                     "--both" => dir = Direction::Both,
@@ -178,6 +185,9 @@ fn parse(args: &[String]) -> Result<Request, String> {
             }
             if scope.remote_port.is_some() && scope.protocol == Protocol::Any {
                 return Err(netgate_core::RuleError::PortWithoutProtocol.to_string());
+            }
+            if saw_allow && saw_block {
+                return Err("--allow and --block cannot be used together".into());
             }
             let expires_at = match minutes {
                 Some(m) => Some(Rule::expiry_after_minutes(now, m).ok_or("--minutes too large")?),
@@ -490,5 +500,17 @@ mod tests {
             remote_addr: Some("1.2.3.4".parse().unwrap()),
         };
         assert_eq!(scope_text(&s), "tcp port 80 addr 1.2.3.4");
+    }
+
+    #[test]
+    fn add_rejects_allow_and_block_together() {
+        let r = parse(&[
+            "add".into(),
+            "--exe".into(),
+            r"C:.exe".into(),
+            "--allow".into(),
+            "--block".into(),
+        ]);
+        assert!(r.is_err());
     }
 }

@@ -153,3 +153,13 @@ Not verified: every WFP call of this feature (the permits really letting DHCP/DN
 replies need more permits, Windows Firewall blocks which still win across sublayers), the 1 s tick under load, and the UI (not
 touched: it still shows the old "unsupported" strings and has no countdown dialog).
 Reverse: revert the PR.
+
+### D10 addendum: fixes after the adversarial review of PR 15
+- `panic` forgets recorded filter ids only after the provider-wide removal succeeded; `remove_all` keeps deleting after a failure and reports the first error, so block-all is never left behind because an unrelated delete failed.
+- `leave_allow_list` deletes the block-all filters FIRST and alone; if one cannot be deleted it stops with everything else still installed (stricter but consistent, retried every second). Once block-all is gone the call succeeds and leftover permits and allow-rule filters stay recorded for a best-effort retry (also retried by the next `enter_allow_list`).
+- A failed `panic` on a confirmed allow-list makes the tick retry leaving every second (expired deadline), and a partly failed panic clears the stale "could not leave" warning.
+- An expired temporary rule whose filter could not be removed is kept (and retried) instead of being purged and orphaned; `unblock` keeps failed ids.
+- The service clock is wall time at start plus monotonic elapsed time, so a clock step cannot stretch the 60 s confirmation window.
+- `block_exe`/`allow_exe` call `ensure_provider` first, so rules still work after a `panic` deleted the sublayer.
+- `netgate add` refuses `--allow` together with `--block`.
+- Known and accepted: fixed permits (weight 4) sit above user block rules (weight 3), so a block rule cannot stop that app's loopback, DNS (port 53) or ICMPv6 while allow-list is on; the ICMPv6 permit has no ICMP-type condition (broader than neighbour discovery alone). Narrowing it needs a real-machine test of which ICMPv6 types the ALE layers see.
