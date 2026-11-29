@@ -4,6 +4,7 @@ pub mod client;
 pub mod config;
 pub mod events;
 pub mod path;
+pub mod permits;
 pub mod proto;
 pub mod rule;
 pub mod transfer;
@@ -11,6 +12,7 @@ pub mod transfer;
 pub use config::{Config, ConfigError, Mode};
 pub use events::{EventKind, EventLog, LoggedEvent, NetEvent};
 pub use path::{validate_exe_path, PathError};
+pub use permits::{fixed_permits, FixedPermit, PermitLayer};
 pub use rule::{
     scope_conditions, AppId, Direction, Family, Protocol, Rule, RuleAction, RuleError, Scope,
     ScopeCondition,

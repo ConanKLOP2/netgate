@@ -1,9 +1,10 @@
 //! `netgate` command line client. Talks to the elevated service over the local named pipe.
 //!
 //! netgate status | list | panic | events [after-seq]
-//! netgate add --exe <path> [--out|--in|--both] [--minutes N] [--proto tcp|udp] [--port N|A-B] [--addr IP]
+//! netgate add --exe <path> [--allow] [--out|--in|--both] [--minutes N] [--proto tcp|udp] [--port N|A-B] [--addr IP]
 //! netgate remove <id>
-//! netgate mode block_list
+//! netgate mode block_list | allow_list --yes   (allow_list can cut the network off, see README)
+//! netgate confirm                              (keep allow-list mode within 60 s)
 //! netgate export [file] [--force]    (rules as JSON, to stdout when no file)
 //! netgate import <file>              (all or nothing, duplicates skipped)
 
@@ -18,11 +19,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage:
   netgate status | list | panic | events [after-seq]
-  netgate add --exe <path> [--out|--in|--both] [--minutes N] [--proto tcp|udp] [--port N|A-B] [--addr IP]
+  netgate add --exe <path> [--allow] [--out|--in|--both] [--minutes N] [--proto tcp|udp] [--port N|A-B] [--addr IP]
   netgate remove <id>
   netgate mode block_list
+  netgate mode allow_list --yes   (blocks everything except allowed apps; see README)
+  netgate confirm                 (keep allow-list mode, within 60 s)
   netgate export [file] [--force]
   netgate import <file>";
+
+/// Printed (exit code 2, service not contacted) when `mode allow_list` comes without `--yes`.
+const ALLOW_LIST_WARNING: &str = "WARNING: allow-list mode blocks ALL network traffic except loopback, DHCP, DNS, ICMPv6
+and apps that have an allow rule. It can cut this machine off the network.
+Before you start: make sure you have a second way in (VM, phone hotspot) and add allow rules first.
+What happens: the service installs the filters and starts a 60 second timer. Unless you run
+`netgate confirm` in that time it returns to block_list by itself. `netgate panic`, `netgate mode block_list`
+or closing the service window also restore the network.
+To go ahead: netgate mode allow_list --yes";
 
 /// `--port` value: `N` or `A-B` (inclusive). Port 0 and `A > B` are refused with the core wording.
 fn parse_port(v: &str) -> Result<(u16, u16), String> {
@@ -65,6 +77,29 @@ fn scope_text(s: &Scope) -> String {
     parts.join(" ")
 }
 
+/// One line of `list` output. An allow rule is marked inactive while the mode is block_list.
+fn rule_line(r: &Rule, mode: Mode) -> String {
+    let sc = scope_text(&r.scope);
+    let action = match r.action {
+        RuleAction::Allow => "allow",
+        RuleAction::Block => "block",
+    };
+    let inactive = if r.action == RuleAction::Allow && mode == Mode::BlockList {
+        "  (inactive: allow rules only apply in allow_list mode)"
+    } else {
+        ""
+    };
+    format!(
+        "{:>4}  {action} {:?} {:?}{}{}  expires {:?}{inactive}",
+        r.id,
+        r.direction,
+        r.app,
+        if sc.is_empty() { "" } else { "  scope: " },
+        sc,
+        r.expires_at
+    )
+}
+
 fn parse(args: &[String]) -> Result<Request, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -85,22 +120,34 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 id: id.parse().map_err(|_| "id must be a number")?,
             })
         }
+        Some("confirm") => Ok(Request::ConfirmMode),
         Some("mode") => match args.get(1).map(String::as_str) {
             Some("block_list") => Ok(Request::SetMode {
                 mode: Mode::BlockList,
+                confirm: false,
             }),
-            Some("allow_list") => Ok(Request::SetMode {
-                mode: Mode::AllowList,
-            }),
+            Some("allow_list") => match args.get(2).map(String::as_str) {
+                Some("--yes") if args.len() == 3 => Ok(Request::SetMode {
+                    mode: Mode::AllowList,
+                    confirm: true,
+                }),
+                None => Err(ALLOW_LIST_WARNING.into()),
+                Some(other) => Err(format!(
+                    "unknown option {other}\n(allow_list takes only --yes)"
+                )),
+            },
             _ => Err("mode must be block_list or allow_list".into()),
         },
         Some("add") => {
             let (mut exe, mut dir, mut minutes) = (None, Direction::Outbound, None::<u64>);
+            let mut action = RuleAction::Block;
             let mut scope = Scope::default();
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--exe" => exe = Some(it.next().ok_or("--exe needs a path")?.clone()),
+                    "--allow" => action = RuleAction::Allow,
+                    "--block" => action = RuleAction::Block,
                     "--out" => dir = Direction::Outbound,
                     "--in" => dir = Direction::Inbound,
                     "--both" => dir = Direction::Both,
@@ -141,7 +188,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
                     id: 0,
                     app: AppId::Exe(exe.ok_or("add needs --exe <path>")?),
                     direction: dir,
-                    action: RuleAction::Block,
+                    action,
                     scope,
                     expires_at,
                 },
@@ -276,17 +323,7 @@ fn main() {
         Ok(Response::State { mode, rules }) => {
             println!("mode: {mode:?}");
             for r in rules {
-                let sc = scope_text(&r.scope);
-                println!(
-                    "{:>4}  {:?} {:?} {:?}{}{}  expires {:?}",
-                    r.id,
-                    r.action,
-                    r.direction,
-                    r.app,
-                    if sc.is_empty() { "" } else { "  scope: " },
-                    sc,
-                    r.expires_at
-                );
+                println!("{}", rule_line(&r, mode));
             }
         }
         Ok(Response::Events { events }) => {
@@ -328,6 +365,60 @@ mod tests {
             Request::Add { rule } => Ok(rule.scope),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn mode_allow_list_needs_yes() {
+        let err = parse(&a(&["mode", "allow_list"])).unwrap_err();
+        assert!(err.contains("--yes") && err.contains("60 second"));
+        assert!(parse(&a(&["mode", "allow_list", "--no"])).is_err());
+        assert!(parse(&a(&["mode", "allow_list", "--yes", "x"])).is_err());
+        assert_eq!(
+            parse(&a(&["mode", "allow_list", "--yes"])),
+            Ok(Request::SetMode {
+                mode: Mode::AllowList,
+                confirm: true
+            })
+        );
+        assert_eq!(
+            parse(&a(&["mode", "block_list"])),
+            Ok(Request::SetMode {
+                mode: Mode::BlockList,
+                confirm: false
+            })
+        );
+        assert_eq!(parse(&a(&["confirm"])), Ok(Request::ConfirmMode));
+    }
+
+    #[test]
+    fn add_allow_flag() {
+        let act = |v: &[&str]| match parse(&a(v)).unwrap() {
+            Request::Add { rule } => rule.action,
+            _ => unreachable!(),
+        };
+        assert_eq!(act(&["add", "--exe", r"C:\a.exe"]), RuleAction::Block);
+        assert_eq!(
+            act(&["add", "--exe", r"C:\a.exe", "--allow"]),
+            RuleAction::Allow
+        );
+    }
+
+    #[test]
+    fn list_marks_inactive_allow_rules() {
+        let mut r = Rule {
+            id: 3,
+            app: AppId::Exe(r"C:\a.exe".into()),
+            direction: Direction::Outbound,
+            action: RuleAction::Allow,
+            scope: Scope::default(),
+            expires_at: None,
+        };
+        assert!(rule_line(&r, Mode::BlockList).contains("inactive"));
+        assert!(!rule_line(&r, Mode::AllowList).contains("inactive"));
+        assert!(rule_line(&r, Mode::AllowList).contains("allow"));
+        r.action = RuleAction::Block;
+        assert!(!rule_line(&r, Mode::BlockList).contains("inactive"));
+        assert!(rule_line(&r, Mode::BlockList).contains("block"));
     }
 
     #[test]

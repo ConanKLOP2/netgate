@@ -24,6 +24,11 @@ pub struct Config {
     pub mode: Mode,
     pub next_id: u64,
     pub rules: Vec<Rule>,
+    /// Start in allow-list mode when the stored mode is `AllowList`. Default false: the service
+    /// always boots in block-list mode so a bad rule set can never cut the network off before
+    /// anyone had a chance to confirm.
+    #[serde(default)]
+    pub allow_list_at_start: bool,
 }
 
 impl Default for Config {
@@ -33,6 +38,7 @@ impl Default for Config {
             mode: Mode::BlockList,
             next_id: 1,
             rules: Vec::new(),
+            allow_list_at_start: false,
         }
     }
 }
@@ -157,6 +163,20 @@ mod tests {
     #[test]
     fn default_is_safe_blocklist() {
         assert_eq!(Config::default().mode, Mode::BlockList);
+    }
+
+    #[test]
+    fn old_config_without_new_field_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("old.json");
+        fs::write(
+            &p,
+            r#"{"version":1,"mode":"allow_list","next_id":1,"rules":[]}"#,
+        )
+        .unwrap();
+        let c = Config::load(&p).unwrap();
+        assert_eq!(c.mode, Mode::AllowList);
+        assert!(!c.allow_list_at_start);
     }
 
     #[test]
