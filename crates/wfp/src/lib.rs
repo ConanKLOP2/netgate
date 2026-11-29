@@ -317,7 +317,8 @@ impl Engine {
             filter.filterCondition = conds.as_mut_ptr();
             filter.action.r#type = FWP_ACTION_BLOCK;
             let mut id = 0u64;
-            // SAFETY: every pointer stored in `filter` (name, pkey, conds) and in the conditions (app_id,\n            // range, addr6) outlives the call; see the comment at the top of this loop body.
+            // SAFETY: every pointer stored in `filter` (name, pkey, conds) and in the conditions
+            // (app_id, range, addr6) outlives the call; see the comment at the top of this loop body.
             let rc = unsafe { FwpmFilterAdd0(self.handle, &filter, None, Some(&mut id)) };
             if let Err(e) = check("FwpmFilterAdd0", rc) {
                 // SAFETY: plain call on a valid handle; the transaction is rolled back.
