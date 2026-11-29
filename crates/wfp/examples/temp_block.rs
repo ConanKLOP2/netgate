@@ -4,6 +4,7 @@
 //! Everything disappears when this process ends (timer, Ctrl-C, crash, closing the window).
 #[cfg(windows)]
 fn main() {
+    use netgate_core::Scope;
     use netgate_wfp::{Dir, Engine};
     use std::time::Duration;
 
@@ -21,7 +22,7 @@ fn main() {
     let run = || -> Result<(), netgate_wfp::WfpError> {
         let engine = Engine::open_dynamic()?;
         engine.ensure_provider()?;
-        let ids = engine.block_exe(&path, Dir::Outbound)?;
+        let ids = engine.block_exe(&path, Dir::Outbound, &Scope::default())?;
         println!("blocked {path} outbound with filters {ids:?} for {secs}s");
         for f in engine.list_filters()? {
             println!("  our filter {}: {}", f.id, f.name);

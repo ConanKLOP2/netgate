@@ -1,7 +1,7 @@
 //! `netgate` command line client. Talks to the elevated service over the local named pipe.
 //!
 //! netgate status | list | panic | events [after-seq]
-//! netgate add --exe <path> [--out|--in|--both] [--minutes N]    (always a block rule for now)
+//! netgate add --exe <path> [--out|--in|--both] [--minutes N] [--proto tcp|udp] [--port N|A-B] [--addr IP]
 //! netgate remove <id>
 //! netgate mode block_list
 //! netgate export [file] [--force]    (rules as JSON, to stdout when no file)
@@ -10,18 +10,60 @@
 use netgate_core::client::call;
 use netgate_core::proto::{Request, Response, MAX_LINE};
 use netgate_core::transfer::{export_rules, import_rules, MAX_BYTES};
-use netgate_core::{AppId, Config, Direction, Mode, Rule, RuleAction, Scope};
+use netgate_core::{AppId, Config, Direction, Mode, Protocol, Rule, RuleAction, Scope};
 use std::io::Read;
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage:
   netgate status | list | panic | events [after-seq]
-  netgate add --exe <path> [--out|--in|--both] [--minutes N]
+  netgate add --exe <path> [--out|--in|--both] [--minutes N] [--proto tcp|udp] [--port N|A-B] [--addr IP]
   netgate remove <id>
   netgate mode block_list
   netgate export [file] [--force]
   netgate import <file>";
+
+/// `--port` value: `N` or `A-B` (inclusive). Port 0 and `A > B` are refused with the core wording.
+fn parse_port(v: &str) -> Result<(u16, u16), String> {
+    let num = |s: &str| {
+        s.trim()
+            .parse::<u16>()
+            .map_err(|_| format!("--port must be N or A-B with numbers 1-65535, got {v}"))
+    };
+    let (lo, hi) = match v.split_once('-') {
+        Some((a, b)) => (num(a)?, num(b)?),
+        None => {
+            let n = num(v)?;
+            (n, n)
+        }
+    };
+    if lo == 0 || lo > hi {
+        return Err(netgate_core::RuleError::PortRange.to_string());
+    }
+    Ok((lo, hi))
+}
+
+/// Short text for the scope in `list` output; empty for the default scope.
+fn scope_text(s: &Scope) -> String {
+    let mut parts = Vec::new();
+    match s.protocol {
+        Protocol::Any => {}
+        Protocol::Tcp => parts.push("tcp".to_string()),
+        Protocol::Udp => parts.push("udp".to_string()),
+    }
+    if let Some((lo, hi)) = s.remote_port {
+        parts.push(if lo == hi {
+            format!("port {lo}")
+        } else {
+            format!("port {lo}-{hi}")
+        });
+    }
+    if let Some(a) = s.remote_addr {
+        parts.push(format!("addr {a}"));
+    }
+    parts.join(" ")
+}
 
 fn parse(args: &[String]) -> Result<Request, String> {
     let now = SystemTime::now()
@@ -54,6 +96,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
         },
         Some("add") => {
             let (mut exe, mut dir, mut minutes) = (None, Direction::Outbound, None::<u64>);
+            let mut scope = Scope::default();
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -65,8 +108,29 @@ fn parse(args: &[String]) -> Result<Request, String> {
                         let v = it.next().ok_or("--minutes needs a number")?;
                         minutes = Some(v.parse().map_err(|_| "--minutes must be a number")?);
                     }
+                    "--proto" => {
+                        scope.protocol = match it.next().map(String::as_str) {
+                            Some("tcp") => Protocol::Tcp,
+                            Some("udp") => Protocol::Udp,
+                            _ => return Err("--proto must be tcp or udp".into()),
+                        };
+                    }
+                    "--port" => {
+                        let v = it.next().ok_or("--port needs N or A-B")?;
+                        scope.remote_port = Some(parse_port(v)?);
+                    }
+                    "--addr" => {
+                        let v = it.next().ok_or("--addr needs an IP address")?;
+                        let ip: IpAddr = v.parse().map_err(|_| {
+                            format!("--addr must be an IPv4 or IPv6 address, got {v}")
+                        })?;
+                        scope.remote_addr = Some(ip);
+                    }
                     other => return Err(format!("unknown option {other}")),
                 }
+            }
+            if scope.remote_port.is_some() && scope.protocol == Protocol::Any {
+                return Err(netgate_core::RuleError::PortWithoutProtocol.to_string());
             }
             let expires_at = match minutes {
                 Some(m) => Some(Rule::expiry_after_minutes(now, m).ok_or("--minutes too large")?),
@@ -78,7 +142,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
                     app: AppId::Exe(exe.ok_or("add needs --exe <path>")?),
                     direction: dir,
                     action: RuleAction::Block,
-                    scope: Scope::default(),
+                    scope,
                     expires_at,
                 },
             })
@@ -212,9 +276,16 @@ fn main() {
         Ok(Response::State { mode, rules }) => {
             println!("mode: {mode:?}");
             for r in rules {
+                let sc = scope_text(&r.scope);
                 println!(
-                    "{:>4}  {:?} {:?} {:?}  expires {:?}",
-                    r.id, r.action, r.direction, r.app, r.expires_at
+                    "{:>4}  {:?} {:?} {:?}{}{}  expires {:?}",
+                    r.id,
+                    r.action,
+                    r.direction,
+                    r.app,
+                    if sc.is_empty() { "" } else { "  scope: " },
+                    sc,
+                    r.expires_at
                 );
             }
         }
@@ -241,5 +312,92 @@ fn main() {
             eprintln!("error: {m}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn scope_of(v: &[&str]) -> Result<Scope, String> {
+        match parse(&a(v))? {
+            Request::Add { rule } => Ok(rule.scope),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn port_forms() {
+        assert_eq!(parse_port("443"), Ok((443, 443)));
+        assert_eq!(parse_port("5000-5010"), Ok((5000, 5010)));
+        assert!(parse_port("0").is_err());
+        assert!(parse_port("0-5").is_err());
+        assert!(parse_port("9-5").is_err());
+        assert!(parse_port("65536").is_err());
+        assert!(parse_port("x").is_err());
+        assert!(parse_port("1-").is_err());
+        assert!(parse_port("-").is_err());
+    }
+
+    #[test]
+    fn add_scope_options() {
+        let base = ["add", "--exe", r"C:\a.exe"];
+        let s = scope_of(&base).unwrap();
+        assert_eq!(s, Scope::default());
+        let mut v = base.to_vec();
+        v.extend([
+            "--proto",
+            "udp",
+            "--port",
+            "5000-5010",
+            "--addr",
+            "2001:db8::1",
+        ]);
+        let s = scope_of(&v).unwrap();
+        assert_eq!(s.protocol, Protocol::Udp);
+        assert_eq!(s.remote_port, Some((5000, 5010)));
+        assert_eq!(s.remote_addr, Some("2001:db8::1".parse().unwrap()));
+        let mut v = base.to_vec();
+        v.extend(["--addr", "10.0.0.1"]);
+        assert!(scope_of(&v).unwrap().remote_addr.is_some());
+    }
+
+    #[test]
+    fn add_scope_errors() {
+        let base = ["add", "--exe", r"C:\a.exe"];
+        for extra in [
+            vec!["--port", "80"],
+            vec!["--proto", "icmp"],
+            vec!["--proto"],
+            vec!["--proto", "tcp", "--port", "0"],
+            vec!["--proto", "tcp", "--port", "9-5"],
+            vec!["--addr", "10.0.0.0/8"],
+            vec!["--addr", "example.com"],
+        ] {
+            let mut v = base.to_vec();
+            v.extend(extra.clone());
+            assert!(scope_of(&v).is_err(), "{extra:?}");
+        }
+        let mut v = base.to_vec();
+        v.extend(["--port", "80"]);
+        assert_eq!(
+            scope_of(&v).unwrap_err(),
+            "a port needs protocol tcp or udp"
+        );
+    }
+
+    #[test]
+    fn scope_text_shapes() {
+        assert_eq!(scope_text(&Scope::default()), "");
+        let s = Scope {
+            protocol: Protocol::Tcp,
+            remote_port: Some((80, 80)),
+            remote_addr: Some("1.2.3.4".parse().unwrap()),
+        };
+        assert_eq!(scope_text(&s), "tcp port 80 addr 1.2.3.4");
     }
 }

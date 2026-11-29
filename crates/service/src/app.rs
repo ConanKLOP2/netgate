@@ -44,7 +44,7 @@ impl Enforcer for WfpEnforcer {
         };
         let ids = self
             .engine
-            .block_exe(path, dir)
+            .block_exe(path, dir, &rule.scope)
             .map_err(|e| e.to_string())?;
         self.ids.insert(rule.id, ids);
         Ok(())

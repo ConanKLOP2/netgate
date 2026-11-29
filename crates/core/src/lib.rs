@@ -11,4 +11,7 @@ pub mod transfer;
 pub use config::{Config, ConfigError, Mode};
 pub use events::{EventKind, EventLog, LoggedEvent, NetEvent};
 pub use path::{validate_exe_path, PathError};
-pub use rule::{AppId, Direction, Protocol, Rule, RuleAction, RuleError, Scope};
+pub use rule::{
+    scope_conditions, AppId, Direction, Family, Protocol, Rule, RuleAction, RuleError, Scope,
+    ScopeCondition,
+};

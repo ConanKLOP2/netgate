@@ -9,3 +9,10 @@ Same safety as `MANUAL_TEST_M2.md`: dynamic session, closing the service window 
 4. `cargo run -p netgate -- add --exe ...` again, then `cargo run -p netgate -- panic`: rules and filters are gone.
 5. From a NON-elevated shell: `netgate status` must say access denied.
 6. `netgate mode allow_list` must be refused.
+7. Scopes (each rule: add, check the behaviour, then `remove <id>` or `panic`):
+   - `--proto tcp`: TCP of the app is blocked, its UDP (for example DNS or QUIC) still works.
+   - `--proto tcp --port 443`: only connections to port 443 fail, other ports still work.
+   - `--proto tcp --port 8000-8100`: ports inside the range fail, ports just outside (7999, 8101) work.
+   - `--addr <an IPv4 of a site>`: only that address fails; an IPv6 address `--addr <IPv6>` leaves IPv4 traffic alone.
+   - `netgate list` shows `scope: ...` for each rule; `--port 80` without `--proto`, `--port 0` and `--port 9-5` are refused.
+   - `netgate export` then `import` keeps the scope.

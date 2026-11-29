@@ -57,6 +57,50 @@ impl Default for Scope {
     }
 }
 
+/// IP family of a WFP layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    V4,
+    V6,
+}
+
+/// One extra filter condition derived from a [`Scope`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeCondition {
+    /// IP protocol number (6 = TCP, 17 = UDP).
+    Protocol(u8),
+    /// Remote port, inclusive range (`lo == hi` is a single port).
+    RemotePort(u16, u16),
+    /// Remote address; its family always matches the layer it was produced for.
+    RemoteAddr(IpAddr),
+}
+
+/// Conditions the scope adds to a filter on a layer of `family`, or `None` when the scope can
+/// never match on that layer (a remote address of the other family): the caller then adds no
+/// filter on that layer at all. A scope without an address applies to both families.
+pub fn scope_conditions(scope: &Scope, family: Family) -> Option<Vec<ScopeCondition>> {
+    let mut out = Vec::new();
+    match scope.protocol {
+        Protocol::Any => {}
+        Protocol::Tcp => out.push(ScopeCondition::Protocol(6)),
+        Protocol::Udp => out.push(ScopeCondition::Protocol(17)),
+    }
+    if let Some((lo, hi)) = scope.remote_port {
+        out.push(ScopeCondition::RemotePort(lo, hi));
+    }
+    if let Some(addr) = scope.remote_addr {
+        let same = matches!(
+            (addr, family),
+            (IpAddr::V4(_), Family::V4) | (IpAddr::V6(_), Family::V6)
+        );
+        if !same {
+            return None;
+        }
+        out.push(ScopeCondition::RemoteAddr(addr));
+    }
+    Some(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     pub id: u64,
@@ -171,6 +215,77 @@ mod tests {
         assert_eq!(r.validate(), Err(RuleError::PortRange));
         r.scope.remote_port = Some((9, 5));
         assert_eq!(r.validate(), Err(RuleError::PortRange));
+    }
+
+    #[test]
+    fn default_scope_adds_no_conditions() {
+        for f in [Family::V4, Family::V6] {
+            assert_eq!(scope_conditions(&Scope::default(), f), Some(vec![]));
+        }
+    }
+
+    #[test]
+    fn protocol_and_port_conditions() {
+        let tcp = Scope {
+            protocol: Protocol::Tcp,
+            remote_port: Some((443, 443)),
+            remote_addr: None,
+        };
+        let want = vec![
+            ScopeCondition::Protocol(6),
+            ScopeCondition::RemotePort(443, 443),
+        ];
+        assert_eq!(scope_conditions(&tcp, Family::V4), Some(want.clone()));
+        assert_eq!(scope_conditions(&tcp, Family::V6), Some(want));
+        let udp = Scope {
+            protocol: Protocol::Udp,
+            remote_port: Some((5000, 5010)),
+            remote_addr: None,
+        };
+        assert_eq!(
+            scope_conditions(&udp, Family::V4),
+            Some(vec![
+                ScopeCondition::Protocol(17),
+                ScopeCondition::RemotePort(5000, 5010)
+            ])
+        );
+        let tcp_only = Scope {
+            protocol: Protocol::Tcp,
+            ..Scope::default()
+        };
+        assert_eq!(
+            scope_conditions(&tcp_only, Family::V6),
+            Some(vec![ScopeCondition::Protocol(6)])
+        );
+    }
+
+    #[test]
+    fn address_applies_only_to_its_own_family() {
+        let v4: IpAddr = "10.1.2.3".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let s4 = Scope {
+            remote_addr: Some(v4),
+            ..Scope::default()
+        };
+        assert_eq!(
+            scope_conditions(&s4, Family::V4),
+            Some(vec![ScopeCondition::RemoteAddr(v4)])
+        );
+        assert_eq!(scope_conditions(&s4, Family::V6), None);
+        let s6 = Scope {
+            protocol: Protocol::Udp,
+            remote_port: Some((53, 53)),
+            remote_addr: Some(v6),
+        };
+        assert_eq!(scope_conditions(&s6, Family::V4), None);
+        assert_eq!(
+            scope_conditions(&s6, Family::V6),
+            Some(vec![
+                ScopeCondition::Protocol(17),
+                ScopeCondition::RemotePort(53, 53),
+                ScopeCondition::RemoteAddr(v6)
+            ])
+        );
     }
 
     #[test]

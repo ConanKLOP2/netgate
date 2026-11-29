@@ -84,3 +84,19 @@ Limits: the pipe line cap is 64 KiB (`MAX_LINE`), so one import carries only a f
 must be split. Imported rules are only as enforceable as `Add` ones (block + exe + no scope today); a file with allow rules is
 refused as a whole. Case-insensitive duplicate matching may skip a rule that differs only by case. No UI yet.
 Reverse: revert the PR; `core` model and config are untouched.
+
+## D9 (2026-11-29): Enforce rule scopes for exe block rules
+What: `core::rule::scope_conditions(&Scope, Family) -> Option<Vec<ScopeCondition>>` is the pure decision (no Windows): protocol
+tcp/udp gives IP protocol 6/17, `remote_port` gives one port (lo == hi) or an inclusive range, `remote_addr` gives an address
+condition. A remote address of the other IP family returns `None`, so that layer gets no filter at all (an IPv4 address adds
+filters only on the V4 layers, IPv6 only on the V6 layers); without an address both families are filtered as before.
+`wfp::Engine::block_exe(path, dir, &Scope)` adds `FWPM_CONDITION_IP_PROTOCOL` (UINT8), `FWPM_CONDITION_IP_REMOTE_PORT` (UINT16
+with MATCH_EQUAL, or a `FWP_RANGE0` with MATCH_RANGE) and `FWPM_CONDITION_IP_REMOTE_ADDRESS` (IPv4 UINT32 host order, IPv6 a
+16 byte array) next to the existing app id condition, still in one transaction. `proto::unsupported` no longer refuses scopes
+(allow rules and non-exe apps are still refused). CLI: `netgate add --proto tcp|udp --port N|A-B --addr IP`; `list` shows the scope.
+Not covered: local port or address, CIDR ranges, address lists, ICMP (no ICMP type/code), a port range without a protocol,
+UI controls for scopes. IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are treated as IPv6: the rule lands on the V6 layers only
+and does not match a plain IPv4 connection; give the IPv4 form instead. Rules are duplicates only when the whole scope is equal.
+Limits: the WFP conditions were built and linted but NOT verified against a real WFP engine in this session; run the extra steps
+in `docs/MANUAL_TEST_M3.md` before relying on them. A scoped rule whose family never matches (impossible today) adds no filter.
+Reverse: revert the PR; stored rules with a scope would then be refused again by `unsupported`.
