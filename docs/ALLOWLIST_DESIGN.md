@@ -1,6 +1,8 @@
-# Allow-list mode (block by default): design, NOT implemented yet
+# Allow-list mode (block by default): design, implemented (see D10)
 
-Status: proposal for the user's approval. This is the one feature that can cut the machine off the network, so the safety
+Status: **implemented, unverified on a real machine** (decision D10 in DECISIONS.md, `MANUAL_TEST_ALLOWLIST.md`).
+The user approved the proposals below (DNS port 53 for every app in v1, 60 second window, never on at boot by default).
+This is the one feature that can cut the machine off the network, so the safety
 mechanisms below are part of the feature, not extras. Nothing here has been run on a real machine.
 
 ## What it does

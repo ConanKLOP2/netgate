@@ -29,19 +29,55 @@ struct WfpEnforcer {
     // Declared before `engine`: fields drop in order, the subscription must go first.
     _subscription: Option<Subscription>,
     engine: Engine,
+    /// Filter ids per rule id (block rules and allow rules).
     ids: HashMap<u64, Vec<u64>>,
+    /// Filter ids of the block-all filters while allow-list mode is installed.
+    block_all_ids: Vec<u64>,
+    /// Filter ids of the fixed permits (and any leftovers a failed leave must still retry).
+    set_ids: Vec<u64>,
+    /// Rule ids in `ids` that are allow-rule filters; they go away together with `set_ids`.
+    allow_rule_ids: Vec<u64>,
+}
+
+fn exe_args(rule: &Rule) -> Result<(&str, Dir), String> {
+    let netgate_core::AppId::Exe(path) = &rule.app else {
+        return Err("only exe rules".into());
+    };
+    let dir = match rule.direction {
+        Direction::Outbound => Dir::Outbound,
+        Direction::Inbound => Dir::Inbound,
+        Direction::Both => Dir::Both,
+    };
+    Ok((path, dir))
+}
+
+impl WfpEnforcer {
+    /// Record the filters of an allow rule. Ids left over from an earlier failed delete are kept
+    /// (appended to), never overwritten: an untracked live permit could not be removed any more.
+    fn record_allow(&mut self, rule_id: u64, ids: Vec<u64>) {
+        self.ids.entry(rule_id).or_default().extend(ids);
+        if !self.allow_rule_ids.contains(&rule_id) {
+            self.allow_rule_ids.push(rule_id);
+        }
+    }
+
+    /// Delete filters; ids that fail to delete are kept in the returned list so a later call retries.
+    fn remove_ids(&self, ids: Vec<u64>) -> (Vec<u64>, Option<String>) {
+        let mut failed = Vec::new();
+        let mut err = None;
+        for id in ids {
+            if let Err(e) = self.engine.remove_filter_if_exists(id) {
+                failed.push(id);
+                err = Some(e.to_string());
+            }
+        }
+        (failed, err)
+    }
 }
 
 impl Enforcer for WfpEnforcer {
     fn block(&mut self, rule: &Rule) -> Result<(), String> {
-        let netgate_core::AppId::Exe(path) = &rule.app else {
-            return Err("only exe rules".into());
-        };
-        let dir = match rule.direction {
-            Direction::Outbound => Dir::Outbound,
-            Direction::Inbound => Dir::Inbound,
-            Direction::Both => Dir::Both,
-        };
+        let (path, dir) = exe_args(rule)?;
         let ids = self
             .engine
             .block_exe(path, dir, &rule.scope)
@@ -50,26 +86,118 @@ impl Enforcer for WfpEnforcer {
         Ok(())
     }
 
+    fn allow(&mut self, rule: &Rule) -> Result<(), String> {
+        let (path, dir) = exe_args(rule)?;
+        let ids = self
+            .engine
+            .allow_exe(path, dir, &rule.scope)
+            .map_err(|e| e.to_string())?;
+        self.record_allow(rule.id, ids);
+        Ok(())
+    }
+
     fn unblock(&mut self, rule_id: u64) -> Result<(), String> {
-        let mut last = Ok(());
-        for id in self.ids.remove(&rule_id).unwrap_or_default() {
-            if let Err(e) = self.engine.remove_filter(id) {
-                last = Err(e.to_string());
+        let ids = self.ids.remove(&rule_id).unwrap_or_default();
+        let (failed, err) = self.remove_ids(ids);
+        if failed.is_empty() {
+            self.allow_rule_ids.retain(|r| *r != rule_id);
+        } else {
+            // Keep the failed ids (and the allow marker) so a later unblock or leave retries them.
+            self.ids.insert(rule_id, failed);
+        }
+        err.map_or(Ok(()), Err)
+    }
+
+    fn enter_allow_list(&mut self, allow_rules: &[Rule]) -> Result<(), String> {
+        if !self.block_all_ids.is_empty() {
+            return Err("allow-list filters are already installed".into());
+        }
+        // Leftovers of an earlier leave (permits that failed to delete) are retried first.
+        let stale = std::mem::take(&mut self.set_ids);
+        let (stale_failed, _) = self.remove_ids(stale);
+        self.set_ids = stale_failed;
+        for rule in std::mem::take(&mut self.allow_rule_ids) {
+            let ids = self.ids.remove(&rule).unwrap_or_default();
+            let (failed, _) = self.remove_ids(ids);
+            if !failed.is_empty() {
+                self.ids.insert(rule, failed);
+                self.allow_rule_ids.push(rule);
             }
         }
-        last
+        let mut specs = Vec::new();
+        let mut rules = Vec::new();
+        for r in allow_rules {
+            let (path, dir) = exe_args(r)?;
+            specs.push((path.to_string(), dir, r.scope.clone()));
+            rules.push(r.id);
+        }
+        // One transaction inside: on error nothing was installed and nothing is recorded.
+        let got = self
+            .engine
+            .enter_allow_list(&specs)
+            .map_err(|e| e.to_string())?;
+        self.block_all_ids = got.block_all;
+        self.set_ids.extend(got.set);
+        for (id, ids) in rules.into_iter().zip(got.rules) {
+            self.record_allow(id, ids);
+        }
+        Ok(())
+    }
+
+    fn leave_allow_list(&mut self) -> Result<(), String> {
+        // Id based on purpose: only filters this process recorded are deleted. The dynamic
+        // session and `panic` (provider-wide) are the fallbacks.
+        //
+        // Order matters: the block-all filters go FIRST and alone. If any of them cannot be
+        // deleted we stop and report the error with everything else still installed (a stricter
+        // but consistent state that the next call retries); we never delete the permits while
+        // block-all remains. Once block-all is gone the machine is open, so the leftovers
+        // (permits, allow-rule filters) are removed best effort and stay recorded for a retry
+        // without making the call fail.
+        let block_all = std::mem::take(&mut self.block_all_ids);
+        let (failed, err) = self.remove_ids(block_all);
+        if !failed.is_empty() {
+            self.block_all_ids = failed;
+            return Err(err.unwrap_or_else(|| "could not remove block-all".into()));
+        }
+        let set = std::mem::take(&mut self.set_ids);
+        let (failed, _) = self.remove_ids(set);
+        self.set_ids = failed;
+        for rule in std::mem::take(&mut self.allow_rule_ids) {
+            let ids = self.ids.remove(&rule).unwrap_or_default();
+            let (failed, _) = self.remove_ids(ids);
+            if !failed.is_empty() {
+                self.ids.insert(rule, failed);
+                self.allow_rule_ids.push(rule);
+            }
+        }
+        Ok(())
     }
 
     fn panic(&mut self) -> Result<usize, String> {
+        // Forget the recorded ids only after the provider-wide removal succeeded: on a partial
+        // failure they are all still needed by a retry (`leave_allow_list`, `unblock`).
+        let n = self.engine.remove_all().map_err(|e| e.to_string())?;
         self.ids.clear();
-        self.engine.remove_all().map_err(|e| e.to_string())
+        self.block_all_ids.clear();
+        self.set_ids.clear();
+        self.allow_rule_ids.clear();
+        Ok(n)
     }
 }
 
+/// Seconds used for rule expiry and the allow-list confirmation deadline. Wall clock at start plus
+/// the monotonic time since, so a clock step (VM time sync, manual change, resume) can never stretch
+/// the 60 second confirmation window; a clock set before 1970 reads as 0 at start only.
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    static BASE: std::sync::OnceLock<(u64, std::time::Instant)> = std::sync::OnceLock::new();
+    let (wall, start) = BASE.get_or_init(|| {
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        (wall, std::time::Instant::now())
+    });
+    wall.saturating_add(start.elapsed().as_secs())
 }
 
 fn config_path() -> Result<PathBuf, String> {
@@ -103,6 +231,9 @@ pub fn run() -> Result<(), String> {
             _subscription: subscription,
             engine,
             ids: HashMap::new(),
+            block_all_ids: Vec::new(),
+            set_ids: Vec::new(),
+            allow_rule_ids: Vec::new(),
         },
     );
     ctl.events = log;
@@ -111,15 +242,16 @@ pub fn run() -> Result<(), String> {
     }
     let ctl = Arc::new(Mutex::new(ctl));
 
-    // Expiry timer.
+    // Expiry and allow-list revert timer. Every second so an unconfirmed allow-list mode is
+    // reverted promptly.
     {
         let ctl = Arc::clone(&ctl);
         let path = path.clone();
         std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_secs(1));
             if let Ok(mut c) = ctl.lock() {
                 if c.tick(now()) {
-                    let _ = c.cfg.save(&path);
+                    let _ = c.config_to_save().save(&path);
                 }
             }
         });
@@ -217,7 +349,7 @@ fn dispatch(
     };
     let (resp, changed) = c.handle(req, now());
     if changed {
-        if let Err(e) = c.cfg.save(cfg_path) {
+        if let Err(e) = c.config_to_save().save(cfg_path) {
             return Response::Error {
                 message: format!("applied but could not save config: {e}"),
             };

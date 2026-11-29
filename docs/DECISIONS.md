@@ -100,3 +100,67 @@ and does not match a plain IPv4 connection; give the IPv4 form instead. Rules ar
 Limits: the WFP conditions were built and linted but NOT verified against a real WFP engine in this session; run the extra steps
 in `docs/MANUAL_TEST_M3.md` before relying on them. A scoped rule whose family never matches (impossible today) adds no filter.
 Reverse: revert the PR; stored rules with a scope would then be refused again by `unsupported`.
+
+## D10 (2026-11-29): Allow-list mode (block by default) with a dead-man switch
+What: implements `docs/ALLOWLIST_DESIGN.md` as approved (DNS port 53 for every app in v1, 60 second window, never on at boot
+by default). **The WFP part has never run on a real machine; only build, clippy and the pure unit tests ran.**
+- `core::Config.allow_list_at_start` (serde default false, `CONFIG_VERSION` stays 1, old files load). `Controller::startup`
+  falls back to block-list with a warning unless the flag is set; with the flag it enters allow-list without a timer, only after
+  `enter_allow_list` succeeded (else block-list plus warning).
+- Protocol: `SetMode{mode, confirm}` (`confirm` defaults to false) and `ConfirmMode`. `SetMode{allow_list, confirm:false}` is
+  refused with an explanation. With `confirm:true` the controller calls `Enforcer::enter_allow_list`; on error it stays in
+  block-list; on success the mode is AllowList and a deadline `now + ALLOW_LIST_CONFIRM_SECS (60)` starts. `ConfirmMode`
+  before the deadline keeps the mode; `tick(now)` (the service ticks every 1 s, `handle` ticks first) calls `leave_allow_list`
+  once `now >= deadline` and retries every tick if that fails (the mode stays AllowList, `Status` shows a WARNING). Enabling
+  twice, confirming twice, confirming after expiry are errors. `SetMode{block_list}` and `Panic` leave allow-list and clear
+  the timer; if leaving fails the mode and timer stay so nothing is half-way. `Status` shows the seconds left.
+- `Controller::config_to_save()` writes mode BlockList while a confirmation is pending, so a crash or reboot before
+  confirming can never come back in allow-list mode, even with `allow_list_at_start`. The service saves through it.
+- Allow rules (exe only, scopes as D9) are accepted. In block-list they are stored and have no effect (`netgate list` marks
+  them inactive). `Enforcer` gained `allow`, `enter_allow_list(&[Rule])`, `leave_allow_list`; `unblock(id)` removes either
+  kind. In allow-list, add/remove of an allow rule applies/removes its filter at once.
+- wfp: `Engine::enter_allow_list(&[(path, Dir, Scope)])` adds block-all (4 ALE layers, no conditions, BLOCK), every entry of
+  `core::fixed_permits()` (pure data, unit tested: loopback x4 via `FWPM_CONDITION_FLAGS`/`IS_LOOPBACK` ALL_SET, DHCPv4 UDP
+  out remote 67 at CONNECT_V4 and local 68 at RECV_ACCEPT_V4, DHCPv6 UDP out remote 547 at CONNECT_V6 and local 546 at
+  RECV_ACCEPT_V6, DNS UDP+TCP remote 53 at CONNECT_V4/V6, ICMPv6 proto 58 at CONNECT_V6/RECV_ACCEPT_V6) and the allow rules,
+  in ONE transaction (`Txn` guard aborts on any early return). It also calls `ensure_provider` first (panic deletes provider
+  and sublayer). It refuses to run if the permit list were empty.
+- Weights (explicit `FWP_UINT8`, all in our sublayer; a higher range always beats a lower one):
+
+  | Constant | Value | Used for |
+  |---|---|---|
+  | `WEIGHT_BLOCK_ALL` | 1 | block-all of allow-list mode |
+  | `WEIGHT_ALLOW_RULE` | 2 | user allow rules |
+  | `WEIGHT_BLOCK_RULE` | 3 | user block rules, **now also in block-list mode** (previously no explicit weight) |
+  | `WEIGHT_FIXED_PERMIT` | 4 | loopback, DHCP, DNS, ICMPv6 |
+
+  Consequence: a user block rule cannot block loopback/DHCP/DNS/ICMPv6 of that app while allow-list mode is on (permits win).
+  Outside allow-list mode no permit exists, so block rules behave as before apart from the explicit weight.
+- Pointer lifetimes in wfp: all in `add_filter` (the only `FwpmFilterAdd0` call) and callers. Name, provider key and the
+  condition slice are locals/params of `add_filter`. App-id blobs are RAII (`AppIdBlob`, freed on drop) and in
+  `enter_allow_list` held in a Vec declared before the `Txn`, so they outlive the transaction. Range and IPv6 address values
+  live in per-layer locals of `add_exe_filters`, declared before `conds` and never moved. Permit conditions store values inline.
+- Service: ids per rule id plus `set_ids` for block-all/permits and `allow_rule_ids`; `leave_allow_list` deletes exactly the
+  recorded ids (a missing filter counts as deleted, failures stay recorded for the retry). No name-prefix provider-wide
+  enumeration fallback was added: it would risk touching more than the recorded set; `panic` and the dynamic session are the
+  fallbacks.
+- CLI: `netgate mode allow_list --yes` (without it: warning, exit 2, service not contacted), `netgate mode block_list`,
+  `netgate confirm`, `netgate add --allow` (also `--block`), `list` shows allow/block and marks inactive allow rules.
+Deviations from the design doc: `Enforcer::enter_allow_list` takes the stored allow rules as a parameter (the enforcer does
+not know the rules otherwise); the "refuse to enable with zero fixed permits" check lives in `Engine::enter_allow_list` (the
+controller has no view of the permits); `config_to_save` (never persist an unconfirmed allow-list) is an addition.
+Not verified: every WFP call of this feature (the permits really letting DHCP/DNS/IPv6 through, weight ordering, whether UDP
+replies need more permits, Windows Firewall blocks which still win across sublayers), the 1 s tick under load, and the UI (not
+touched: it still shows the old "unsupported" strings and has no countdown dialog).
+Reverse: revert the PR.
+
+### D10 addendum: fixes after the adversarial review of PR 15
+- `panic` forgets recorded filter ids only after the provider-wide removal succeeded; `remove_all` keeps deleting after a failure and reports the first error, so block-all is never left behind because an unrelated delete failed.
+- `leave_allow_list` deletes the block-all filters FIRST and alone; if one cannot be deleted it stops with everything else still installed (stricter but consistent, retried every second). Once block-all is gone the call succeeds and leftover permits and allow-rule filters stay recorded for a best-effort retry (also retried by the next `enter_allow_list`).
+- A failed `panic` on a confirmed allow-list makes the tick retry leaving every second (expired deadline), and a partly failed panic clears the stale "could not leave" warning.
+- An expired temporary rule whose filter could not be removed is kept (and retried) instead of being purged and orphaned; `unblock` keeps failed ids.
+- The service clock is wall time at start plus monotonic elapsed time, so a clock step cannot stretch the 60 s confirmation window.
+- `block_exe`/`allow_exe` call `ensure_provider` first, so rules still work after a `panic` deleted the sublayer.
+- `netgate add` refuses `--allow` together with `--block`.
+- Known and accepted: fixed permits (weight 4) sit above user block rules (weight 3), so a block rule cannot stop that app's loopback, DNS (port 53) or ICMPv6 while allow-list is on; the ICMPv6 permit has no ICMP-type condition (broader than neighbour discovery alone). Narrowing it needs a real-machine test of which ICMPv6 types the ALE layers see.
+- Round 2 of the review (all fixed): `allow_rules(now)` never grants an expired rule that is only kept because its filter delete failed; import duplicate detection ignores such dying rules; `status` and a repeated enable say "reverting" instead of pointing at `netgate confirm` once the deadline has passed; the service appends (never overwrites) filter ids of an allow rule and retries leftover allow-rule filters on the next enter.

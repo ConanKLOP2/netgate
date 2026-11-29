@@ -10,7 +10,10 @@
 #![cfg(windows)]
 
 pub mod events;
-use netgate_core::{scope_conditions, validate_exe_path, Family, Scope, ScopeCondition};
+use netgate_core::{
+    fixed_permits, scope_conditions, validate_exe_path, Family, FixedPermit, PermitLayer, Scope,
+    ScopeCondition,
+};
 use std::fmt;
 use std::mem::zeroed;
 use std::net::IpAddr;
@@ -28,6 +31,20 @@ pub const SUBLAYER_KEY: GUID = GUID::from_u128(0xb3d94f17_8a6c_4e25_91d0_5f2e8c7
 const RPC_C_AUTHN_DEFAULT: u32 = 0xFFFF_FFFF;
 const ERROR_SUCCESS: u32 = 0;
 const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
+const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
+
+// Explicit filter weights, all in our own sublayer. They are `FWP_UINT8` values (0..=15): WFP maps
+// such a value to a weight *range* and orders filters of different ranges strictly, so a higher
+// constant always wins over a lower one; inside one range WFP ranks by condition specificity.
+// Within a sublayer the matching filter with the highest weight decides.
+/// Block-all of allow-list mode: lowest, anything more specific overrides it.
+pub const WEIGHT_BLOCK_ALL: u8 = 1;
+/// User allow rules: above block-all.
+pub const WEIGHT_ALLOW_RULE: u8 = 2;
+/// User block rules (also in block-list mode): above allow rules, so an explicit block wins.
+pub const WEIGHT_BLOCK_RULE: u8 = 3;
+/// Fixed permits (loopback, DHCP, DNS, ICMPv6): highest, a user rule can never cut recovery off.
+pub const WEIGHT_FIXED_PERMIT: u8 = 4;
 
 #[derive(Debug)]
 pub enum WfpError {
@@ -98,6 +115,92 @@ pub enum Dir {
 pub struct FilterInfo {
     pub id: u64,
     pub name: String,
+}
+
+/// Ids of the filters installed by [`Engine::enter_allow_list`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AllowListIds {
+    /// The block-all filters (one per ALE layer). Kept apart so leaving the mode can remove
+    /// these FIRST: once they are gone the machine is open again, whatever else fails.
+    pub block_all: Vec<u64>,
+    /// The fixed permits.
+    pub set: Vec<u64>,
+    /// One id list per allow rule, in the order the rules were passed in.
+    pub rules: Vec<Vec<u64>>,
+}
+
+/// A WFP application id blob (from `FwpmGetAppIdFromFileName0`), freed on drop. Conditions hold the
+/// raw pointer, so a value must outlive every `FwpmFilterAdd0` that uses it.
+struct AppIdBlob(*mut FWP_BYTE_BLOB);
+
+impl Drop for AppIdBlob {
+    fn drop(&mut self) {
+        // SAFETY: the pointer was allocated by WFP, is never null here and is freed exactly once.
+        unsafe { FwpmFreeMemory0(std::ptr::from_mut(&mut self.0).cast()) };
+    }
+}
+
+/// Validate and canonicalise an exe path, then resolve its WFP app id.
+fn prepare_exe(path: &str) -> Result<(String, AppIdBlob), WfpError> {
+    let clean = validate_exe_path(path).map_err(|e| WfpError::Path(e.to_string()))?;
+    let canon = std::fs::canonicalize(&clean).map_err(|e| WfpError::Path(e.to_string()))?;
+    let canon = canon.to_string_lossy();
+    let canon = canon.strip_prefix("\\\\?\\").unwrap_or(&canon);
+    if !canon.eq_ignore_ascii_case(&clean) {
+        return Err(WfpError::Path(format!(
+            "path resolves elsewhere ({canon}); use the real path"
+        )));
+    }
+    let wpath = wide(&clean);
+    let mut app_id: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
+    // SAFETY: `wpath` is NUL terminated; `app_id` is a valid out pointer.
+    let rc =
+        unsafe { FwpmGetAppIdFromFileName0(windows::core::PCWSTR(wpath.as_ptr()), &mut app_id) };
+    check("FwpmGetAppIdFromFileName0", rc)?;
+    Ok((clean, AppIdBlob(app_id)))
+}
+
+fn layer_guid(l: PermitLayer) -> GUID {
+    match l {
+        PermitLayer::ConnectV4 => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        PermitLayer::ConnectV6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        PermitLayer::RecvAcceptV4 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+        PermitLayer::RecvAcceptV6 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+    }
+}
+
+/// An open WFP transaction; dropping it without `commit` aborts it, so every early return rolls back.
+struct Txn<'a> {
+    engine: &'a Engine,
+    open: bool,
+}
+
+impl<'a> Txn<'a> {
+    fn begin(engine: &'a Engine) -> Result<Self, WfpError> {
+        // SAFETY: plain call on a valid handle.
+        check("FwpmTransactionBegin0", unsafe {
+            FwpmTransactionBegin0(engine.handle, 0)
+        })?;
+        Ok(Self { engine, open: true })
+    }
+
+    fn commit(mut self) -> Result<(), WfpError> {
+        // Commit ends the transaction whether it succeeds or not, so nothing is left to abort.
+        self.open = false;
+        // SAFETY: plain call on a valid handle.
+        check("FwpmTransactionCommit0", unsafe {
+            FwpmTransactionCommit0(self.engine.handle)
+        })
+    }
+}
+
+impl Drop for Txn<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            // SAFETY: plain call on a valid handle; the transaction is rolled back.
+            unsafe { FwpmTransactionAbort0(self.engine.handle) };
+        }
+    }
 }
 
 pub struct Engine {
@@ -187,36 +290,172 @@ impl Engine {
     ///
     /// The path is validated lexically, then must equal its own canonical form on disk (this
     /// rejects links, junctions and 8.3 names). Use with [`Engine::open_dynamic`] for experiments.
+    /// The filters carry the explicit weight [`WEIGHT_BLOCK_RULE`].
     pub fn block_exe(&self, path: &str, dir: Dir, scope: &Scope) -> Result<Vec<u64>, WfpError> {
-        let clean = validate_exe_path(path).map_err(|e| WfpError::Path(e.to_string()))?;
-        let canon = std::fs::canonicalize(&clean).map_err(|e| WfpError::Path(e.to_string()))?;
-        let canon = canon.to_string_lossy();
-        let canon = canon.strip_prefix("\\\\?\\").unwrap_or(&canon);
-        if !canon.eq_ignore_ascii_case(&clean) {
-            return Err(WfpError::Path(format!(
-                "path resolves elsewhere ({canon}); use the real path"
-            )));
-        }
-
-        let wpath = wide(&clean);
-        let mut app_id: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
-        // SAFETY: `wpath` is NUL terminated; `app_id` is a valid out pointer.
-        let rc = unsafe {
-            FwpmGetAppIdFromFileName0(windows::core::PCWSTR(wpath.as_ptr()), &mut app_id)
-        };
-        check("FwpmGetAppIdFromFileName0", rc)?;
-        let result = self.add_block_filters(&clean, app_id, dir, scope);
-        // SAFETY: `app_id` was allocated by WFP and is freed exactly once, after the last use.
-        unsafe { FwpmFreeMemory0(std::ptr::from_mut(&mut app_id).cast()) };
-        result
+        let (clean, app) = prepare_exe(path)?;
+        // After a panic our sublayer and provider are gone; recreate them (cheap, idempotent).
+        self.ensure_provider()?;
+        let txn = Txn::begin(self)?;
+        let ids = self.add_exe_filters(
+            "block",
+            &clean,
+            &app,
+            dir,
+            scope,
+            FWP_ACTION_BLOCK,
+            WEIGHT_BLOCK_RULE,
+        )?;
+        txn.commit()?;
+        Ok(ids)
     }
 
-    fn add_block_filters(
+    /// Permit one executable (an allow rule). Only meaningful while block-all is installed, see
+    /// [`Engine::enter_allow_list`]. Same path checks and scope handling as [`Engine::block_exe`];
+    /// the filters carry the explicit weight [`WEIGHT_ALLOW_RULE`].
+    pub fn allow_exe(&self, path: &str, dir: Dir, scope: &Scope) -> Result<Vec<u64>, WfpError> {
+        let (clean, app) = prepare_exe(path)?;
+        self.ensure_provider()?;
+        let txn = Txn::begin(self)?;
+        let ids = self.add_exe_filters(
+            "allow",
+            &clean,
+            &app,
+            dir,
+            scope,
+            FWP_ACTION_PERMIT,
+            WEIGHT_ALLOW_RULE,
+        )?;
+        txn.commit()?;
+        Ok(ids)
+    }
+
+    /// Install allow-list mode in ONE transaction: block-all at the four ALE layers, the fixed
+    /// permits ([`netgate_core::fixed_permits`]) and one permit per allow rule. Any error aborts
+    /// the transaction, so either everything is installed or nothing is. The caller must keep the
+    /// returned ids and pass them to [`Engine::remove_filter_if_exists`] to leave the mode.
+    ///
+    /// Makes sure our provider and sublayer exist first (after a panic they were deleted).
+    pub fn enter_allow_list(
         &self,
+        allow_rules: &[(String, Dir, Scope)],
+    ) -> Result<AllowListIds, WfpError> {
+        let permits = fixed_permits();
+        if permits.is_empty() {
+            // Block-all without any permit would cut the machine off: refuse.
+            return Err(WfpError::Path("no fixed permits defined".into()));
+        }
+        self.ensure_provider()?;
+        // Resolve every app id BEFORE the transaction; each blob is freed when `apps` drops, which
+        // is after the commit (or abort) below.
+        let mut apps = Vec::with_capacity(allow_rules.len());
+        for (path, dir, scope) in allow_rules {
+            let (clean, app) = prepare_exe(path)?;
+            apps.push((clean, app, *dir, scope));
+        }
+        let txn = Txn::begin(self)?;
+        let mut set = Vec::new();
+        let mut block_all = Vec::new();
+        let block_all_name = wide("netgate allow-list block-all");
+        for layer in PermitLayer::ALL {
+            block_all.push(self.add_filter(
+                &block_all_name,
+                layer_guid(layer),
+                &mut [],
+                FWP_ACTION_BLOCK,
+                WEIGHT_BLOCK_ALL,
+            )?);
+        }
+        for p in &permits {
+            set.push(self.add_permit(p)?);
+        }
+        let mut rules = Vec::with_capacity(apps.len());
+        for (clean, app, dir, scope) in &apps {
+            rules.push(self.add_exe_filters(
+                "allow",
+                clean,
+                app,
+                *dir,
+                scope,
+                FWP_ACTION_PERMIT,
+                WEIGHT_ALLOW_RULE,
+            )?);
+        }
+        txn.commit()?;
+        Ok(AllowListIds {
+            block_all,
+            set,
+            rules,
+        })
+    }
+
+    /// One fixed permit. Every condition value is stored inline in the condition (no pointers), so
+    /// `conds` is the only thing that has to outlive the add call, and it does.
+    fn add_permit(&self, p: &FixedPermit) -> Result<u64, WfpError> {
+        let name = wide(&format!("netgate permit {}", p.name));
+        let mut conds: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(4);
+        if p.loopback {
+            let mut c = FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_FLAGS,
+                matchType: FWP_MATCH_FLAGS_ALL_SET,
+                ..Default::default()
+            };
+            c.conditionValue.r#type = FWP_UINT32;
+            c.conditionValue.Anonymous.uint32 = FWP_CONDITION_FLAG_IS_LOOPBACK;
+            conds.push(c);
+        }
+        if let Some(proto) = p.protocol {
+            let mut c = FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                matchType: FWP_MATCH_EQUAL,
+                ..Default::default()
+            };
+            c.conditionValue.r#type = FWP_UINT8;
+            c.conditionValue.Anonymous.uint8 = proto;
+            conds.push(c);
+        }
+        for (key, port) in [
+            (FWPM_CONDITION_IP_REMOTE_PORT, p.remote_port),
+            (FWPM_CONDITION_IP_LOCAL_PORT, p.local_port),
+        ] {
+            if let Some(port) = port {
+                let mut c = FWPM_FILTER_CONDITION0 {
+                    fieldKey: key,
+                    matchType: FWP_MATCH_EQUAL,
+                    ..Default::default()
+                };
+                c.conditionValue.r#type = FWP_UINT16;
+                c.conditionValue.Anonymous.uint16 = port;
+                conds.push(c);
+            }
+        }
+        if conds.is_empty() {
+            // An unconditional permit would defeat block-all.
+            return Err(WfpError::Path(format!(
+                "permit {} has no condition",
+                p.name
+            )));
+        }
+        self.add_filter(
+            &name,
+            layer_guid(p.layer),
+            &mut conds,
+            FWP_ACTION_PERMIT,
+            WEIGHT_FIXED_PERMIT,
+        )
+    }
+
+    /// Add the filters of one exe rule (one per layer allowed by `dir` and `scope`) with the given
+    /// action and weight. Runs inside the caller's transaction: on error the caller aborts it.
+    #[allow(clippy::too_many_arguments)] // one private helper shared by block and allow paths
+    fn add_exe_filters(
+        &self,
+        kind: &str,
         clean: &str,
-        app_id: *mut FWP_BYTE_BLOB,
+        app: &AppIdBlob,
         dir: Dir,
         scope: &Scope,
+        action: FWP_ACTION_TYPE,
+        weight: u8,
     ) -> Result<Vec<u64>, WfpError> {
         let mut layers = Vec::new();
         if matches!(dir, Dir::Outbound | Dir::Both) {
@@ -228,38 +467,30 @@ impl Engine {
             layers.push((FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, Family::V6));
         }
         // Decide the conditions per layer before touching the engine; a layer whose family cannot
-        // match the scope gets no filter. Empty means nothing to add (cannot happen for a valid
-        // scope, but never open a transaction for nothing).
+        // match the scope gets no filter.
         let layers: Vec<_> = layers
             .into_iter()
             .filter_map(|(layer, fam)| scope_conditions(scope, fam).map(|c| (layer, c)))
             .collect();
-        if layers.is_empty() {
-            return Ok(Vec::new());
-        }
-        let name = wide(&format!("netgate block {clean}"));
+        let name = wide(&format!("netgate {kind} {clean}"));
         let mut ids = Vec::new();
-        // One transaction: either all layers are added or none.
-        // SAFETY: plain call on a valid handle.
-        check("FwpmTransactionBegin0", unsafe {
-            FwpmTransactionBegin0(self.handle, 0)
-        })?;
         for (layer, extra) in layers {
-            // Everything a condition points at lives in these locals (or in `app_id`) until the end
-            // of this iteration, i.e. past FwpmFilterAdd0. They are declared before `conds`, never
-            // moved after a pointer to them is taken, and `conds` is fully built (capacity reserved,
-            // no push after) before its pointer is taken, so nothing reallocates.
+            // Everything a condition points at lives in these locals (or in `app`) until the end
+            // of this iteration, i.e. past FwpmFilterAdd0 (inside `add_filter`). They are declared
+            // before `conds`, never moved after a pointer to them is taken, and `conds` is fully
+            // built (capacity reserved, no push after) before its pointer is taken, so nothing
+            // reallocates.
             let mut range = FWP_RANGE0::default();
             let mut addr6 = FWP_BYTE_ARRAY16::default();
             let mut conds: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(extra.len() + 1);
-            let mut app = FWPM_FILTER_CONDITION0 {
+            let mut app_cond = FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_ALE_APP_ID,
                 matchType: FWP_MATCH_EQUAL,
                 ..Default::default()
             };
-            app.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
-            app.conditionValue.Anonymous.byteBlob = app_id;
-            conds.push(app);
+            app_cond.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
+            app_cond.conditionValue.Anonymous.byteBlob = app.0;
+            conds.push(app_cond);
             for c in &extra {
                 let mut cond = FWPM_FILTER_CONDITION0 {
                     matchType: FWP_MATCH_EQUAL,
@@ -301,37 +532,60 @@ impl Engine {
                 }
                 conds.push(cond);
             }
-            let Ok(n_conds) = u32::try_from(conds.len()) else {
-                // SAFETY: plain call on a valid handle; the transaction is rolled back.
-                unsafe { FwpmTransactionAbort0(self.handle) };
-                return Err(WfpError::Path("too many conditions".into()));
-            };
-            let mut pkey = PROVIDER_KEY;
-            // SAFETY: an all-zero FWPM_FILTER0 is the documented "empty" initial state.
-            let mut filter: FWPM_FILTER0 = unsafe { zeroed() };
-            filter.displayData.name = PWSTR(name.as_ptr().cast_mut());
-            filter.providerKey = &mut pkey;
-            filter.layerKey = layer;
-            filter.subLayerKey = SUBLAYER_KEY;
-            filter.numFilterConditions = n_conds;
-            filter.filterCondition = conds.as_mut_ptr();
-            filter.action.r#type = FWP_ACTION_BLOCK;
-            let mut id = 0u64;
-            // SAFETY: every pointer stored in `filter` (name, pkey, conds) and in the conditions
-            // (app_id, range, addr6) outlives the call; see the comment at the top of this loop body.
-            let rc = unsafe { FwpmFilterAdd0(self.handle, &filter, None, Some(&mut id)) };
-            if let Err(e) = check("FwpmFilterAdd0", rc) {
-                // SAFETY: plain call on a valid handle; the transaction is rolled back.
-                unsafe { FwpmTransactionAbort0(self.handle) };
-                return Err(e);
-            }
-            ids.push(id);
+            ids.push(self.add_filter(&name, layer, &mut conds, action, weight)?);
         }
-        // SAFETY: plain call on a valid handle.
-        check("FwpmTransactionCommit0", unsafe {
-            FwpmTransactionCommit0(self.handle)
-        })?;
         Ok(ids)
+    }
+
+    /// The single place that calls `FwpmFilterAdd0`. Adds one filter of our provider and sublayer
+    /// with an explicit `FWP_UINT8` weight. The caller keeps whatever the conditions point at
+    /// (app id blob, range, address) alive for the duration of this call; `name`, `conds` and the
+    /// provider key are borrowed or local here, so they outlive the call by construction.
+    fn add_filter(
+        &self,
+        name: &[u16],
+        layer: GUID,
+        conds: &mut [FWPM_FILTER_CONDITION0],
+        action: FWP_ACTION_TYPE,
+        weight: u8,
+    ) -> Result<u64, WfpError> {
+        let n_conds =
+            u32::try_from(conds.len()).map_err(|_| WfpError::Path("too many conditions".into()))?;
+        let mut pkey = PROVIDER_KEY;
+        // SAFETY: an all-zero FWPM_FILTER0 is the documented "empty" initial state.
+        let mut filter: FWPM_FILTER0 = unsafe { zeroed() };
+        filter.displayData.name = PWSTR(name.as_ptr().cast_mut());
+        filter.providerKey = &mut pkey;
+        filter.layerKey = layer;
+        filter.subLayerKey = SUBLAYER_KEY;
+        filter.weight.r#type = FWP_UINT8;
+        filter.weight.Anonymous.uint8 = weight;
+        filter.numFilterConditions = n_conds;
+        // No conditions (block-all): leave the pointer null instead of a dangling one.
+        filter.filterCondition = if conds.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            conds.as_mut_ptr()
+        };
+        filter.action.r#type = action;
+        let mut id = 0u64;
+        // SAFETY: `name`, `pkey` and `conds` outlive the call (parameters or locals of this
+        // function); the pointers inside the conditions are kept alive by the caller, see the
+        // function comment. WFP copies everything during the call.
+        let rc = unsafe { FwpmFilterAdd0(self.handle, &filter, None, Some(&mut id)) };
+        check("FwpmFilterAdd0", rc)?;
+        Ok(id)
+    }
+
+    /// Delete one filter by id; an id that no longer exists counts as success. Used to leave
+    /// allow-list mode, which must work even when part of it is already gone.
+    pub fn remove_filter_if_exists(&self, id: u64) -> Result<(), WfpError> {
+        // SAFETY: plain call on a valid handle.
+        let rc = unsafe { FwpmFilterDeleteById0(self.handle, id) };
+        if rc == FWP_E_FILTER_NOT_FOUND {
+            return Ok(());
+        }
+        check("FwpmFilterDeleteById0", rc)
     }
 
     /// All filters that belong to our provider.
@@ -401,11 +655,23 @@ impl Engine {
     /// Returns the number of filters removed. Objects of other providers are never touched.
     pub fn remove_all(&self) -> Result<usize, WfpError> {
         let filters = self.list_filters()?;
+        let mut removed = 0usize;
+        let mut first_err = None;
+        // Keep going after a failure: leaving block-all behind because an unrelated delete failed
+        // is the worst outcome, so every filter gets its chance.
         for f in &filters {
             // SAFETY: plain call on a valid handle with an id we just enumerated.
-            check("FwpmFilterDeleteById0", unsafe {
+            match check("FwpmFilterDeleteById0", unsafe {
                 FwpmFilterDeleteById0(self.handle, f.id)
-            })?;
+            }) {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
         }
         // Sublayer and provider may not exist; that is fine.
         // SAFETY: plain calls with pointers to constants that outlive them.
@@ -413,6 +679,6 @@ impl Engine {
             FwpmSubLayerDeleteByKey0(self.handle, &SUBLAYER_KEY);
             FwpmProviderDeleteByKey0(self.handle, &PROVIDER_KEY);
         }
-        Ok(filters.len())
+        Ok(removed)
     }
 }

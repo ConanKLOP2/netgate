@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 pub const PIPE_NAME: &str = r"\\.\pipe\netgate";
 /// Longest accepted message line. Untrusted input: reading never allocates more than this.
 pub const MAX_LINE: usize = 64 * 1024;
+/// Seconds the user has to confirm allow-list mode before the service reverts to block-list.
+pub const ALLOW_LIST_CONFIRM_SECS: u64 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -25,9 +27,15 @@ pub enum Request {
     Remove {
         id: u64,
     },
+    /// Switch mode. Entering `AllowList` is refused unless `confirm` is true, and even then it
+    /// reverts after [`ALLOW_LIST_CONFIRM_SECS`] unless `ConfirmMode` arrives first.
     SetMode {
         mode: Mode,
+        #[serde(default)]
+        confirm: bool,
     },
+    /// Keep allow-list mode after `SetMode{allow_list, confirm:true}` (stops the revert timer).
+    ConfirmMode,
     Panic,
     /// Add many rules at once (from an exported file), all or nothing. Duplicates are skipped.
     Import {
@@ -90,8 +98,18 @@ pub fn read_line_limited(r: &mut impl BufRead) -> io::Result<Option<String>> {
 
 /// Applies rules to the real system. The service implements it with WFP; tests use a fake.
 pub trait Enforcer {
+    /// Apply a block rule (works in both modes).
     fn block(&mut self, rule: &Rule) -> Result<(), String>;
+    /// Apply an allow rule. Only called while allow-list mode is active.
+    fn allow(&mut self, rule: &Rule) -> Result<(), String>;
+    /// Remove the filters of one rule, block or allow. Unknown ids are not an error.
     fn unblock(&mut self, rule_id: u64) -> Result<(), String>;
+    /// Install block-all, the fixed permits and `allow_rules` in ONE all-or-nothing step.
+    /// On error nothing may stay installed.
+    fn enter_allow_list(&mut self, allow_rules: &[Rule]) -> Result<(), String>;
+    /// Remove block-all, the fixed permits and every allow-rule filter. Must succeed when
+    /// nothing is installed.
+    fn leave_allow_list(&mut self) -> Result<(), String>;
     /// Remove everything we own; returns how many filters went away.
     fn panic(&mut self) -> Result<usize, String>;
 }
@@ -101,13 +119,14 @@ pub struct Controller<E: Enforcer> {
     pub enforcer: E,
     /// Shared with the thread that receives WFP events.
     pub events: Arc<Mutex<EventLog>>,
+    /// Deadline (unix seconds) of the pending allow-list confirmation, if any.
+    pending_until: Option<u64>,
+    /// Last failure to leave allow-list mode on expiry; shown by `Status` until it succeeds.
+    revert_error: Option<String>,
 }
 
 /// What this version can actually enforce. Everything else is refused, never silently stored.
 fn unsupported(rule: &Rule) -> Option<&'static str> {
-    if rule.action != RuleAction::Block {
-        return Some("allow rules need allow-list mode, not supported yet");
-    }
     if !matches!(rule.app, AppId::Exe(_)) {
         return Some("only exe rules are enforced for now");
     }
@@ -120,25 +139,101 @@ impl<E: Enforcer> Controller<E> {
             cfg,
             enforcer,
             events: Arc::default(),
+            pending_until: None,
+            revert_error: None,
         }
     }
 
+    /// Seconds left of the pending allow-list confirmation (0 when the deadline has passed).
+    pub fn pending_secs_left(&self, now: u64) -> Option<u64> {
+        self.pending_until.map(|d| d.saturating_sub(now))
+    }
+
+    /// The config as it must be written to disk. While allow-list mode is unconfirmed the stored
+    /// mode stays block-list: if the service dies or reboots before the user confirms, the next
+    /// start can never come up with the network cut off, whatever `allow_list_at_start` says.
+    pub fn config_to_save(&self) -> Config {
+        let mut c = self.cfg.clone();
+        if self.pending_until.is_some() {
+            c.mode = Mode::BlockList;
+        }
+        c
+    }
+
+    /// Stored allow rules (they have no effect unless allow-list mode is active).
+    /// Expired rules (kept only because their filter could not be deleted yet) are never granted.
+    fn allow_rules(&self, now: u64) -> Vec<Rule> {
+        self.cfg
+            .rules
+            .iter()
+            .filter(|r| {
+                r.action == RuleAction::Allow && unsupported(r).is_none() && !r.is_expired(now)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Apply the stored rules after a start. Returns one warning per rule that failed.
+    ///
+    /// A stored allow-list mode only comes back when `allow_list_at_start` is set, and then only
+    /// after the fixed permits were installed; every other case ends in block-list mode.
     pub fn startup(&mut self, now: u64) -> Vec<String> {
         self.cfg.purge_expired(now);
+        self.pending_until = None;
+        self.revert_error = None;
         let mut warnings = Vec::new();
         for r in &self.cfg.rules {
             if let Some(why) = unsupported(r) {
                 warnings.push(format!("rule {} skipped: {why}", r.id));
-            } else if let Err(e) = self.enforcer.block(r) {
-                warnings.push(format!("rule {} not applied: {e}", r.id));
+            } else if r.action == RuleAction::Block {
+                if let Err(e) = self.enforcer.block(r) {
+                    warnings.push(format!("rule {} not applied: {e}", r.id));
+                }
+            }
+        }
+        if self.cfg.mode == Mode::AllowList {
+            if !self.cfg.allow_list_at_start {
+                self.cfg.mode = Mode::BlockList;
+                warnings.push(
+                    "stored mode is allow_list but allow_list_at_start is off: starting in block_list"
+                        .into(),
+                );
+            } else if let Err(e) = self.enforcer.enter_allow_list(&self.allow_rules(now)) {
+                self.cfg.mode = Mode::BlockList;
+                warnings.push(format!(
+                    "could not enter allow-list mode at start, using block_list: {e}"
+                ));
             }
         }
         warnings
     }
 
-    /// Remove expired rules (and their filters). Returns true when the config changed.
+    /// Leave allow-list mode (no-op in block-list mode). On failure nothing changes, so the
+    /// caller (or the next tick) can retry; the mode never claims block-list while filters may remain.
+    /// Returns whether the mode changed.
+    fn leave_allow_mode(&mut self) -> Result<bool, String> {
+        if self.cfg.mode != Mode::AllowList {
+            self.pending_until = None;
+            return Ok(false);
+        }
+        self.enforcer.leave_allow_list()?;
+        self.cfg.mode = Mode::BlockList;
+        self.pending_until = None;
+        self.revert_error = None;
+        Ok(true)
+    }
+
+    /// Revert an unconfirmed allow-list mode, remove expired rules (and their filters).
+    /// Returns true when the config changed.
     pub fn tick(&mut self, now: u64) -> bool {
+        let mut mode_changed = false;
+        if self.pending_until.is_some_and(|d| now >= d) {
+            match self.leave_allow_mode() {
+                Ok(c) => mode_changed = c,
+                // Stays pending and expired, so the next tick retries.
+                Err(e) => self.revert_error = Some(e),
+            }
+        }
         let expired: Vec<u64> = self
             .cfg
             .rules
@@ -146,23 +241,34 @@ impl<E: Enforcer> Controller<E> {
             .filter(|r| r.is_expired(now))
             .map(|r| r.id)
             .collect();
-        for id in &expired {
-            let _ = self.enforcer.unblock(*id);
-        }
-        self.cfg.purge_expired(now) > 0
+        // A rule whose filter could not be deleted stays (expired but listed) so the next tick
+        // retries; purging it now would orphan a live filter that nothing tracks any more.
+        let stuck: Vec<u64> = expired
+            .iter()
+            .copied()
+            .filter(|id| self.enforcer.unblock(*id).is_err())
+            .collect();
+        let before = self.cfg.rules.len();
+        self.cfg
+            .rules
+            .retain(|r| !r.is_expired(now) || stuck.contains(&r.id));
+        self.cfg.rules.len() != before || mode_changed
     }
 
     /// The one path for adding a rule: refuse unsupported, validate and store, enforce, roll back on failure.
+    /// An allow rule is only applied while allow-list mode is active; otherwise it is just stored.
     fn add_rule(&mut self, rule: Rule) -> Result<u64, String> {
         if let Some(why) = unsupported(&rule) {
             return Err(why.to_string());
         }
         let id = self.cfg.add(rule).map_err(|e| e.to_string())?;
-        let applied = self
-            .cfg
-            .rules
-            .last()
-            .map_or(Err("rule vanished".to_string()), |r| self.enforcer.block(r));
+        let in_allow = self.cfg.mode == Mode::AllowList;
+        let applied = match self.cfg.rules.last() {
+            None => Err("rule vanished".to_string()),
+            Some(r) if r.action == RuleAction::Block => self.enforcer.block(r),
+            Some(r) if in_allow => self.enforcer.allow(r),
+            Some(_) => Ok(()),
+        };
         match applied {
             Ok(()) => Ok(id),
             Err(e) => {
@@ -173,7 +279,7 @@ impl<E: Enforcer> Controller<E> {
     }
 
     /// All-or-nothing import. Returns the summary and whether anything was added.
-    fn import(&mut self, rules: Vec<Rule>) -> Result<(String, bool), String> {
+    fn import(&mut self, rules: Vec<Rule>, now: u64) -> Result<(String, bool), String> {
         if rules.len() > MAX_IMPORT_RULES {
             return Err(format!(
                 "{} rules, at most {MAX_IMPORT_RULES} allowed",
@@ -181,7 +287,14 @@ impl<E: Enforcer> Controller<E> {
             ));
         }
         let saved_next_id = self.cfg.next_id;
-        let mut known: HashSet<String> = self.cfg.rules.iter().map(rule_key).collect();
+        // Expired rules still listed (their filter delete failed) do not count: they are about to go.
+        let mut known: HashSet<String> = self
+            .cfg
+            .rules
+            .iter()
+            .filter(|r| !r.is_expired(now))
+            .map(rule_key)
+            .collect();
         let mut added: Vec<u64> = Vec::new();
         let mut skipped = 0usize;
         for (i, mut rule) in rules.into_iter().enumerate() {
@@ -194,11 +307,16 @@ impl<E: Enforcer> Controller<E> {
             match self.add_rule(rule) {
                 Ok(id) => added.push(id),
                 Err(e) => {
+                    let mut all_unblocked = true;
                     for id in added.iter().rev() {
-                        let _ = self.enforcer.unblock(*id);
+                        all_unblocked &= self.enforcer.unblock(*id).is_ok();
                         let _ = self.cfg.remove(*id);
                     }
-                    self.cfg.next_id = saved_next_id;
+                    // Reuse the ids only when every filter is really gone: an id whose filter
+                    // could not be deleted must not be handed to a different rule.
+                    if all_unblocked {
+                        self.cfg.next_id = saved_next_id;
+                    }
                     return Err(format!(
                         "import refused at rule #{i}: {e}; nothing was imported"
                     ));
@@ -214,15 +332,132 @@ impl<E: Enforcer> Controller<E> {
         ))
     }
 
-    /// Returns the response and whether the config must be saved.
+    /// `SetMode{allow_list}`: refuse without `confirm`, install, then wait for `ConfirmMode`.
+    fn enable_allow_list(&mut self, confirm: bool, now: u64) -> (Response, bool) {
+        if self.cfg.mode == Mode::AllowList {
+            return (
+                Response::err(match self.pending_secs_left(now) {
+                    Some(0) => "allow-list mode is reverting to block_list (retrying every second); `netgate panic` also works"
+                        .to_string(),
+                    Some(s) => format!(
+                        "allow-list mode is already on and waiting for confirmation ({s} s left): run `netgate confirm`"
+                    ),
+                    None => "allow-list mode is already on".to_string(),
+                }),
+                false,
+            );
+        }
+        if !confirm {
+            return (
+                Response::err(format!(
+                    "refused: allow-list mode blocks ALL network traffic except loopback, DHCP, DNS, ICMPv6 and apps with an allow rule. \
+                     It can cut this machine off the network. It starts a {ALLOW_LIST_CONFIRM_SECS} second timer: unless you confirm \
+                     (`netgate confirm`) in time, the service returns to block_list by itself. Closing the service or `netgate panic` \
+                     also restores the network. To go ahead, send the request with confirm=true (`netgate mode allow_list --yes`)."
+                )),
+                false,
+            );
+        }
+        if let Err(e) = self.enforcer.enter_allow_list(&self.allow_rules(now)) {
+            return (
+                Response::err(format!(
+                    "could not enter allow-list mode, staying in block_list: {e}"
+                )),
+                false,
+            );
+        }
+        self.cfg.mode = Mode::AllowList;
+        self.pending_until = Some(now.saturating_add(ALLOW_LIST_CONFIRM_SECS));
+        self.revert_error = None;
+        (
+            Response::ok(format!(
+                "allow-list mode ON. Run `netgate confirm` within {ALLOW_LIST_CONFIRM_SECS} seconds to keep it, otherwise it reverts to block_list"
+            )),
+            true,
+        )
+    }
+
+    fn confirm_mode(&mut self, now: u64) -> (Response, bool) {
+        match self.pending_until {
+            Some(d) if now < d => {
+                self.pending_until = None;
+                (Response::ok("allow-list mode confirmed and kept"), true)
+            }
+            Some(_) => (
+                Response::err("the confirmation window has expired, reverting to block_list"),
+                false,
+            ),
+            None => (Response::err("nothing to confirm"), false),
+        }
+    }
+
+    /// Panic: remove every filter, leave allow-list mode, forget all rules.
+    fn panic_all(&mut self) -> (Response, bool) {
+        let was_allow = self.cfg.mode == Mode::AllowList;
+        // Best effort first; `panic` below removes everything of ours regardless.
+        let left = if was_allow {
+            self.enforcer.leave_allow_list()
+        } else {
+            Ok(())
+        };
+        match self.enforcer.panic() {
+            Ok(n) => {
+                self.cfg.rules.clear();
+                self.cfg.mode = Mode::BlockList;
+                self.pending_until = None;
+                self.revert_error = None;
+                (
+                    Response::ok(format!("panic: {n} filter(s) removed, all rules cleared")),
+                    true,
+                )
+            }
+            Err(e) if was_allow && left.is_ok() => {
+                self.cfg.mode = Mode::BlockList;
+                self.pending_until = None;
+                self.revert_error = None;
+                (
+                    Response::err(format!(
+                        "panic failed: {e} (allow-list mode was left, rules kept)"
+                    )),
+                    true,
+                )
+            }
+            Err(e) => {
+                if was_allow {
+                    // Still on and possibly confirmed: make the tick retry leaving every second
+                    // (an already expired deadline), so a failed panic can never strand the mode.
+                    self.pending_until = Some(0);
+                }
+                (Response::err(format!("panic failed: {e}")), false)
+            }
+        }
+    }
+
+    fn status(&self, now: u64) -> String {
+        let mut s = format!("mode {:?}, {} rule(s)", self.cfg.mode, self.cfg.rules.len());
+        match self.pending_secs_left(now) {
+            // Deadline passed (or a failed panic): it can no longer be confirmed, it is reverting.
+            Some(0) => s.push_str(
+                ", allow-list is reverting to block_list (retrying every second; `netgate panic` also works)",
+            ),
+            Some(left) => s.push_str(&format!(
+                ", allow-list confirmation pending: {left} s left (run `netgate confirm`)"
+            )),
+            None => {}
+        }
+        if let Some(e) = &self.revert_error {
+            s.push_str(&format!(
+                ", WARNING: could not leave allow-list mode ({e}); retrying every second, `netgate panic` also works"
+            ));
+        }
+        s
+    }
+
+    /// Returns the response and whether the config must be saved (use [`Self::config_to_save`]).
     pub fn handle(&mut self, req: Request, now: u64) -> (Response, bool) {
         let mut changed = self.tick(now);
         let resp = match req {
-            Request::Status => Response::ok(format!(
-                "mode {:?}, {} rule(s)",
-                self.cfg.mode,
-                self.cfg.rules.len()
-            )),
+            Request::Status => Response::ok(self.status(now)),
             Request::List => Response::State {
                 mode: self.cfg.mode,
                 rules: self.cfg.rules.clone(),
@@ -234,7 +469,7 @@ impl<E: Enforcer> Controller<E> {
                 }
                 Err(e) => Response::err(e),
             },
-            Request::Import { rules } => match self.import(rules) {
+            Request::Import { rules } => match self.import(rules, now) {
                 Ok((summary, any)) => {
                     changed |= any;
                     Response::ok(summary)
@@ -248,20 +483,37 @@ impl<E: Enforcer> Controller<E> {
                     changed = true;
                     match self.enforcer.unblock(id) {
                         Ok(()) => Response::ok(format!("rule {id} removed")),
-                        Err(e) => Response::err(format!("rule {id} removed from config, filter: {e}")),
+                        Err(e) => {
+                            Response::err(format!("rule {id} removed from config, filter: {e}"))
+                        }
                     }
                 }
             },
-            Request::SetMode { mode: Mode::BlockList } => {
-                if self.cfg.mode != Mode::BlockList {
-                    self.cfg.mode = Mode::BlockList;
-                    changed = true;
+            Request::SetMode {
+                mode: Mode::BlockList,
+                ..
+            } => match self.leave_allow_mode() {
+                Ok(c) => {
+                    changed |= c;
+                    Response::ok("mode block_list")
                 }
-                Response::ok("mode block_list")
+                Err(e) => Response::err(format!(
+                    "could not leave allow-list mode, still on: {e}; try again or run panic"
+                )),
+            },
+            Request::SetMode {
+                mode: Mode::AllowList,
+                confirm,
+            } => {
+                let (r, c) = self.enable_allow_list(confirm, now);
+                changed |= c;
+                r
             }
-            Request::SetMode { mode: Mode::AllowList } => Response::err(
-                "allow-list mode is not supported yet (needs fixed DHCP/DNS/loopback permits first)",
-            ),
+            Request::ConfirmMode => {
+                let (r, c) = self.confirm_mode(now);
+                changed |= c;
+                r
+            }
             Request::Events { after } => Response::Events {
                 events: self
                     .events
@@ -269,14 +521,11 @@ impl<E: Enforcer> Controller<E> {
                     .map(|l| l.since(after, 500))
                     .unwrap_or_default(),
             },
-            Request::Panic => match self.enforcer.panic() {
-                Ok(n) => {
-                    self.cfg.rules.clear();
-                    changed = true;
-                    Response::ok(format!("panic: {n} filter(s) removed, all rules cleared"))
-                }
-                Err(e) => Response::err(format!("panic failed: {e}")),
-            },
+            Request::Panic => {
+                let (r, c) = self.panic_all();
+                changed |= c;
+                r
+            }
         };
         (resp, changed)
     }
@@ -291,8 +540,19 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
+        /// Rule ids with a filter (block or allow).
         live: BTreeSet<u64>,
         fail_block: bool,
+        fail_enter: bool,
+        fail_leave: bool,
+        fail_panic: bool,
+        fail_unblock: bool,
+        /// True while block-all and the fixed permits are installed.
+        in_allow: bool,
+        enter_calls: u32,
+        leave_calls: u32,
+        /// Allow rule ids passed to the last `enter_allow_list` or `allow`.
+        allowed: BTreeSet<u64>,
     }
     impl Enforcer for Fake {
         fn block(&mut self, r: &Rule) -> Result<(), String> {
@@ -302,13 +562,55 @@ mod tests {
             self.live.insert(r.id);
             Ok(())
         }
+        fn allow(&mut self, r: &Rule) -> Result<(), String> {
+            assert!(self.in_allow, "allow filters only exist in allow-list mode");
+            if self.fail_block {
+                return Err("boom".into());
+            }
+            self.live.insert(r.id);
+            self.allowed.insert(r.id);
+            Ok(())
+        }
         fn unblock(&mut self, id: u64) -> Result<(), String> {
+            if self.fail_unblock {
+                return Err("unblock failed".into());
+            }
             self.live.remove(&id);
+            self.allowed.remove(&id);
+            Ok(())
+        }
+        fn enter_allow_list(&mut self, rules: &[Rule]) -> Result<(), String> {
+            self.enter_calls += 1;
+            if self.fail_enter {
+                return Err("enter failed".into());
+            }
+            self.in_allow = true;
+            for r in rules {
+                assert_eq!(r.action, RuleAction::Allow);
+                self.live.insert(r.id);
+                self.allowed.insert(r.id);
+            }
+            Ok(())
+        }
+        fn leave_allow_list(&mut self) -> Result<(), String> {
+            self.leave_calls += 1;
+            if self.fail_leave {
+                return Err("leave failed".into());
+            }
+            self.in_allow = false;
+            for id in std::mem::take(&mut self.allowed) {
+                self.live.remove(&id);
+            }
             Ok(())
         }
         fn panic(&mut self) -> Result<usize, String> {
+            if self.fail_panic {
+                return Err("panic boom".into());
+            }
             let n = self.live.len();
             self.live.clear();
+            self.allowed.clear();
+            self.in_allow = false;
             Ok(n)
         }
     }
@@ -372,27 +674,466 @@ mod tests {
     #[test]
     fn refuses_what_it_cannot_enforce() {
         let mut c = ctl();
-        let mut allow = exe_rule("C:\\a.exe");
-        allow.action = RuleAction::Allow;
-        let mut scoped = exe_rule("C:\\a.exe");
-        scoped.scope.protocol = Protocol::Tcp;
         let svc = Rule {
             app: AppId::Service("x".into()),
             ..exe_rule("C:\\a.exe")
         };
-        for rule in [allow, svc] {
+        let mut svc_allow = svc.clone();
+        svc_allow.action = RuleAction::Allow;
+        for rule in [svc, svc_allow] {
             let (r, ch) = c.handle(Request::Add { rule }, 0);
             assert!(!ch && matches!(r, Response::Error { .. }));
         }
         assert!(c.cfg.rules.is_empty());
-        let (r, _) = c.handle(
+    }
+
+    // ---- allow-list mode ----
+
+    fn allow_rule(p: &str) -> Rule {
+        Rule {
+            action: RuleAction::Allow,
+            ..exe_rule(p)
+        }
+    }
+
+    fn enable(c: &mut Controller<Fake>, now: u64) -> (Response, bool) {
+        c.handle(
             Request::SetMode {
                 mode: Mode::AllowList,
+                confirm: true,
+            },
+            now,
+        )
+    }
+
+    fn set_block(c: &mut Controller<Fake>, now: u64) -> (Response, bool) {
+        c.handle(
+            Request::SetMode {
+                mode: Mode::BlockList,
+                confirm: false,
+            },
+            now,
+        )
+    }
+
+    fn is_err(r: &Response) -> bool {
+        matches!(r, Response::Error { .. })
+    }
+
+    fn status_text(c: &mut Controller<Fake>, now: u64) -> String {
+        match c.handle(Request::Status, now).0 {
+            Response::Ok { message } => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn enable_without_confirm_is_refused_and_explains() {
+        let mut c = ctl();
+        let (r, ch) = c.handle(
+            Request::SetMode {
+                mode: Mode::AllowList,
+                confirm: false,
             },
             0,
         );
-        assert!(matches!(r, Response::Error { .. }));
+        assert!(!ch);
+        assert!(
+            matches!(r, Response::Error { ref message } if message.contains("confirm") && message.contains("60"))
+        );
         assert_eq!(c.cfg.mode, Mode::BlockList);
+        assert_eq!(c.enforcer.enter_calls, 0);
+    }
+
+    #[test]
+    fn confirm_field_defaults_to_false_in_json() {
+        let r: Request = serde_json::from_str(r#"{"cmd":"set_mode","mode":"allow_list"}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::SetMode {
+                mode: Mode::AllowList,
+                confirm: false
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::ConfirmMode).unwrap(),
+            r#"{"cmd":"confirm_mode"}"#
+        );
+    }
+
+    #[test]
+    fn enable_then_confirm_keeps_mode() {
+        let mut c = ctl();
+        let (r, ch) = enable(&mut c, 1000);
+        assert!(ch && matches!(r, Response::Ok { .. }));
+        assert_eq!(c.cfg.mode, Mode::AllowList);
+        assert!(c.enforcer.in_allow);
+        assert_eq!(c.pending_secs_left(1010), Some(50));
+        let (r, ch) = c.handle(Request::ConfirmMode, 1059);
+        assert!(ch && matches!(r, Response::Ok { .. }));
+        assert_eq!(c.pending_secs_left(1059), None);
+        // No revert any more, however late the tick.
+        assert!(!c.tick(5000));
+        assert_eq!(c.cfg.mode, Mode::AllowList);
+        assert!(c.enforcer.in_allow && c.enforcer.leave_calls == 0);
+    }
+
+    #[test]
+    fn unconfirmed_enable_reverts_on_tick() {
+        let mut c = ctl();
+        enable(&mut c, 1000);
+        assert!(!c.tick(1059));
+        assert_eq!(c.cfg.mode, Mode::AllowList);
+        assert!(c.tick(1060), "deadline reached: revert reports a change");
+        assert_eq!(c.cfg.mode, Mode::BlockList);
+        assert!(!c.enforcer.in_allow);
+        assert_eq!(c.pending_secs_left(1060), None);
+    }
+
+    #[test]
+    fn expiry_is_handled_by_handle_without_a_separate_tick() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        let (r, ch) = c.handle(Request::Status, 61);
+        assert!(ch, "handle reports the reverted mode as a change");
+        assert!(matches!(r, Response::Ok { ref message } if message.contains("BlockList")));
+        assert!(!c.enforcer.in_allow);
+        // And confirming afterwards finds nothing.
+        let (r, _) = c.handle(Request::ConfirmMode, 61);
+        assert!(matches!(r, Response::Error { ref message } if message == "nothing to confirm"));
+    }
+
+    #[test]
+    fn confirm_after_expiry_is_refused_even_if_revert_failed() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        c.enforcer.fail_leave = true;
+        let (r, ch) = c.handle(Request::ConfirmMode, 60);
+        assert!(!ch && is_err(&r));
+        assert_eq!(c.cfg.mode, Mode::AllowList, "revert failed, still on");
+    }
+
+    #[test]
+    fn confirm_without_pending_is_an_error() {
+        let mut c = ctl();
+        let (r, ch) = c.handle(Request::ConfirmMode, 0);
+        assert!(
+            !ch && matches!(r, Response::Error { ref message } if message == "nothing to confirm")
+        );
+        // Also after a confirmation was already used.
+        enable(&mut c, 0);
+        assert!(!is_err(&c.handle(Request::ConfirmMode, 1).0));
+        assert!(
+            is_err(&c.handle(Request::ConfirmMode, 2).0),
+            "confirm twice"
+        );
+    }
+
+    #[test]
+    fn enabling_twice_is_refused_and_keeps_the_deadline() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        let (r, ch) = enable(&mut c, 30);
+        assert!(!ch && is_err(&r));
+        assert_eq!(c.enforcer.enter_calls, 1);
+        assert_eq!(c.pending_secs_left(30), Some(30), "deadline not extended");
+        c.handle(Request::ConfirmMode, 31);
+        let (r, ch) = enable(&mut c, 40);
+        assert!(!ch && is_err(&r));
+        assert_eq!(c.enforcer.enter_calls, 1);
+    }
+
+    #[test]
+    fn enter_failure_stays_in_block_list() {
+        let mut c = ctl();
+        c.enforcer.fail_enter = true;
+        let (r, ch) = enable(&mut c, 0);
+        assert!(
+            !ch && matches!(r, Response::Error { ref message } if message.contains("enter failed"))
+        );
+        assert_eq!(c.cfg.mode, Mode::BlockList);
+        assert_eq!(c.pending_secs_left(0), None);
+        assert!(!c.enforcer.in_allow);
+    }
+
+    #[test]
+    fn leave_failure_on_expiry_is_retried_and_reported() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        c.enforcer.fail_leave = true;
+        assert!(!c.tick(60));
+        assert_eq!(
+            c.cfg.mode,
+            Mode::AllowList,
+            "never claims block_list half-way"
+        );
+        assert!(status_text(&mut c, 61).contains("WARNING"));
+        assert!(c.enforcer.leave_calls >= 2, "retried on the next call");
+        c.enforcer.fail_leave = false;
+        assert!(c.tick(62));
+        assert_eq!(c.cfg.mode, Mode::BlockList);
+        assert!(!c.enforcer.in_allow);
+        assert!(!status_text(&mut c, 63).contains("WARNING"));
+    }
+
+    #[test]
+    fn set_block_list_leaves_allow_list_and_clears_pending() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        let (r, ch) = set_block(&mut c, 5);
+        assert!(ch && !is_err(&r));
+        assert_eq!(c.cfg.mode, Mode::BlockList);
+        assert!(!c.enforcer.in_allow);
+        assert_eq!(c.pending_secs_left(5), None);
+        // Block-list to block-list changes nothing.
+        let (_, ch) = set_block(&mut c, 6);
+        assert!(!ch);
+    }
+
+    #[test]
+    fn set_block_list_failure_keeps_allow_list() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        c.enforcer.fail_leave = true;
+        let (r, ch) = set_block(&mut c, 5);
+        assert!(!ch && is_err(&r));
+        assert_eq!(c.cfg.mode, Mode::AllowList);
+        assert!(c.pending_secs_left(5).is_some(), "timer keeps protecting");
+    }
+
+    #[test]
+    fn panic_while_pending_leaves_allow_list() {
+        let mut c = ctl();
+        c.handle(
+            Request::Add {
+                rule: exe_rule("C:\\a.exe"),
+            },
+            0,
+        );
+        enable(&mut c, 0);
+        let (r, ch) = c.handle(Request::Panic, 10);
+        assert!(ch && !is_err(&r));
+        assert_eq!(c.cfg.mode, Mode::BlockList);
+        assert_eq!(c.pending_secs_left(10), None);
+        assert!(!c.enforcer.in_allow && c.enforcer.live.is_empty());
+        assert!(c.cfg.rules.is_empty());
+        assert!(!c.tick(1000), "nothing left to revert");
+    }
+
+    #[test]
+    fn panic_still_leaves_allow_list_when_panic_call_fails() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        c.enforcer.fail_panic = true;
+        let (r, ch) = c.handle(Request::Panic, 1);
+        assert!(ch && is_err(&r));
+        assert_eq!(c.cfg.mode, Mode::BlockList);
+        assert!(!c.enforcer.in_allow);
+        // Both fail: stays on, timer keeps running.
+        let mut c = ctl();
+        enable(&mut c, 0);
+        c.enforcer.fail_panic = true;
+        c.enforcer.fail_leave = true;
+        let (r, ch) = c.handle(Request::Panic, 1);
+        assert!(!ch && is_err(&r));
+        assert_eq!(c.cfg.mode, Mode::AllowList);
+        assert!(c.pending_secs_left(1).is_some());
+    }
+
+    #[test]
+    fn failed_panic_on_confirmed_allow_list_keeps_retrying_leave() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        c.handle(Request::ConfirmMode, 1);
+        c.enforcer.fail_panic = true;
+        c.enforcer.fail_leave = true;
+        let (r, _) = c.handle(Request::Panic, 2);
+        assert!(is_err(&r));
+        assert_eq!(c.cfg.mode, Mode::AllowList);
+        // Nothing pending from the user's side, yet the tick must retry the leave now.
+        c.tick(3);
+        assert!(c.enforcer.leave_calls >= 2);
+        // Once leaving works again the next tick gets the machine out of allow-list.
+        c.enforcer.fail_leave = false;
+        c.tick(4);
+        assert_eq!(c.cfg.mode, Mode::BlockList);
+        assert!(!c.enforcer.in_allow);
+    }
+
+    #[test]
+    fn panic_partial_failure_clears_stale_revert_warning() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        c.enforcer.fail_leave = true;
+        c.tick(61); // expiry revert fails, warning recorded
+        assert!(status_text(&mut c, 62).contains("WARNING"));
+        c.enforcer.fail_leave = false;
+        c.enforcer.fail_panic = true;
+        let (r, _) = c.handle(Request::Panic, 63);
+        assert!(is_err(&r));
+        assert_eq!(c.cfg.mode, Mode::BlockList);
+        assert!(!status_text(&mut c, 64).contains("WARNING"));
+    }
+
+    #[test]
+    fn expired_rule_whose_filter_cannot_be_removed_is_kept_and_retried() {
+        let mut c = ctl();
+        let mut r = exe_rule("C:\\a.exe");
+        r.expires_at = Some(100);
+        c.handle(Request::Add { rule: r }, 0);
+        c.enforcer.fail_unblock = true;
+        c.tick(100);
+        assert_eq!(
+            c.cfg.rules.len(),
+            1,
+            "must not forget a rule with a live filter"
+        );
+        c.enforcer.fail_unblock = false;
+        assert!(c.tick(101));
+        assert!(c.cfg.rules.is_empty() && c.enforcer.live.is_empty());
+    }
+
+    #[test]
+    fn status_reports_pending_confirmation() {
+        let mut c = ctl();
+        enable(&mut c, 100);
+        let s = status_text(&mut c, 130);
+        assert!(s.contains("AllowList") && s.contains("30 s left"), "{s}");
+        c.handle(Request::ConfirmMode, 131);
+        assert!(!status_text(&mut c, 132).contains("pending"));
+    }
+
+    #[test]
+    fn unconfirmed_allow_list_is_never_persisted() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        assert_eq!(c.cfg.mode, Mode::AllowList);
+        assert_eq!(c.config_to_save().mode, Mode::BlockList);
+        c.handle(Request::ConfirmMode, 1);
+        assert_eq!(c.config_to_save().mode, Mode::AllowList);
+    }
+
+    #[test]
+    fn allow_rule_in_block_list_is_stored_but_not_applied() {
+        let mut c = ctl();
+        let (r, ch) = c.handle(
+            Request::Add {
+                rule: allow_rule("C:\\a.exe"),
+            },
+            0,
+        );
+        assert!(ch && !is_err(&r));
+        assert_eq!(c.cfg.rules.len(), 1);
+        assert!(c.enforcer.live.is_empty(), "no effect in block_list");
+        // Entering applies it together with block-all.
+        enable(&mut c, 0);
+        assert_eq!(c.enforcer.allowed, BTreeSet::from([1]));
+        // Leaving removes it again but keeps the stored rule.
+        set_block(&mut c, 1);
+        assert!(c.enforcer.live.is_empty());
+        assert_eq!(c.cfg.rules.len(), 1);
+    }
+
+    #[test]
+    fn allow_rules_apply_and_unapply_immediately_in_allow_list() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        let (r, _) = c.handle(
+            Request::Add {
+                rule: allow_rule("C:\\a.exe"),
+            },
+            1,
+        );
+        assert!(!is_err(&r));
+        assert_eq!(c.enforcer.allowed, BTreeSet::from([1]));
+        let (r, _) = c.handle(
+            Request::Add {
+                rule: exe_rule("C:\\b.exe"),
+            },
+            1,
+        );
+        assert!(!is_err(&r));
+        assert_eq!(c.enforcer.live, BTreeSet::from([1, 2]));
+        assert_eq!(c.enforcer.allowed, BTreeSet::from([1]));
+        let (r, _) = c.handle(Request::Remove { id: 1 }, 2);
+        assert!(!is_err(&r));
+        assert_eq!(c.enforcer.live, BTreeSet::from([2]));
+        assert!(c.enforcer.allowed.is_empty());
+    }
+
+    #[test]
+    fn allow_rule_enforcer_failure_rolls_back_in_allow_list() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        c.enforcer.fail_block = true;
+        let (r, ch) = c.handle(
+            Request::Add {
+                rule: allow_rule("C:\\a.exe"),
+            },
+            1,
+        );
+        assert!(!ch && is_err(&r));
+        assert!(c.cfg.rules.is_empty());
+    }
+
+    #[test]
+    fn allow_rules_survive_import_and_expire() {
+        let mut c = ctl();
+        let mut timed = allow_rule("C:\\t.exe");
+        timed.expires_at = Some(100);
+        let r = import_with(&mut c, vec![allow_rule("C:\\a.exe"), timed]);
+        assert!(matches!(r, Response::Ok { ref message } if message.starts_with("imported 2")));
+        enable(&mut c, 0);
+        assert_eq!(c.enforcer.allowed.len(), 2);
+        c.handle(Request::ConfirmMode, 1);
+        c.handle(Request::Status, 100);
+        assert_eq!(c.enforcer.allowed, BTreeSet::from([1]));
+    }
+
+    fn cfg_with_allow_mode(at_start: bool) -> Config {
+        let mut cfg = Config::default();
+        cfg.add(exe_rule("C:\\b.exe")).unwrap();
+        cfg.add(allow_rule("C:\\a.exe")).unwrap();
+        cfg.mode = Mode::AllowList;
+        cfg.allow_list_at_start = at_start;
+        cfg
+    }
+
+    #[test]
+    fn startup_ignores_stored_allow_list_by_default() {
+        let mut c = Controller::new(cfg_with_allow_mode(false), Fake::default());
+        let w = c.startup(0);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(c.cfg.mode, Mode::BlockList);
+        assert_eq!(c.enforcer.enter_calls, 0);
+        // The block rule is applied, the allow rule is not.
+        assert_eq!(c.enforcer.live, BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn startup_enters_allow_list_without_timer_when_enabled() {
+        let mut c = Controller::new(cfg_with_allow_mode(true), Fake::default());
+        assert!(c.startup(0).is_empty());
+        assert_eq!(c.cfg.mode, Mode::AllowList);
+        assert!(c.enforcer.in_allow);
+        assert_eq!(c.enforcer.allowed, BTreeSet::from([2]));
+        assert_eq!(c.pending_secs_left(0), None, "no confirmation timer");
+        assert!(!c.tick(10_000));
+        assert_eq!(c.cfg.mode, Mode::AllowList);
+    }
+
+    #[test]
+    fn startup_falls_back_to_block_list_when_enter_fails() {
+        let fake = Fake {
+            fail_enter: true,
+            ..Fake::default()
+        };
+        let mut c = Controller::new(cfg_with_allow_mode(true), fake);
+        let w = c.startup(0);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("block_list"));
+        assert_eq!(c.cfg.mode, Mode::BlockList);
+        assert!(!c.enforcer.in_allow);
     }
 
     #[test]
@@ -532,8 +1273,11 @@ mod tests {
             },
             0,
         );
-        let mut allow = exe_rule("C:\\z.exe");
-        allow.action = RuleAction::Allow;
+        // A service rule cannot be enforced yet and is refused.
+        let allow = Rule {
+            app: AppId::Service("z".into()),
+            ..exe_rule("C:\\z.exe")
+        };
         let (r, ch) = c.handle(
             Request::Import {
                 rules: vec![
@@ -573,8 +1317,17 @@ mod tests {
                 self.0.insert(r.id);
                 Ok(())
             }
+            fn allow(&mut self, _: &Rule) -> Result<(), String> {
+                Ok(())
+            }
             fn unblock(&mut self, id: u64) -> Result<(), String> {
                 self.0.remove(&id);
+                Ok(())
+            }
+            fn enter_allow_list(&mut self, _: &[Rule]) -> Result<(), String> {
+                Ok(())
+            }
+            fn leave_allow_list(&mut self) -> Result<(), String> {
                 Ok(())
             }
             fn panic(&mut self) -> Result<usize, String> {
@@ -631,5 +1384,49 @@ mod tests {
         let j = serde_json::to_string(&Request::Remove { id: 3 }).unwrap();
         assert_eq!(j, r#"{"cmd":"remove","id":3}"#);
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"nope"}"#).is_err());
+    }
+
+    #[test]
+    fn expired_stuck_allow_rule_is_not_regranted_and_not_a_duplicate() {
+        let mut c = ctl();
+        let mut r = allow_rule("C:\\a.exe");
+        r.expires_at = Some(100);
+        c.cfg.add(r).unwrap();
+        c.enforcer.fail_unblock = true;
+        c.tick(150); // expired, delete fails: kept
+        assert_eq!(c.cfg.rules.len(), 1);
+        // Entering allow-list must not install a permit for the expired rule.
+        let (r, _) = c.handle(
+            Request::SetMode {
+                mode: Mode::AllowList,
+                confirm: true,
+            },
+            150,
+        );
+        assert!(matches!(r, Response::Ok { .. }));
+        assert!(c.enforcer.allowed.is_empty(), "expired rule was re-granted");
+        // Importing the same rule without expiry is not a duplicate of the dying one.
+        let fresh = Rule {
+            expires_at: None,
+            ..allow_rule("C:\\a.exe")
+        };
+        let (r, _) = c.handle(Request::Import { rules: vec![fresh] }, 150);
+        assert!(
+            matches!(r, Response::Ok { ref message } if message.contains("imported 1")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn status_says_reverting_when_deadline_passed() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        c.enforcer.fail_leave = true;
+        c.tick(61);
+        let s = status_text(&mut c, 62);
+        assert!(
+            s.contains("reverting") && !s.contains("run `netgate confirm`"),
+            "{s}"
+        );
     }
 }

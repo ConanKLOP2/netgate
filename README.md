@@ -12,12 +12,12 @@ bằng Windows Filtering Platform (WFP).
 - Chặn **một file exe** theo chiều ra, vào hoặc cả hai (IPv4 và IPv6), vĩnh viễn hoặc tạm thời (N phút).
 - Mọi filter thuộc provider và sublayer riêng của netgate, nên gỡ bỏ không đụng đến luật của Windows Firewall hay phần mềm khác.
 - Nút **panic** xóa toàn bộ filter của netgate. Filter nằm trong phiên WFP *dynamic*: dừng service hoặc khởi động lại máy là filter biến mất.
-- CLI `netgate` (`status`, `list`, `add`, `remove`, `mode`, `panic`, `events`, `export`, `import`), giao diện egui (luật, nhật ký kết nối, ứng dụng đã thấy).
+- CLI `netgate` (`status`, `list`, `add`, `remove`, `mode`, `confirm`, `panic`, `events`, `export`, `import`), giao diện egui (luật, nhật ký kết nối, ứng dụng đã thấy).
 - Giao tiếp giữa CLI/giao diện và service qua named pipe cục bộ, chỉ SYSTEM và Administrators truy cập được. Không mở cổng TCP nào.
 
 ## Chưa làm / giới hạn thật
 
-- Chế độ **allow-list** (chặn mặc định) chưa có: cần luật cho phép cố định DHCP, DNS, loopback để không cắt mạng của bạn.
+- Chế độ **allow-list** (chặn mặc định) mới được lập trình, **chưa chạy thử trên máy thật** (xem mục bên dưới).
 - Hộp hỏi "ứng dụng mới muốn ra mạng" chưa chặn trước được kết nối (WFP chỉ báo sự kiện sau khi đã quyết định).
 - Luật theo gói UWP hoặc service chưa được áp dụng. Phạm vi chỉ gồm giao thức, cổng đích và địa chỉ đích đơn lẻ; chưa có cổng/địa chỉ cục bộ, dải CIDR, danh sách địa chỉ, ICMP.
 - Luật theo **đường dẫn exe có thể bị vượt qua** bằng cách đổi tên hoặc thay file exe. Đây là hạn chế của cách làm này.
@@ -48,6 +48,25 @@ netgate add --exe "C:\Path\App.exe" --addr 203.0.113.7           # chỉ địa 
 `--port` cần `--proto tcp|udp`; cổng 0 và dải ngược (A lớn hơn B) bị từ chối. Địa chỉ IPv4 chỉ áp dụng cho đường IPv4,
 địa chỉ IPv6 chỉ cho đường IPv6. `netgate list` hiển thị phạm vi của từng luật. Chưa kiểm chứng trên máy thật; xem
 quyết định D9 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## Chế độ allow-list (chặn mặc định)
+
+> **CẢNH BÁO: chế độ này chặn TOÀN BỘ lưu lượng mạng, trừ loopback, DHCP, DNS, ICMPv6 và các ứng dụng có luật cho phép.
+> Nó có thể cắt máy bạn khỏi mạng và chưa được kiểm chứng trên máy thật. Hãy thử trên máy ảo hoặc khi có đường vào thứ hai
+> (ví dụ phát wifi từ điện thoại). Làm theo [docs/MANUAL_TEST_ALLOWLIST.md](docs/MANUAL_TEST_ALLOWLIST.md).**
+
+```powershell
+netgate add --exe "C:\Path\App.exe" --allow     # luật cho phép (mặc định vẫn là chặn); chưa có tác dụng ở chế độ block_list
+netgate mode allow_list --yes                   # bật; thiếu --yes chỉ in cảnh báo và thoát với mã 2
+netgate confirm                                 # PHẢI chạy trong 60 giây, nếu không service tự quay về block_list
+netgate mode block_list                         # tắt
+netgate panic                                   # xóa mọi filter và mọi luật, về block_list
+```
+
+An toàn: không xác nhận trong 60 giây thì tự khôi phục; đóng cửa sổ service hoặc khởi động lại máy cũng khôi phục (phiên WFP
+dynamic); chế độ này không bao giờ tự bật khi service khởi động, trừ khi bạn đặt `allow_list_at_start` trong file cấu hình.
+Kết nối đầu tiên của một ứng dụng mới luôn thất bại (WFP không giữ kết nối để hỏi). Chi tiết: quyết định D10 trong
+[docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Dùng thử
 
