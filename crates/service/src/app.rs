@@ -52,6 +52,15 @@ fn exe_args(rule: &Rule) -> Result<(&str, Dir), String> {
 }
 
 impl WfpEnforcer {
+    /// Record the filters of an allow rule. Ids left over from an earlier failed delete are kept
+    /// (appended to), never overwritten: an untracked live permit could not be removed any more.
+    fn record_allow(&mut self, rule_id: u64, ids: Vec<u64>) {
+        self.ids.entry(rule_id).or_default().extend(ids);
+        if !self.allow_rule_ids.contains(&rule_id) {
+            self.allow_rule_ids.push(rule_id);
+        }
+    }
+
     /// Delete filters; ids that fail to delete are kept in the returned list so a later call retries.
     fn remove_ids(&self, ids: Vec<u64>) -> (Vec<u64>, Option<String>) {
         let mut failed = Vec::new();
@@ -83,8 +92,7 @@ impl Enforcer for WfpEnforcer {
             .engine
             .allow_exe(path, dir, &rule.scope)
             .map_err(|e| e.to_string())?;
-        self.ids.insert(rule.id, ids);
-        self.allow_rule_ids.push(rule.id);
+        self.record_allow(rule.id, ids);
         Ok(())
     }
 
@@ -108,6 +116,14 @@ impl Enforcer for WfpEnforcer {
         let stale = std::mem::take(&mut self.set_ids);
         let (stale_failed, _) = self.remove_ids(stale);
         self.set_ids = stale_failed;
+        for rule in std::mem::take(&mut self.allow_rule_ids) {
+            let ids = self.ids.remove(&rule).unwrap_or_default();
+            let (failed, _) = self.remove_ids(ids);
+            if !failed.is_empty() {
+                self.ids.insert(rule, failed);
+                self.allow_rule_ids.push(rule);
+            }
+        }
         let mut specs = Vec::new();
         let mut rules = Vec::new();
         for r in allow_rules {
@@ -123,8 +139,7 @@ impl Enforcer for WfpEnforcer {
         self.block_all_ids = got.block_all;
         self.set_ids.extend(got.set);
         for (id, ids) in rules.into_iter().zip(got.rules) {
-            self.ids.insert(id, ids);
-            self.allow_rule_ids.push(id);
+            self.record_allow(id, ids);
         }
         Ok(())
     }

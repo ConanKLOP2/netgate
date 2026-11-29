@@ -161,11 +161,14 @@ impl<E: Enforcer> Controller<E> {
     }
 
     /// Stored allow rules (they have no effect unless allow-list mode is active).
-    fn allow_rules(&self) -> Vec<Rule> {
+    /// Expired rules (kept only because their filter could not be deleted yet) are never granted.
+    fn allow_rules(&self, now: u64) -> Vec<Rule> {
         self.cfg
             .rules
             .iter()
-            .filter(|r| r.action == RuleAction::Allow && unsupported(r).is_none())
+            .filter(|r| {
+                r.action == RuleAction::Allow && unsupported(r).is_none() && !r.is_expired(now)
+            })
             .cloned()
             .collect()
     }
@@ -195,7 +198,7 @@ impl<E: Enforcer> Controller<E> {
                     "stored mode is allow_list but allow_list_at_start is off: starting in block_list"
                         .into(),
                 );
-            } else if let Err(e) = self.enforcer.enter_allow_list(&self.allow_rules()) {
+            } else if let Err(e) = self.enforcer.enter_allow_list(&self.allow_rules(now)) {
                 self.cfg.mode = Mode::BlockList;
                 warnings.push(format!(
                     "could not enter allow-list mode at start, using block_list: {e}"
@@ -276,7 +279,7 @@ impl<E: Enforcer> Controller<E> {
     }
 
     /// All-or-nothing import. Returns the summary and whether anything was added.
-    fn import(&mut self, rules: Vec<Rule>) -> Result<(String, bool), String> {
+    fn import(&mut self, rules: Vec<Rule>, now: u64) -> Result<(String, bool), String> {
         if rules.len() > MAX_IMPORT_RULES {
             return Err(format!(
                 "{} rules, at most {MAX_IMPORT_RULES} allowed",
@@ -284,7 +287,14 @@ impl<E: Enforcer> Controller<E> {
             ));
         }
         let saved_next_id = self.cfg.next_id;
-        let mut known: HashSet<String> = self.cfg.rules.iter().map(rule_key).collect();
+        // Expired rules still listed (their filter delete failed) do not count: they are about to go.
+        let mut known: HashSet<String> = self
+            .cfg
+            .rules
+            .iter()
+            .filter(|r| !r.is_expired(now))
+            .map(rule_key)
+            .collect();
         let mut added: Vec<u64> = Vec::new();
         let mut skipped = 0usize;
         for (i, mut rule) in rules.into_iter().enumerate() {
@@ -322,6 +332,8 @@ impl<E: Enforcer> Controller<E> {
         if self.cfg.mode == Mode::AllowList {
             return (
                 Response::err(match self.pending_secs_left(now) {
+                    Some(0) => "allow-list mode is reverting to block_list (retrying every second);                          `netgate panic` also works"
+                        .to_string(),
                     Some(s) => format!(
                         "allow-list mode is already on and waiting for confirmation ({s} s left): run `netgate confirm`"
                     ),
@@ -341,7 +353,7 @@ impl<E: Enforcer> Controller<E> {
                 false,
             );
         }
-        if let Err(e) = self.enforcer.enter_allow_list(&self.allow_rules()) {
+        if let Err(e) = self.enforcer.enter_allow_list(&self.allow_rules(now)) {
             return (
                 Response::err(format!(
                     "could not enter allow-list mode, staying in block_list: {e}"
@@ -418,10 +430,15 @@ impl<E: Enforcer> Controller<E> {
 
     fn status(&self, now: u64) -> String {
         let mut s = format!("mode {:?}, {} rule(s)", self.cfg.mode, self.cfg.rules.len());
-        if let Some(left) = self.pending_secs_left(now) {
-            s.push_str(&format!(
+        match self.pending_secs_left(now) {
+            // Deadline passed (or a failed panic): it can no longer be confirmed, it is reverting.
+            Some(0) => s.push_str(
+                ", allow-list is reverting to block_list (retrying every second; `netgate panic` also works)",
+            ),
+            Some(left) => s.push_str(&format!(
                 ", allow-list confirmation pending: {left} s left (run `netgate confirm`)"
-            ));
+            )),
+            None => {}
         }
         if let Some(e) = &self.revert_error {
             s.push_str(&format!(
@@ -447,7 +464,7 @@ impl<E: Enforcer> Controller<E> {
                 }
                 Err(e) => Response::err(e),
             },
-            Request::Import { rules } => match self.import(rules) {
+            Request::Import { rules } => match self.import(rules, now) {
                 Ok((summary, any)) => {
                     changed |= any;
                     Response::ok(summary)
@@ -1362,5 +1379,49 @@ mod tests {
         let j = serde_json::to_string(&Request::Remove { id: 3 }).unwrap();
         assert_eq!(j, r#"{"cmd":"remove","id":3}"#);
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"nope"}"#).is_err());
+    }
+
+    #[test]
+    fn expired_stuck_allow_rule_is_not_regranted_and_not_a_duplicate() {
+        let mut c = ctl();
+        let mut r = allow_rule("C:\\a.exe");
+        r.expires_at = Some(100);
+        c.cfg.add(r).unwrap();
+        c.enforcer.fail_unblock = true;
+        c.tick(150); // expired, delete fails: kept
+        assert_eq!(c.cfg.rules.len(), 1);
+        // Entering allow-list must not install a permit for the expired rule.
+        let (r, _) = c.handle(
+            Request::SetMode {
+                mode: Mode::AllowList,
+                confirm: true,
+            },
+            150,
+        );
+        assert!(matches!(r, Response::Ok { .. }));
+        assert!(c.enforcer.allowed.is_empty(), "expired rule was re-granted");
+        // Importing the same rule without expiry is not a duplicate of the dying one.
+        let fresh = Rule {
+            expires_at: None,
+            ..allow_rule("C:\\a.exe")
+        };
+        let (r, _) = c.handle(Request::Import { rules: vec![fresh] }, 150);
+        assert!(
+            matches!(r, Response::Ok { ref message } if message.contains("imported 1")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn status_says_reverting_when_deadline_passed() {
+        let mut c = ctl();
+        enable(&mut c, 0);
+        c.enforcer.fail_leave = true;
+        c.tick(61);
+        let s = status_text(&mut c, 62);
+        assert!(
+            s.contains("reverting") && !s.contains("run `netgate confirm`"),
+            "{s}"
+        );
     }
 }
