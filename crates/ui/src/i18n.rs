@@ -1,7 +1,7 @@
 //! Translations and language choice. No egui types. English is the fallback for everything unknown.
 //!
 //! Adding a language: add a `Lang` variant (plus its entries in `Lang::ALL`, `code`, `native_name`,
-//! `detect_lang`) and one column to the `strings!` table below; the "every key has text in every
+//! `lang_from_langid`) and one column to the `strings!` table below; the "every key has text in every
 //! language" test then guards the table.
 
 use serde::{Deserialize, Serialize};
@@ -52,36 +52,32 @@ impl LangSetting {
     }
 }
 
-/// Maps a Windows locale name such as `vi-VN` or `en-US` to a language.
-/// Vietnamese for `vi...`, English for anything else (including empty or unknown).
-pub fn detect_lang(locale: &str) -> Lang {
-    let l = locale.trim().to_ascii_lowercase();
-    let primary = l.split(['-', '_']).next().unwrap_or("");
-    match primary {
-        "vi" => Lang::Vi,
-        _ => Lang::En,
+/// Maps a Windows LANGID (primary language in the low 10 bits) to a language.
+/// Vietnamese (0x2A) for any sub-language, English for everything else.
+pub fn lang_from_langid(id: u16) -> Lang {
+    const LANG_VIETNAMESE: u16 = 0x2A;
+    if id & 0x3FF == LANG_VIETNAMESE {
+        Lang::Vi
+    } else {
+        Lang::En
     }
 }
 
-/// The language of the Windows user locale; English if it cannot be read.
+/// The Windows display (UI) language of the current user; English if it cannot be read.
 pub fn system_lang() -> Lang {
-    system_locale_name().map_or(Lang::En, |n| detect_lang(&n))
+    system_langid().map_or(Lang::En, lang_from_langid)
 }
 
 #[cfg(windows)]
-fn system_locale_name() -> Option<String> {
-    use windows::Win32::Globalization::GetUserDefaultLocaleName;
-    // LOCALE_NAME_MAX_LENGTH (85) wide characters including the terminating NUL.
-    let mut buf = [0u16; 85];
-    // SAFETY: `buf` is a valid, writable slice; the call writes at most `buf.len()` UTF-16 units.
-    let n = unsafe { GetUserDefaultLocaleName(&mut buf) };
-    // The returned count includes the NUL; 0 means failure.
-    let len = usize::try_from(n).ok()?.checked_sub(1)?;
-    String::from_utf16(buf.get(..len)?).ok()
+fn system_langid() -> Option<u16> {
+    use windows::Win32::Globalization::GetUserDefaultUILanguage;
+    // SAFETY: takes no arguments and only returns a value.
+    let id = unsafe { GetUserDefaultUILanguage() };
+    (id != 0).then_some(id)
 }
 
 #[cfg(not(windows))]
-fn system_locale_name() -> Option<String> {
+fn system_langid() -> Option<u16> {
     None
 }
 
@@ -188,6 +184,15 @@ strings! {
     ErrAccessDenied => "Access denied: run netgate as Administrator.", "Bị từ chối truy cập: hãy chạy netgate bằng quyền Administrator.";
     ErrServiceBusy => "The service is busy, try again.", "Dịch vụ đang bận, hãy thử lại.";
     ErrConnectionClosed => "The service closed the connection.", "Dịch vụ đã đóng kết nối.";
+    MsgRuleAdded => "Rule {0} added", "Đã thêm luật {0}";
+    MsgRuleRemoved => "Rule {0} removed", "Đã xóa luật {0}";
+    MsgPanicDone => "Panic: {0} filter(s) removed, all rules cleared", "Panic: đã gỡ {0} filter, xóa hết luật";
+    ErrNoRule => "No rule with id {0}", "Không có luật nào có mã {0}";
+    ErrAllowRules => "Allow rules need allow-list mode, which is not supported yet", "Luật cho phép cần chế độ allow-list, chưa được hỗ trợ";
+    ErrOnlyExe => "Only .exe rules are enforced for now", "Hiện chỉ áp dụng luật theo file .exe";
+    ErrScopes => "Protocol, port and address scopes are not enforced yet", "Phạm vi theo giao thức, cổng, địa chỉ chưa được áp dụng";
+    ErrAllowListMode => "Allow-list mode is not supported yet", "Chế độ allow-list chưa được hỗ trợ";
+    ErrCouldNotApply => "Could not apply", "Không áp dụng được";
     ErrUnexpectedReply => "Unexpected reply from the service.", "Phản hồi không mong đợi từ dịch vụ.";
 }
 
@@ -212,13 +217,61 @@ pub fn known_error(raw: &str) -> Option<Key> {
     }
 }
 
+fn digits(s: &str) -> Option<&str> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then_some(s)
+}
+
+/// Translates a message the service produces (`netgate_core::proto`), when it is a known one.
+pub fn localize_service(lang: Lang, raw: &str) -> Option<String> {
+    let r = raw.trim();
+    let numbered = |pre: &str, post: &str, key: Key| {
+        let n = digits(r.strip_prefix(pre)?.strip_suffix(post)?)?;
+        Some(tr_fmt(lang, key, &[n]))
+    };
+    numbered("rule ", " added", Key::MsgRuleAdded)
+        .or_else(|| numbered("rule ", " removed", Key::MsgRuleRemoved))
+        .or_else(|| {
+            numbered(
+                "panic: ",
+                " filter(s) removed, all rules cleared",
+                Key::MsgPanicDone,
+            )
+        })
+        .or_else(|| numbered("no rule with id ", "", Key::ErrNoRule))
+        .or_else(|| {
+            let fixed = [
+                ("allow rules need allow-list mode", Key::ErrAllowRules),
+                ("only exe rules are enforced", Key::ErrOnlyExe),
+                ("protocol, port and address scopes", Key::ErrScopes),
+                (
+                    "allow-list mode is not supported yet",
+                    Key::ErrAllowListMode,
+                ),
+            ];
+            fixed
+                .iter()
+                .find(|(p, _)| r.starts_with(p))
+                .map(|(_, k)| tr(lang, *k).to_string())
+        })
+        .or_else(|| {
+            r.strip_prefix("could not apply: ")
+                .map(|rest| format!("{}: {}", tr(lang, Key::ErrCouldNotApply), rest))
+        })
+}
+
+/// Text for a success message from the service: translated when known, otherwise as is.
+pub fn describe_info(lang: Lang, raw: &str) -> String {
+    localize_service(lang, raw).unwrap_or_else(|| raw.to_string())
+}
+
 /// Text for an error coming from the service or pipe client: translated when known, otherwise
 /// the raw text behind a localized "Error" prefix.
 pub fn describe_error(lang: Lang, raw: &str) -> String {
-    match known_error(raw) {
-        Some(k) => tr(lang, k).to_string(),
-        None => format!("{}: {}", tr(lang, Key::ErrPrefix), raw),
+    if let Some(k) = known_error(raw) {
+        return tr(lang, k).to_string();
     }
+    let body = localize_service(lang, raw).unwrap_or_else(|| raw.to_string());
+    format!("{}: {}", tr(lang, Key::ErrPrefix), body)
 }
 
 #[cfg(test)]
@@ -253,16 +306,13 @@ mod tests {
     }
 
     #[test]
-    fn locale_detection() {
-        assert_eq!(detect_lang("vi-VN"), Lang::Vi);
-        assert_eq!(detect_lang("vi"), Lang::Vi);
-        assert_eq!(detect_lang("VI-vn"), Lang::Vi);
-        assert_eq!(detect_lang(" vi_VN "), Lang::Vi);
-        assert_eq!(detect_lang("en-US"), Lang::En);
-        assert_eq!(detect_lang("fr-FR"), Lang::En);
-        assert_eq!(detect_lang("vix-XX"), Lang::En);
-        assert_eq!(detect_lang(""), Lang::En);
-        assert_eq!(detect_lang("???"), Lang::En);
+    fn langid_detection() {
+        assert_eq!(lang_from_langid(0x042A), Lang::Vi); // vi-VN
+        assert_eq!(lang_from_langid(0x002A), Lang::Vi); // neutral vi
+        assert_eq!(lang_from_langid(0x0409), Lang::En); // en-US
+        assert_eq!(lang_from_langid(0x040C), Lang::En); // fr-FR
+        assert_eq!(lang_from_langid(0x0000), Lang::En);
+        assert_eq!(lang_from_langid(0xFFFF), Lang::En);
     }
 
     #[test]
@@ -316,6 +366,38 @@ mod tests {
         assert_eq!(
             describe_error(Lang::Vi, "service is busy, try again"),
             tr(Lang::Vi, Key::ErrServiceBusy)
+        );
+    }
+
+    #[test]
+    fn service_messages_are_translated() {
+        let vi = |m| localize_service(Lang::Vi, m);
+        assert_eq!(vi("rule 5 added").as_deref(), Some("Đã thêm luật 5"));
+        assert_eq!(vi("rule 12 removed").as_deref(), Some("Đã xóa luật 12"));
+        assert_eq!(
+            vi("panic: 3 filter(s) removed, all rules cleared").as_deref(),
+            Some("Panic: đã gỡ 3 filter, xóa hết luật")
+        );
+        assert_eq!(
+            vi("no rule with id 9").as_deref(),
+            Some("Không có luật nào có mã 9")
+        );
+        assert_eq!(
+            localize_service(Lang::En, "only exe rules are enforced for now").as_deref(),
+            Some("Only .exe rules are enforced for now")
+        );
+        assert_eq!(
+            vi("could not apply: boom").as_deref(),
+            Some("Không áp dụng được: boom")
+        );
+        // Not a known message, or a non-numeric id: left alone.
+        assert_eq!(vi("rule x added"), None);
+        assert_eq!(vi("rule  added"), None);
+        assert_eq!(describe_info(Lang::Vi, "done"), "done");
+        assert_eq!(describe_error(Lang::En, "weird"), "Error: weird");
+        assert_eq!(
+            describe_error(Lang::Vi, "no rule with id 4"),
+            "Lỗi: Không có luật nào có mã 4"
         );
     }
 }

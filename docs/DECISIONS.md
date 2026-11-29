@@ -56,8 +56,10 @@ Reverse: revert the PR; D4 behaviour (UTC log) returns.
 ## D7 (2026-11-29): UI languages (en, vi), settings file, layout polish
 What: `crates/ui/src/i18n.rs` holds one string table (`strings!` macro: key, English, Vietnamese) with `Lang`, `Key`, `tr`,
 `tr_fmt`; no egui types. Language setting is Auto / English / Tiếng Việt from a menu in the top bar. Auto reads the Windows
-user locale with `GetUserDefaultLocaleName`; `vi*` gives Vietnamese, anything else or any failure gives English
-(`detect_lang` is pure and tested). The choice is stored in `%APPDATA%\netgate\ui.json` (`settings.rs`, temp file + rename
+display language with `GetUserDefaultUILanguage` (not the regional format); LANGID primary 0x2A gives Vietnamese, anything
+else or any failure gives English (`lang_from_langid` is pure and tested). Known service messages (`rule N added`, `no rule with
+id N`, the refusal texts) are translated by `i18n::localize_service`; unknown ones are shown raw. The left panel's maximum width
+is capped so the central area keeps about 360 px, and the top bar lays PANIC out first so the status text can never cover it. The choice is stored in `%APPDATA%\netgate\ui.json` (`settings.rs`, temp file + rename
 like `core::config`); a missing or corrupt file means Auto, a failed save is ignored (D4's "persisting UI settings" skip is lifted
 for this one setting). Known English errors from `netgate_core::client` are matched by `i18n::known_error` and shown translated;
 unknown ones show the raw text behind a localized "Error" prefix. Core and service strings are unchanged.

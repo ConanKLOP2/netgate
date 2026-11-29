@@ -245,7 +245,7 @@ pub fn app_label(a: &AppId, lang: Lang) -> String {
 /// A message shown under the top bar. Resolved to text at draw time so a language switch applies at once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
-    /// Success text from the service (shown as is).
+    /// Success text from the service (translated when known, otherwise shown as is).
     Info(String),
     /// Local validation error.
     Invalid(Key),
@@ -260,7 +260,7 @@ impl Notice {
 
     pub fn text(&self, lang: Lang) -> String {
         match self {
-            Notice::Info(m) => m.clone(),
+            Notice::Info(m) => i18n::describe_info(lang, m),
             Notice::Invalid(k) => i18n::tr(lang, *k).into(),
             Notice::ServiceError(m) => i18n::describe_error(lang, m),
         }

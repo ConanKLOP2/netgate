@@ -167,50 +167,52 @@ impl App {
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let (color, status) = match &self.link {
-                Link::Connecting => (GREY, self.t(Key::StatusConnecting).to_string()),
-                Link::Up => (GREEN, self.t(Key::StatusConnected).to_string()),
-                Link::Down(_) => (RED, self.t(Key::StatusDisconnected).to_string()),
-            };
-            ui.label(egui::RichText::new("●").color(color).size(20.0));
-            ui.label(egui::RichText::new(status).strong());
-            match &self.link {
-                Link::Up => {
-                    if let Some(m) = self.mode {
-                        let key = match m {
-                            Mode::BlockList => Key::ModeBlockList,
-                            Mode::AllowList => Key::ModeAllowList,
-                        };
-                        ui.weak(self.t(key));
-                    }
-                }
-                Link::Down(e) => {
-                    // For a stopped service this text is the hint how to start it.
-                    let detail = i18n::describe_error(self.lang, e);
-                    ui.add(egui::Label::new(egui::RichText::new(&detail).weak()).truncate())
-                        .on_hover_text(detail);
-                }
-                Link::Connecting => {}
+        // The PANIC/language block is laid out first, right to left, so it always keeps its width;
+        // the status text then fills (and truncates within) whatever is left on the left.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let panic = egui::Button::new(
+                egui::RichText::new(self.t(Key::Panic))
+                    .size(22.0)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            )
+            .fill(egui::Color32::from_rgb(200, 30, 30))
+            .min_size(egui::vec2(140.0, 40.0));
+            if ui
+                .add(panic)
+                .on_hover_text(self.t(Key::PanicHover))
+                .clicked()
+            {
+                self.send(Cmd::Panic);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let panic = egui::Button::new(
-                    egui::RichText::new(self.t(Key::Panic))
-                        .size(22.0)
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(egui::Color32::from_rgb(200, 30, 30))
-                .min_size(egui::vec2(140.0, 40.0));
-                if ui
-                    .add(panic)
-                    .on_hover_text(self.t(Key::PanicHover))
-                    .clicked()
-                {
-                    self.send(Cmd::Panic);
+            ui.add_space(8.0);
+            self.language_menu(ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let (color, status) = match &self.link {
+                    Link::Connecting => (GREY, self.t(Key::StatusConnecting).to_string()),
+                    Link::Up => (GREEN, self.t(Key::StatusConnected).to_string()),
+                    Link::Down(_) => (RED, self.t(Key::StatusDisconnected).to_string()),
+                };
+                ui.label(egui::RichText::new("●").color(color).size(20.0));
+                ui.label(egui::RichText::new(status).strong());
+                match &self.link {
+                    Link::Up => {
+                        if let Some(m) = self.mode {
+                            let key = match m {
+                                Mode::BlockList => Key::ModeBlockList,
+                                Mode::AllowList => Key::ModeAllowList,
+                            };
+                            ui.weak(self.t(key));
+                        }
+                    }
+                    Link::Down(e) => {
+                        // For a stopped service this text is the hint how to start it.
+                        let detail = i18n::describe_error(self.lang, e);
+                        ui.add(egui::Label::new(egui::RichText::new(&detail).weak()).truncate())
+                            .on_hover_text(detail);
+                    }
+                    Link::Connecting => {}
                 }
-                ui.add_space(8.0);
-                self.language_menu(ui);
             });
         });
         if let Some(n) = &self.notice {
@@ -449,10 +451,12 @@ impl eframe::App for App {
         egui::Panel::top("top")
             .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(margin))
             .show(ui, |ui| self.top_bar(ui));
+        // Never let the left panel squeeze the central area below ~360 px.
+        let left_max = (ui.available_width() - 360.0).clamp(300.0, 560.0);
         egui::Panel::left("left")
             .resizable(true)
-            .default_size(380.0)
-            .size_range(300.0..=560.0)
+            .default_size(380.0_f32.min(left_max))
+            .size_range(300.0..=left_max)
             .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(margin))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
