@@ -1,0 +1,403 @@
+//! Translations and language choice. No egui types. English is the fallback for everything unknown.
+//!
+//! Adding a language: add a `Lang` variant (plus its entries in `Lang::ALL`, `code`, `native_name`,
+//! `lang_from_langid`) and one column to the `strings!` table below; the "every key has text in every
+//! language" test then guards the table.
+
+use serde::{Deserialize, Serialize};
+
+/// A language the UI can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    En,
+    Vi,
+}
+
+impl Lang {
+    /// Every language (used by the tests that check the string table).
+    #[cfg(test)]
+    pub const ALL: [Lang; 2] = [Lang::En, Lang::Vi];
+
+    /// Name of the language in that language (for the language menu).
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Lang::En => "English",
+            Lang::Vi => "Tiếng Việt",
+        }
+    }
+}
+
+/// What the user picked in the language menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LangSetting {
+    En,
+    Vi,
+    /// Follow the Windows user locale (also what any unknown stored value means).
+    #[default]
+    #[serde(other)]
+    Auto,
+}
+
+impl LangSetting {
+    pub const ALL: [LangSetting; 3] = [LangSetting::Auto, LangSetting::En, LangSetting::Vi];
+
+    /// The language to show, given the system language (already detected).
+    pub fn resolve(self, system: Lang) -> Lang {
+        match self {
+            LangSetting::Auto => system,
+            LangSetting::En => Lang::En,
+            LangSetting::Vi => Lang::Vi,
+        }
+    }
+}
+
+/// Maps a Windows LANGID (primary language in the low 10 bits) to a language.
+/// Vietnamese (0x2A) for any sub-language, English for everything else.
+pub fn lang_from_langid(id: u16) -> Lang {
+    const LANG_VIETNAMESE: u16 = 0x2A;
+    if id & 0x3FF == LANG_VIETNAMESE {
+        Lang::Vi
+    } else {
+        Lang::En
+    }
+}
+
+/// The Windows display (UI) language of the current user; English if it cannot be read.
+pub fn system_lang() -> Lang {
+    system_langid().map_or(Lang::En, lang_from_langid)
+}
+
+#[cfg(windows)]
+fn system_langid() -> Option<u16> {
+    use windows::Win32::Globalization::GetUserDefaultUILanguage;
+    // SAFETY: takes no arguments and only returns a value.
+    let id = unsafe { GetUserDefaultUILanguage() };
+    (id != 0).then_some(id)
+}
+
+#[cfg(not(windows))]
+fn system_langid() -> Option<u16> {
+    None
+}
+
+/// Replaces `{0}`, `{1}`, ... in `template` with `args`.
+pub fn fmt(template: &str, args: &[&str]) -> String {
+    let mut out = template.to_string();
+    for (i, a) in args.iter().enumerate() {
+        out = out.replace(&format!("{{{i}}}"), a);
+    }
+    out
+}
+
+/// `tr(lang, key)` with arguments substituted (see [`fmt`]).
+pub fn tr_fmt(lang: Lang, key: Key, args: &[&str]) -> String {
+    fmt(tr(lang, key), args)
+}
+
+macro_rules! strings {
+    ($($key:ident => $en:expr, $vi:expr;)*) => {
+        /// Every user-visible string.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Key { $($key),* }
+
+        impl Key {
+            #[cfg(test)]
+            pub const ALL: &'static [Key] = &[$(Key::$key),*];
+        }
+
+        pub fn tr(lang: Lang, key: Key) -> &'static str {
+            match key {
+                $(Key::$key => match lang { Lang::En => $en, Lang::Vi => $vi },)*
+            }
+        }
+    };
+}
+
+strings! {
+    // Top bar
+    StatusConnecting => "Connecting to the service...", "Đang kết nối tới dịch vụ...";
+    StatusConnected => "Connected", "Đã kết nối";
+    StatusDisconnected => "Not connected", "Chưa kết nối";
+    ModeBlockList => "mode: block list", "chế độ: danh sách chặn";
+    ModeAllowList => "mode: allow list", "chế độ: danh sách cho phép";
+    Panic => "PANIC", "PANIC";
+    PanicHover => "Remove all netgate filters and delete every rule", "Gỡ toàn bộ bộ lọc của netgate và xóa mọi luật";
+    LangMenu => "Language", "Ngôn ngữ";
+    LangAuto => "Auto (system)", "Tự động (hệ thống)";
+    // Tabs
+    TabRules => "Rules", "Luật";
+    TabLog => "Log", "Nhật ký";
+    // Rules table
+    RulesHeading => "Active rules", "Luật đang áp dụng";
+    NoRules => "No rules yet.", "Chưa có luật nào.";
+    ColId => "ID", "ID";
+    ColApp => "Application", "Ứng dụng";
+    ColDirection => "Direction", "Hướng";
+    ColAction => "Action", "Hành động";
+    ColExpires => "Expires", "Hết hạn";
+    Remove => "Remove", "Xóa";
+    DirOut => "Out", "Đi ra";
+    DirIn => "In", "Đi vào";
+    DirBoth => "Both", "Cả hai";
+    ActionBlock => "Block", "Chặn";
+    ActionAllow => "Allow", "Cho phép";
+    AppPackage => "package: {0}", "gói: {0}";
+    AppService => "service: {0}", "dịch vụ: {0}";
+    RemPermanent => "permanent", "vĩnh viễn";
+    RemExpired => "expired", "đã hết hạn";
+    RemMinutes => "{0} min left", "còn {0} phút";
+    // Add-rule form
+    AddHeading => "Add a block rule", "Thêm luật chặn";
+    ExeLabel => "Program (.exe)", "Chương trình (.exe)";
+    ExeHint => r"C:\Program Files\App\app.exe", r"C:\Program Files\App\app.exe";
+    DirectionLabel => "Direction", "Hướng";
+    MinutesLabel => "Minutes", "Số phút";
+    MinutesHint => "empty = permanent", "để trống = vĩnh viễn";
+    BlockButton => "Block this app", "Chặn ứng dụng này";
+    AddNote => "The service currently supports block rules only and reports an error if it refuses a request.", "Hiện dịch vụ chỉ hỗ trợ luật chặn; dịch vụ sẽ báo lỗi nếu từ chối một yêu cầu.";
+    // Log
+    LogHeading => "Connection log", "Nhật ký kết nối";
+    FilterLabel => "Filter", "Lọc";
+    FilterHint => "app, protocol, address...", "ứng dụng, giao thức, địa chỉ...";
+    Pause => "Pause", "Tạm dừng";
+    RowsCount => "{0} rows", "{0} dòng";
+    LogEmpty => "No events yet.", "Chưa có sự kiện nào.";
+    ColTime => "Time", "Giờ";
+    ColKind => "Type", "Loại";
+    ColProto => "Protocol", "Giao thức";
+    ColRemote => "Remote address", "Địa chỉ đích";
+    KindDrop => "Dropped", "Chặn";
+    KindAllow => "Allowed", "Cho qua";
+    // New apps
+    NewAppsHeading => "New apps seen", "Ứng dụng mới";
+    NewAppsHint => "The service can only block for now (allow-list mode is not supported), so this lists apps seen in events that have no rule yet; it does not control connections.", "Hiện dịch vụ chỉ có thể chặn (chế độ danh sách cho phép chưa được hỗ trợ), nên danh sách này chỉ liệt kê các ứng dụng đã thấy chưa có luật, không kiểm soát kết nối.";
+    NewAppsEmpty => "No apps.", "Không có ứng dụng nào.";
+    BlockShort => "Block", "Chặn";
+    NewAppCounts => "(dropped {0}, allowed {1})", "(chặn {0}, cho qua {1})";
+    // Errors
+    ErrPrefix => "Error", "Lỗi";
+    ErrExeEmpty => "Enter the path to the .exe file", "Hãy nhập đường dẫn tới file .exe";
+    ErrMinutesInvalid => "Minutes must be a positive whole number", "Số phút phải là số nguyên dương";
+    ErrMinutesTooLarge => "Too many minutes", "Số phút quá lớn";
+    ErrServiceNotRunning => "The service is not running. Start `netgate-service run` as Administrator.", "Dịch vụ chưa chạy. Hãy chạy `netgate-service run` bằng quyền Administrator.";
+    ErrAccessDenied => "Access denied: run netgate as Administrator.", "Bị từ chối truy cập: hãy chạy netgate bằng quyền Administrator.";
+    ErrServiceBusy => "The service is busy, try again.", "Dịch vụ đang bận, hãy thử lại.";
+    ErrConnectionClosed => "The service closed the connection.", "Dịch vụ đã đóng kết nối.";
+    MsgRuleAdded => "Rule {0} added", "Đã thêm luật {0}";
+    MsgRuleRemoved => "Rule {0} removed", "Đã xóa luật {0}";
+    MsgPanicDone => "Panic: {0} filter(s) removed, all rules cleared", "Panic: đã gỡ {0} filter, xóa hết luật";
+    ErrNoRule => "No rule with id {0}", "Không có luật nào có mã {0}";
+    ErrAllowRules => "Allow rules need allow-list mode, which is not supported yet", "Luật cho phép cần chế độ allow-list, chưa được hỗ trợ";
+    ErrOnlyExe => "Only .exe rules are enforced for now", "Hiện chỉ áp dụng luật theo file .exe";
+    ErrScopes => "Protocol, port and address scopes are not enforced yet", "Phạm vi theo giao thức, cổng, địa chỉ chưa được áp dụng";
+    ErrAllowListMode => "Allow-list mode is not supported yet", "Chế độ allow-list chưa được hỗ trợ";
+    ErrCouldNotApply => "Could not apply", "Không áp dụng được";
+    ErrUnexpectedReply => "Unexpected reply from the service.", "Phản hồi không mong đợi từ dịch vụ.";
+}
+
+/// Raw message the worker reports for a reply the UI did not expect (matched by [`known_error`]).
+pub const UNEXPECTED_REPLY: &str = "unexpected reply from the service";
+
+/// Maps a known English error from `netgate_core::client` (or the worker) to its translation key.
+pub fn known_error(raw: &str) -> Option<Key> {
+    let r = raw.trim();
+    if r.starts_with("service is not running") {
+        Some(Key::ErrServiceNotRunning)
+    } else if r.starts_with("access denied") {
+        Some(Key::ErrAccessDenied)
+    } else if r.starts_with("service is busy") {
+        Some(Key::ErrServiceBusy)
+    } else if r.starts_with("service closed the connection") {
+        Some(Key::ErrConnectionClosed)
+    } else if r == UNEXPECTED_REPLY {
+        Some(Key::ErrUnexpectedReply)
+    } else {
+        None
+    }
+}
+
+fn digits(s: &str) -> Option<&str> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then_some(s)
+}
+
+/// Translates a message the service produces (`netgate_core::proto`), when it is a known one.
+pub fn localize_service(lang: Lang, raw: &str) -> Option<String> {
+    let r = raw.trim();
+    let numbered = |pre: &str, post: &str, key: Key| {
+        let n = digits(r.strip_prefix(pre)?.strip_suffix(post)?)?;
+        Some(tr_fmt(lang, key, &[n]))
+    };
+    numbered("rule ", " added", Key::MsgRuleAdded)
+        .or_else(|| numbered("rule ", " removed", Key::MsgRuleRemoved))
+        .or_else(|| {
+            numbered(
+                "panic: ",
+                " filter(s) removed, all rules cleared",
+                Key::MsgPanicDone,
+            )
+        })
+        .or_else(|| numbered("no rule with id ", "", Key::ErrNoRule))
+        .or_else(|| {
+            let fixed = [
+                ("allow rules need allow-list mode", Key::ErrAllowRules),
+                ("only exe rules are enforced", Key::ErrOnlyExe),
+                ("protocol, port and address scopes", Key::ErrScopes),
+                (
+                    "allow-list mode is not supported yet",
+                    Key::ErrAllowListMode,
+                ),
+            ];
+            fixed
+                .iter()
+                .find(|(p, _)| r.starts_with(p))
+                .map(|(_, k)| tr(lang, *k).to_string())
+        })
+        .or_else(|| {
+            r.strip_prefix("could not apply: ")
+                .map(|rest| format!("{}: {}", tr(lang, Key::ErrCouldNotApply), rest))
+        })
+}
+
+/// Text for a success message from the service: translated when known, otherwise as is.
+pub fn describe_info(lang: Lang, raw: &str) -> String {
+    localize_service(lang, raw).unwrap_or_else(|| raw.to_string())
+}
+
+/// Text for an error coming from the service or pipe client: translated when known, otherwise
+/// the raw text behind a localized "Error" prefix.
+pub fn describe_error(lang: Lang, raw: &str) -> String {
+    if let Some(k) = known_error(raw) {
+        return tr(lang, k).to_string();
+    }
+    let body = localize_service(lang, raw).unwrap_or_else(|| raw.to_string());
+    format!("{}: {}", tr(lang, Key::ErrPrefix), body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_key_has_text_in_every_language() {
+        for &lang in &Lang::ALL {
+            for &key in Key::ALL {
+                assert!(
+                    !tr(lang, key).trim().is_empty(),
+                    "{key:?} is empty in {lang:?}"
+                );
+            }
+        }
+        assert!(Key::ALL.len() > 50);
+    }
+
+    #[test]
+    fn placeholders_match_between_languages() {
+        for &key in Key::ALL {
+            for n in 0..3 {
+                let p = format!("{{{n}}}");
+                assert_eq!(
+                    tr(Lang::En, key).contains(&p),
+                    tr(Lang::Vi, key).contains(&p),
+                    "{key:?} placeholder {p}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn langid_detection() {
+        assert_eq!(lang_from_langid(0x042A), Lang::Vi); // vi-VN
+        assert_eq!(lang_from_langid(0x002A), Lang::Vi); // neutral vi
+        assert_eq!(lang_from_langid(0x0409), Lang::En); // en-US
+        assert_eq!(lang_from_langid(0x040C), Lang::En); // fr-FR
+        assert_eq!(lang_from_langid(0x0000), Lang::En);
+        assert_eq!(lang_from_langid(0xFFFF), Lang::En);
+    }
+
+    #[test]
+    fn setting_resolves() {
+        assert_eq!(LangSetting::Auto.resolve(Lang::Vi), Lang::Vi);
+        assert_eq!(LangSetting::Auto.resolve(Lang::En), Lang::En);
+        assert_eq!(LangSetting::En.resolve(Lang::Vi), Lang::En);
+        assert_eq!(LangSetting::Vi.resolve(Lang::En), Lang::Vi);
+    }
+
+    #[test]
+    fn formatting() {
+        assert_eq!(fmt("a {0} b {1} {0}", &["x", "y"]), "a x b y x");
+        assert_eq!(tr_fmt(Lang::En, Key::RemMinutes, &["5"]), "5 min left");
+        assert_eq!(tr_fmt(Lang::Vi, Key::RemMinutes, &["5"]), "còn 5 phút");
+    }
+
+    #[test]
+    fn known_errors_are_mapped() {
+        assert_eq!(
+            known_error("service is not running (start netgate-service run, elevated)"),
+            Some(Key::ErrServiceNotRunning)
+        );
+        assert_eq!(
+            known_error("access denied: run this from an elevated shell"),
+            Some(Key::ErrAccessDenied)
+        );
+        assert_eq!(
+            known_error("service is busy, try again"),
+            Some(Key::ErrServiceBusy)
+        );
+        assert_eq!(
+            known_error("service closed the connection"),
+            Some(Key::ErrConnectionClosed)
+        );
+        assert_eq!(known_error(UNEXPECTED_REPLY), Some(Key::ErrUnexpectedReply));
+        assert_eq!(known_error("bad reply: eof"), None);
+        assert_eq!(known_error(""), None);
+    }
+
+    #[test]
+    fn unknown_error_keeps_raw_text_with_prefix() {
+        assert_eq!(
+            describe_error(Lang::En, "bad reply: eof"),
+            "Error: bad reply: eof"
+        );
+        assert_eq!(
+            describe_error(Lang::Vi, "bad reply: eof"),
+            "Lỗi: bad reply: eof"
+        );
+        assert_eq!(
+            describe_error(Lang::Vi, "service is busy, try again"),
+            tr(Lang::Vi, Key::ErrServiceBusy)
+        );
+    }
+
+    #[test]
+    fn service_messages_are_translated() {
+        let vi = |m| localize_service(Lang::Vi, m);
+        assert_eq!(vi("rule 5 added").as_deref(), Some("Đã thêm luật 5"));
+        assert_eq!(vi("rule 12 removed").as_deref(), Some("Đã xóa luật 12"));
+        assert_eq!(
+            vi("panic: 3 filter(s) removed, all rules cleared").as_deref(),
+            Some("Panic: đã gỡ 3 filter, xóa hết luật")
+        );
+        assert_eq!(
+            vi("no rule with id 9").as_deref(),
+            Some("Không có luật nào có mã 9")
+        );
+        assert_eq!(
+            localize_service(Lang::En, "only exe rules are enforced for now").as_deref(),
+            Some("Only .exe rules are enforced for now")
+        );
+        assert_eq!(
+            vi("could not apply: boom").as_deref(),
+            Some("Không áp dụng được: boom")
+        );
+        // Not a known message, or a non-numeric id: left alone.
+        assert_eq!(vi("rule x added"), None);
+        assert_eq!(vi("rule  added"), None);
+        assert_eq!(describe_info(Lang::Vi, "done"), "done");
+        assert_eq!(describe_error(Lang::En, "weird"), "Error: weird");
+        assert_eq!(
+            describe_error(Lang::Vi, "no rule with id 4"),
+            "Lỗi: Không có luật nào có mã 4"
+        );
+    }
+}

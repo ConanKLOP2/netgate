@@ -1,14 +1,23 @@
 //! `netgate-ui`: desktop front end for the netgate service (egui). Drawing code only; the logic is in `model`.
 //! All pipe calls run on the worker thread, the UI thread never blocks on them.
 
+mod i18n;
 mod model;
+mod settings;
 mod worker;
 
 use eframe::egui;
-use model::{LogBuffer, SeenApps};
+use i18n::{tr, tr_fmt, Key, Lang, LangSetting};
+use model::{LogBuffer, Notice, SeenApps};
 use netgate_core::{Direction, EventKind, Mode, Rule};
+use settings::Settings;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use worker::{Cmd, Msg, Worker};
+
+const GREEN: egui::Color32 = egui::Color32::from_rgb(40, 160, 60);
+const RED: egui::Color32 = egui::Color32::from_rgb(200, 60, 40);
+const GREY: egui::Color32 = egui::Color32::from_rgb(150, 150, 150);
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -48,10 +57,18 @@ enum Tab {
     Log,
 }
 
+/// State of the pipe connection as last reported by the worker.
+enum Link {
+    /// No reply from the worker yet.
+    Connecting,
+    Up,
+    /// Not reachable; carries the raw (English) reason.
+    Down(String),
+}
+
 struct App {
     worker: Worker,
-    link: Result<(), String>,
-    got_first_reply: bool,
+    link: Link,
     mode: Option<Mode>,
     rules: Vec<Rule>,
     log: LogBuffer,
@@ -61,18 +78,29 @@ struct App {
     exe: String,
     direction: Direction,
     minutes: String,
-    /// Last result of a user command: (is_error, text).
-    notice: Option<(bool, String)>,
+    /// Last result of a user command.
+    notice: Option<Notice>,
+    setting: LangSetting,
+    /// Language of the Windows user locale, read once at start.
+    system_lang: Lang,
+    lang: Lang,
+    settings_path: Option<PathBuf>,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_fonts(&cc.egui_ctx);
+        apply_style(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
+        let settings_path = settings::settings_path();
+        let setting = settings_path
+            .as_deref()
+            .map_or_else(Settings::default, Settings::load)
+            .language;
+        let system_lang = i18n::system_lang();
         Self {
             worker: worker::spawn(move || ctx.request_repaint()),
-            link: Err("đang kết nối...".into()),
-            got_first_reply: false,
+            link: Link::Connecting,
             mode: None,
             rules: Vec::new(),
             log: LogBuffer::default(),
@@ -83,7 +111,15 @@ impl App {
             direction: Direction::Outbound,
             minutes: String::new(),
             notice: None,
+            setting,
+            system_lang,
+            lang: setting.resolve(system_lang),
+            settings_path,
         }
+    }
+
+    fn t(&self, key: Key) -> &'static str {
+        tr(self.lang, key)
     }
 
     fn send(&self, cmd: Cmd) {
@@ -91,13 +127,20 @@ impl App {
         let _ = self.worker.tx.send(cmd);
     }
 
+    fn set_language(&mut self, setting: LangSetting) {
+        self.setting = setting;
+        self.lang = setting.resolve(self.system_lang);
+        if let Some(path) = &self.settings_path {
+            // A failed save only means the choice is not remembered; nothing to tell the user.
+            let _ = Settings { language: setting }.save(path);
+        }
+    }
+
     fn drain(&mut self) {
         while let Ok(m) = self.worker.rx.try_recv() {
             match m {
-                Msg::Link(l) => {
-                    self.got_first_reply = true;
-                    self.link = l;
-                }
+                Msg::Link(Ok(())) => self.link = Link::Up,
+                Msg::Link(Err(e)) => self.link = Link::Down(e),
                 Msg::State { mode, rules } => {
                     self.mode = Some(mode);
                     self.rules = rules;
@@ -115,8 +158,8 @@ impl App {
                 }
                 Msg::Done(r) => {
                     self.notice = Some(match r {
-                        Ok(m) => (false, m),
-                        Err(m) => (true, m),
+                        Ok(m) => Notice::Info(m),
+                        Err(m) => Notice::ServiceError(m),
                     })
                 }
             }
@@ -124,112 +167,108 @@ impl App {
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            match &self.link {
-                Ok(()) => {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(40, 160, 60),
-                        "● Dịch vụ: đã kết nối",
-                    );
-                    if let Some(m) = self.mode {
-                        let text = match m {
-                            Mode::BlockList => "chế độ: danh sách chặn",
-                            Mode::AllowList => "chế độ: danh sách cho phép",
-                        };
-                        ui.label(text);
-                    }
-                }
-                Err(e) => {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(200, 60, 40),
-                        "● Dịch vụ: không kết nối được",
-                    );
-                    if self.got_first_reply {
-                        ui.label(format!("({e})"));
-                    }
-                }
+        // The PANIC/language block is laid out first, right to left, so it always keeps its width;
+        // the status text then fills (and truncates within) whatever is left on the left.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let panic = egui::Button::new(
+                egui::RichText::new(self.t(Key::Panic))
+                    .size(22.0)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            )
+            .fill(egui::Color32::from_rgb(200, 30, 30))
+            .min_size(egui::vec2(140.0, 40.0));
+            if ui
+                .add(panic)
+                .on_hover_text(self.t(Key::PanicHover))
+                .clicked()
+            {
+                self.send(Cmd::Panic);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let panic = egui::Button::new(
-                    egui::RichText::new("PANIC")
-                        .size(22.0)
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(egui::Color32::from_rgb(200, 30, 30))
-                .min_size(egui::vec2(140.0, 40.0));
-                if ui
-                    .add(panic)
-                    .on_hover_text("Gỡ toàn bộ bộ lọc của netgate và xóa mọi luật")
-                    .clicked()
-                {
-                    self.send(Cmd::Panic);
+            ui.add_space(8.0);
+            self.language_menu(ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let (color, status) = match &self.link {
+                    Link::Connecting => (GREY, self.t(Key::StatusConnecting).to_string()),
+                    Link::Up => (GREEN, self.t(Key::StatusConnected).to_string()),
+                    Link::Down(_) => (RED, self.t(Key::StatusDisconnected).to_string()),
+                };
+                ui.label(egui::RichText::new("●").color(color).size(20.0));
+                ui.label(egui::RichText::new(status).strong());
+                match &self.link {
+                    Link::Up => {
+                        if let Some(m) = self.mode {
+                            let key = match m {
+                                Mode::BlockList => Key::ModeBlockList,
+                                Mode::AllowList => Key::ModeAllowList,
+                            };
+                            ui.weak(self.t(key));
+                        }
+                    }
+                    Link::Down(e) => {
+                        // For a stopped service this text is the hint how to start it.
+                        let detail = i18n::describe_error(self.lang, e);
+                        ui.add(egui::Label::new(egui::RichText::new(&detail).weak()).truncate())
+                            .on_hover_text(detail);
+                    }
+                    Link::Connecting => {}
                 }
             });
         });
-        if self.link.is_err() {
-            ui.small(
-                "Hãy chạy `netgate-service run` trong cửa sổ dòng lệnh có quyền Administrator, \
-                 rồi mở lại giao diện nếu cần.",
-            );
-        }
-        if let Some((is_err, text)) = &self.notice {
-            let color = if *is_err {
-                egui::Color32::from_rgb(200, 60, 40)
-            } else {
-                egui::Color32::from_rgb(40, 160, 60)
-            };
-            ui.colored_label(color, text);
+        if let Some(n) = &self.notice {
+            ui.add_space(4.0);
+            let color = if n.is_error() { RED } else { GREEN };
+            ui.colored_label(color, n.text(self.lang));
         }
     }
 
-    fn rules_tab(&mut self, ui: &mut egui::Ui) {
-        let now = now_secs();
-        ui.heading("Luật đang áp dụng");
-        if self.rules.is_empty() {
-            ui.label("Chưa có luật nào.");
-        } else {
-            egui::Grid::new("rules").striped(true).show(ui, |ui| {
-                for h in ["ID", "Ứng dụng", "Hướng", "Hành động", "Hết hạn", ""] {
-                    ui.strong(h);
+    fn language_menu(&mut self, ui: &mut egui::Ui) {
+        let mut choice = None;
+        ui.menu_button(format!("{} ▾", self.t(Key::LangMenu)), |ui| {
+            for s in LangSetting::ALL {
+                let name = match s {
+                    LangSetting::Auto => self.t(Key::LangAuto),
+                    LangSetting::En => Lang::En.native_name(),
+                    LangSetting::Vi => Lang::Vi.native_name(),
+                };
+                if ui.selectable_label(self.setting == s, name).clicked() {
+                    choice = Some(s);
+                    ui.close();
                 }
-                ui.end_row();
-                let mut remove = None;
-                for r in &self.rules {
-                    ui.label(r.id.to_string());
-                    ui.label(model::app_label(&r.app));
-                    ui.label(model::direction_label(r.direction));
-                    ui.label(model::action_label(r.action));
-                    ui.label(model::format_remaining(r.expires_at, now));
-                    if ui.button("Xóa").clicked() {
-                        remove = Some(r.id);
-                    }
-                    ui.end_row();
-                }
-                if let Some(id) = remove {
-                    self.send(Cmd::Remove(id));
-                }
-            });
-        }
-        ui.separator();
-        ui.heading("Thêm luật chặn");
-        ui.horizontal(|ui| {
-            ui.label("File .exe:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.exe)
-                    .desired_width(380.0)
-                    .hint_text(r"C:\Program Files\App\app.exe"),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.label("Hướng:");
-            for d in [Direction::Outbound, Direction::Inbound, Direction::Both] {
-                ui.selectable_value(&mut self.direction, d, model::direction_label(d));
             }
-            ui.label("Số phút (để trống = vĩnh viễn):");
-            ui.add(egui::TextEdit::singleline(&mut self.minutes).desired_width(60.0));
         });
-        if ui.button("Chặn ứng dụng này").clicked() {
+        if let Some(s) = choice {
+            self.set_language(s);
+        }
+    }
+
+    fn add_rule_form(&mut self, ui: &mut egui::Ui) {
+        let now = now_secs();
+        let lang = self.lang;
+        ui.label(egui::RichText::new(self.t(Key::ExeLabel)).strong());
+        ui.add(
+            egui::TextEdit::singleline(&mut self.exe)
+                .desired_width(f32::INFINITY)
+                .hint_text(tr(lang, Key::ExeHint)),
+        );
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(self.t(Key::DirectionLabel)).strong());
+        ui.horizontal(|ui| {
+            for d in [Direction::Outbound, Direction::Inbound, Direction::Both] {
+                ui.selectable_value(&mut self.direction, d, model::direction_label(d, self.lang));
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(self.t(Key::MinutesLabel)).strong());
+        ui.add(
+            egui::TextEdit::singleline(&mut self.minutes)
+                .desired_width(f32::INFINITY)
+                .hint_text(tr(lang, Key::MinutesHint)),
+        );
+        ui.add_space(10.0);
+        let button = egui::Button::new(self.t(Key::BlockButton))
+            .min_size(egui::vec2(ui.available_width(), 34.0));
+        if ui.add(button).clicked() {
             let rule = model::parse_minutes(&self.minutes)
                 .and_then(|m| model::block_rule(&self.exe, self.direction, m, now));
             match rule {
@@ -238,80 +277,167 @@ impl App {
                     self.exe.clear();
                     self.minutes.clear();
                 }
-                Err(e) => self.notice = Some((true, e)),
+                Err(k) => self.notice = Some(Notice::Invalid(k)),
             }
         }
-        ui.small("Hiện dịch vụ chỉ hỗ trợ luật chặn; dịch vụ sẽ báo lỗi nếu từ chối một yêu cầu.");
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(self.t(Key::AddNote)).small().weak());
+    }
+
+    fn rules_tab(&mut self, ui: &mut egui::Ui) {
+        let now = now_secs();
+        section(ui, self.t(Key::RulesHeading), |ui| {
+            if self.rules.is_empty() {
+                ui.label(self.t(Key::NoRules));
+                return;
+            }
+            let lang = self.lang;
+            let mut remove = None;
+            egui::ScrollArea::both()
+                .id_salt("rules_scroll")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Grid::new("rules")
+                        .striped(true)
+                        .spacing([18.0, 8.0])
+                        .show(ui, |ui| {
+                            for h in [
+                                Key::ColId,
+                                Key::ColApp,
+                                Key::ColDirection,
+                                Key::ColAction,
+                                Key::ColExpires,
+                            ] {
+                                ui.strong(tr(lang, h));
+                            }
+                            ui.label("");
+                            ui.end_row();
+                            for r in &self.rules {
+                                ui.label(r.id.to_string());
+                                ui.label(model::app_label(&r.app, lang));
+                                ui.label(model::direction_label(r.direction, lang));
+                                ui.label(model::action_label(r.action, lang));
+                                ui.label(model::format_remaining(r.expires_at, now, lang));
+                                if ui.button(tr(lang, Key::Remove)).clicked() {
+                                    remove = Some(r.id);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+            if let Some(id) = remove {
+                self.send(Cmd::Remove(id));
+            }
+        });
     }
 
     fn log_tab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Lọc:");
-            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(240.0));
-            let mut paused = self.log.paused;
-            if ui.checkbox(&mut paused, "Tạm dừng").changed() {
-                self.log.set_paused(paused);
-            }
-            ui.label(format!("{} dòng", self.log.len()));
-        });
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Grid::new("log").striped(true).show(ui, |ui| {
-                    for h in ["Giờ", "Loại", "Ứng dụng", "Giao thức", "Địa chỉ đích"]
-                    {
-                        ui.strong(h);
-                    }
-                    ui.end_row();
-                    for r in self.log.filtered(&self.filter) {
-                        ui.label(&r.time);
-                        let color = match r.kind {
-                            EventKind::Drop => egui::Color32::from_rgb(200, 60, 40),
-                            EventKind::Allow => egui::Color32::from_rgb(40, 160, 60),
-                        };
-                        ui.colored_label(color, model::kind_label(r.kind));
-                        ui.label(&r.app);
-                        ui.label(&r.proto);
-                        ui.label(&r.remote);
-                        ui.end_row();
-                    }
-                });
+        let lang = self.lang;
+        section(ui, self.t(Key::LogHeading), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(tr(lang, Key::FilterLabel));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .desired_width(260.0)
+                        .hint_text(tr(lang, Key::FilterHint)),
+                );
+                let mut paused = self.log.paused;
+                if ui.checkbox(&mut paused, tr(lang, Key::Pause)).changed() {
+                    self.log.set_paused(paused);
+                }
+                ui.weak(tr_fmt(lang, Key::RowsCount, &[&self.log.len().to_string()]));
             });
+            ui.add_space(6.0);
+            if self.log.len() == 0 {
+                ui.label(tr(lang, Key::LogEmpty));
+                return;
+            }
+            egui::ScrollArea::both()
+                .id_salt("log_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Grid::new("log")
+                        .striped(true)
+                        .spacing([18.0, 6.0])
+                        .show(ui, |ui| {
+                            for h in [
+                                Key::ColTime,
+                                Key::ColKind,
+                                Key::ColApp,
+                                Key::ColProto,
+                                Key::ColRemote,
+                            ] {
+                                ui.strong(tr(lang, h));
+                            }
+                            ui.end_row();
+                            for r in self.log.filtered(&self.filter, lang) {
+                                ui.label(&r.time);
+                                let color = match r.kind {
+                                    EventKind::Drop => RED,
+                                    EventKind::Allow => GREEN,
+                                };
+                                ui.colored_label(color, tr(lang, model::kind_key(r.kind)));
+                                ui.label(&r.app);
+                                ui.label(&r.proto);
+                                ui.label(&r.remote);
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
     }
 
-    fn new_apps_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Ứng dụng mới");
-        ui.small(
-            "Hiện dịch vụ chỉ có thể chặn (chế độ danh sách cho phép chưa được hỗ trợ), nên danh sách này \
-             chỉ liệt kê các ứng dụng đã thấy chưa có luật, không kiểm soát kết nối.",
+    fn new_apps_list(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        ui.label(
+            egui::RichText::new(tr(lang, Key::NewAppsHint))
+                .small()
+                .weak(),
         );
+        ui.add_space(6.0);
         let apps = self.seen.without_rule(&self.rules);
         if apps.is_empty() {
-            ui.label("Không có ứng dụng nào.");
+            ui.label(tr(lang, Key::NewAppsEmpty));
             return;
         }
         let mut block = None;
-        egui::ScrollArea::vertical()
-            .id_salt("new_apps")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for a in &apps {
-                    ui.horizontal(|ui| {
-                        if ui.button("Chặn").clicked() {
-                            block = Some(a.path.clone());
-                        }
-                        ui.label(&a.path);
-                        ui.weak(format!("(chặn {}, cho qua {})", a.drops, a.allows));
-                    });
+        for (i, a) in apps.iter().enumerate() {
+            if i > 0 {
+                ui.separator();
+            }
+            ui.horizontal(|ui| {
+                if ui.button(tr(lang, Key::BlockShort)).clicked() {
+                    block = Some(a.path.clone());
                 }
+                ui.vertical(|ui| {
+                    ui.label(&a.path);
+                    ui.weak(tr_fmt(
+                        lang,
+                        Key::NewAppCounts,
+                        &[&a.drops.to_string(), &a.allows.to_string()],
+                    ));
+                });
             });
+        }
         if let Some(path) = block {
             match model::block_rule(&path, Direction::Outbound, None, now_secs()) {
                 Ok(rule) => self.send(Cmd::Add(rule)),
-                Err(e) => self.notice = Some((true, e)),
+                Err(k) => self.notice = Some(Notice::Invalid(k)),
             }
         }
     }
+}
+
+/// A framed group with a heading that fills the available width.
+fn section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading(title);
+            ui.add_space(6.0);
+            add_contents(ui);
+        });
 }
 
 impl eframe::App for App {
@@ -321,23 +447,75 @@ impl eframe::App for App {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(5));
 
-        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("new_apps")
+        let margin = egui::Margin::symmetric(14, 10);
+        egui::Panel::top("top")
+            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(margin))
+            .show(ui, |ui| self.top_bar(ui));
+        // Never let the left panel squeeze the central area below ~360 px.
+        let left_max = (ui.available_width() - 360.0).clamp(300.0, 560.0);
+        egui::Panel::left("left")
             .resizable(true)
-            .default_size(170.0)
-            .show(ui, |ui| self.new_apps_panel(ui));
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Rules, "Luật");
-                ui.selectable_value(&mut self.tab, Tab::Log, "Nhật ký");
+            .default_size(380.0_f32.min(left_max))
+            .size_range(300.0..=left_max)
+            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(margin))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("left_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        section(ui, self.t(Key::AddHeading), |ui| self.add_rule_form(ui));
+                        ui.add_space(10.0);
+                        section(ui, self.t(Key::NewAppsHeading), |ui| self.new_apps_list(ui));
+                    });
             });
-            ui.separator();
-            match self.tab {
-                Tab::Rules => self.rules_tab(ui),
-                Tab::Log => self.log_tab(ui),
-            }
-        });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(ui.style()).inner_margin(margin))
+            .show(ui, |ui| {
+                let lang = self.lang;
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.tab, Tab::Rules, tr(lang, Key::TabRules));
+                    ui.selectable_value(&mut self.tab, Tab::Log, tr(lang, Key::TabLog));
+                });
+                ui.add_space(6.0);
+                match self.tab {
+                    Tab::Rules => self.rules_tab(ui),
+                    Tab::Log => self.log_tab(ui),
+                }
+            });
     }
+}
+
+/// Bigger text, more air and visible input borders.
+fn apply_style(ctx: &egui::Context) {
+    use egui::{FontFamily, FontId, TextStyle};
+    ctx.all_styles_mut(|style| {
+        style.text_styles = [
+            (
+                TextStyle::Heading,
+                FontId::new(20.0, FontFamily::Proportional),
+            ),
+            (TextStyle::Body, FontId::new(15.0, FontFamily::Proportional)),
+            (
+                TextStyle::Button,
+                FontId::new(15.0, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Small,
+                FontId::new(13.0, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Monospace,
+                FontId::new(14.0, FontFamily::Monospace),
+            ),
+        ]
+        .into();
+        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.interact_size.y = 28.0;
+        // Text inputs draw their frame with the inactive widget stroke: make it visible.
+        style.visuals.widgets.inactive.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_gray(128));
+    });
 }
 
 /// egui's bundled fonts may lack some Vietnamese diacritics; add Segoe UI as a fallback when present.
@@ -362,7 +540,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("netgate")
-            .with_inner_size([900.0, 620.0]),
+            .with_inner_size([1100.0, 700.0])
+            .with_min_inner_size([820.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(

@@ -1,5 +1,6 @@
-//! Pure UI logic: no egui types, fully unit-testable. User-facing strings are Vietnamese.
+//! Pure UI logic: no egui types, fully unit-testable. User-facing text comes from `i18n`.
 
+use crate::i18n::{self, Key, Lang};
 use netgate_core::{AppId, Direction, EventKind, LoggedEvent, Rule, RuleAction, Scope};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -43,10 +44,18 @@ pub fn proto_name(p: u8) -> String {
     }
 }
 
+/// Language-neutral name of an event kind (also matched by the log filter).
 pub fn kind_label(k: EventKind) -> &'static str {
     match k {
         EventKind::Drop => "Drop",
         EventKind::Allow => "Allow",
+    }
+}
+
+pub fn kind_key(k: EventKind) -> Key {
+    match k {
+        EventKind::Drop => Key::KindDrop,
+        EventKind::Allow => Key::KindAllow,
     }
 }
 
@@ -63,8 +72,9 @@ pub fn event_to_row(e: &LoggedEvent, utc_offset_secs: i64) -> LogRow {
     }
 }
 
-/// Case-insensitive substring filter over app, protocol, remote and kind. Empty filter keeps all.
-pub fn row_matches(row: &LogRow, filter: &str) -> bool {
+/// Case-insensitive substring filter over app, protocol, remote, time and kind (neutral and
+/// localized name). Empty filter keeps all.
+pub fn row_matches(row: &LogRow, filter: &str, lang: Lang) -> bool {
     let f = filter.trim().to_lowercase();
     if f.is_empty() {
         return true;
@@ -74,6 +84,7 @@ pub fn row_matches(row: &LogRow, filter: &str) -> bool {
         row.proto.as_str(),
         row.remote.as_str(),
         kind_label(row.kind),
+        i18n::tr(lang, kind_key(row.kind)),
         row.time.as_str(),
     ]
     .iter()
@@ -120,11 +131,11 @@ impl LogBuffer {
     }
 
     /// Rows matching `filter`, newest first.
-    pub fn filtered<'a>(&'a self, filter: &'a str) -> impl Iterator<Item = &'a LogRow> {
+    pub fn filtered<'a>(&'a self, filter: &'a str, lang: Lang) -> impl Iterator<Item = &'a LogRow> {
         self.rows
             .iter()
             .rev()
-            .filter(move |r| row_matches(r, filter))
+            .filter(move |r| row_matches(r, filter, lang))
     }
 }
 
@@ -189,46 +200,81 @@ impl SeenApps {
     }
 }
 
-/// Remaining lifetime of a rule, in Vietnamese.
-pub fn format_remaining(expires_at: Option<u64>, now: u64) -> String {
+/// Remaining lifetime of a rule, in the given language.
+pub fn format_remaining(expires_at: Option<u64>, now: u64, lang: Lang) -> String {
     match expires_at {
-        None => "vĩnh viễn".into(),
-        Some(t) if t <= now => "đã hết hạn".into(),
-        Some(t) => format!("còn {} phút", (t - now).div_ceil(60)),
+        None => i18n::tr(lang, Key::RemPermanent).into(),
+        Some(t) if t <= now => i18n::tr(lang, Key::RemExpired).into(),
+        Some(t) => i18n::tr_fmt(
+            lang,
+            Key::RemMinutes,
+            &[&(t - now).div_ceil(60).to_string()],
+        ),
     }
 }
 
-pub fn direction_label(d: Direction) -> &'static str {
-    match d {
-        Direction::Outbound => "Đi ra",
-        Direction::Inbound => "Đi vào",
-        Direction::Both => "Cả hai",
-    }
+pub fn direction_label(d: Direction, lang: Lang) -> &'static str {
+    i18n::tr(
+        lang,
+        match d {
+            Direction::Outbound => Key::DirOut,
+            Direction::Inbound => Key::DirIn,
+            Direction::Both => Key::DirBoth,
+        },
+    )
 }
 
-pub fn action_label(a: RuleAction) -> &'static str {
-    match a {
-        RuleAction::Block => "Chặn",
-        RuleAction::Allow => "Cho phép",
-    }
+pub fn action_label(a: RuleAction, lang: Lang) -> &'static str {
+    i18n::tr(
+        lang,
+        match a {
+            RuleAction::Block => Key::ActionBlock,
+            RuleAction::Allow => Key::ActionAllow,
+        },
+    )
 }
 
-pub fn app_label(a: &AppId) -> String {
+pub fn app_label(a: &AppId, lang: Lang) -> String {
     match a {
         AppId::Exe(p) => p.clone(),
-        AppId::Package(p) => format!("gói: {p}"),
-        AppId::Service(s) => format!("dịch vụ: {s}"),
+        AppId::Package(p) => i18n::tr_fmt(lang, Key::AppPackage, &[p]),
+        AppId::Service(s) => i18n::tr_fmt(lang, Key::AppService, &[s]),
+    }
+}
+
+/// A message shown under the top bar. Resolved to text at draw time so a language switch applies at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// Success text from the service (translated when known, otherwise shown as is).
+    Info(String),
+    /// Local validation error.
+    Invalid(Key),
+    /// Error text from the service or pipe client (translated when known).
+    ServiceError(String),
+}
+
+impl Notice {
+    pub fn is_error(&self) -> bool {
+        !matches!(self, Notice::Info(_))
+    }
+
+    pub fn text(&self, lang: Lang) -> String {
+        match self {
+            Notice::Info(m) => i18n::describe_info(lang, m),
+            Notice::Invalid(k) => i18n::tr(lang, *k).into(),
+            Notice::ServiceError(m) => i18n::describe_error(lang, m),
+        }
     }
 }
 
 /// Parses the optional minutes field. Empty means permanent.
-pub fn parse_minutes(text: &str) -> Result<Option<u64>, String> {
+pub fn parse_minutes(text: &str) -> Result<Option<u64>, Key> {
     let t = text.trim();
     if t.is_empty() {
         return Ok(None);
     }
     match t.parse::<u64>() {
-        Ok(0) | Err(_) => Err("Số phút phải là số nguyên dương".into()),
+        Ok(0) | Err(_) => Err(Key::ErrMinutesInvalid),
         Ok(m) => Ok(Some(m)),
     }
 }
@@ -239,13 +285,13 @@ pub fn block_rule(
     direction: Direction,
     minutes: Option<u64>,
     now: u64,
-) -> Result<Rule, String> {
+) -> Result<Rule, Key> {
     let exe = exe.trim();
     if exe.is_empty() {
-        return Err("Hãy nhập đường dẫn tới file .exe".into());
+        return Err(Key::ErrExeEmpty);
     }
     let expires_at = match minutes {
-        Some(m) => Some(Rule::expiry_after_minutes(now, m).ok_or("Số phút quá lớn")?),
+        Some(m) => Some(Rule::expiry_after_minutes(now, m).ok_or(Key::ErrMinutesTooLarge)?),
         None => None,
     };
     Ok(Rule {
@@ -296,10 +342,13 @@ mod tests {
         assert_eq!(offset_from_bias(-420, 0), 7 * 3600);
         assert_eq!(offset_from_bias(480, 0), -8 * 3600);
         assert_eq!(offset_from_bias(480, -60), -7 * 3600);
-        assert_eq!(format_remaining(None, 10), "vĩnh viễn");
-        assert_eq!(format_remaining(Some(10), 10), "đã hết hạn");
-        assert_eq!(format_remaining(Some(70), 10), "còn 1 phút");
-        assert_eq!(format_remaining(Some(71), 10), "còn 2 phút");
+        assert_eq!(format_remaining(None, 10, Lang::Vi), "vĩnh viễn");
+        assert_eq!(format_remaining(Some(10), 10, Lang::Vi), "đã hết hạn");
+        assert_eq!(format_remaining(Some(70), 10, Lang::Vi), "còn 1 phút");
+        assert_eq!(format_remaining(Some(71), 10, Lang::Vi), "còn 2 phút");
+        assert_eq!(format_remaining(None, 10, Lang::En), "permanent");
+        assert_eq!(format_remaining(Some(10), 10, Lang::En), "expired");
+        assert_eq!(format_remaining(Some(71), 10, Lang::En), "2 min left");
     }
 
     #[test]
@@ -324,17 +373,22 @@ mod tests {
         );
     }
 
+    const L: Lang = Lang::En;
+
     #[test]
     fn filtering() {
         let r = event_to_row(&ev(1, Some("C:\\Tools\\Curl.exe"), EventKind::Drop, 0), 0);
-        assert!(row_matches(&r, ""));
-        assert!(row_matches(&r, "  "));
-        assert!(row_matches(&r, "curl"));
-        assert!(row_matches(&r, "DROP"));
-        assert!(row_matches(&r, "1.2.3"));
-        assert!(row_matches(&r, "tcp"));
-        assert!(!row_matches(&r, "firefox"));
-        assert!(!row_matches(&r, "allow"));
+        assert!(row_matches(&r, "", L));
+        assert!(row_matches(&r, "  ", L));
+        assert!(row_matches(&r, "curl", L));
+        assert!(row_matches(&r, "DROP", L));
+        assert!(row_matches(&r, "1.2.3", L));
+        assert!(row_matches(&r, "tcp", L));
+        assert!(!row_matches(&r, "firefox", L));
+        assert!(!row_matches(&r, "allow", L));
+        // The localized kind name matches too, but only in that language.
+        assert!(row_matches(&r, "chặn", Lang::Vi));
+        assert!(!row_matches(&r, "chặn", Lang::En));
     }
 
     #[test]
@@ -345,7 +399,7 @@ mod tests {
         }
         assert_eq!(b.len(), MAX_ROWS);
         assert_eq!(
-            b.filtered("").next().map(|r| r.seq),
+            b.filtered("", Lang::En).next().map(|r| r.seq),
             Some(MAX_ROWS as u64 + 49)
         );
 
@@ -356,7 +410,7 @@ mod tests {
         assert_eq!(b.len(), 1);
         b.set_paused(false);
         assert_eq!(b.len(), 2);
-        assert_eq!(b.filtered("").next().map(|r| r.seq), Some(2));
+        assert_eq!(b.filtered("", Lang::En).next().map(|r| r.seq), Some(2));
         b.clear();
         assert_eq!(b.len(), 0);
     }
@@ -401,23 +455,58 @@ mod tests {
     fn minutes_and_rule_building() {
         assert_eq!(parse_minutes(""), Ok(None));
         assert_eq!(parse_minutes(" 15 "), Ok(Some(15)));
-        assert!(parse_minutes("0").is_err());
+        assert_eq!(parse_minutes("0"), Err(Key::ErrMinutesInvalid));
         assert!(parse_minutes("-1").is_err());
         assert!(parse_minutes("abc").is_err());
 
-        assert!(block_rule("  ", Direction::Both, None, 0).is_err());
+        assert_eq!(
+            block_rule("  ", Direction::Both, None, 0),
+            Err(Key::ErrExeEmpty)
+        );
         let r = block_rule(" C:\\a.exe ", Direction::Inbound, Some(2), 100).unwrap();
         assert_eq!(r.app, AppId::Exe("C:\\a.exe".into()));
         assert_eq!(r.action, RuleAction::Block);
         assert_eq!(r.direction, Direction::Inbound);
         assert_eq!(r.expires_at, Some(220));
-        assert!(block_rule("C:\\a.exe", Direction::Both, Some(u64::MAX), 100).is_err());
+        assert_eq!(
+            block_rule("C:\\a.exe", Direction::Both, Some(u64::MAX), 100),
+            Err(Key::ErrMinutesTooLarge)
+        );
     }
 
     #[test]
     fn labels() {
-        assert_eq!(direction_label(Direction::Both), "Cả hai");
-        assert_eq!(action_label(RuleAction::Block), "Chặn");
-        assert_eq!(app_label(&AppId::Service("x".into())), "dịch vụ: x");
+        assert_eq!(direction_label(Direction::Both, Lang::Vi), "Cả hai");
+        assert_eq!(direction_label(Direction::Outbound, Lang::En), "Out");
+        assert_eq!(action_label(RuleAction::Block, Lang::Vi), "Chặn");
+        assert_eq!(action_label(RuleAction::Allow, Lang::En), "Allow");
+        assert_eq!(
+            app_label(&AppId::Service("x".into()), Lang::Vi),
+            "dịch vụ: x"
+        );
+        assert_eq!(
+            app_label(&AppId::Package("p".into()), Lang::En),
+            "package: p"
+        );
+        assert_eq!(
+            app_label(&AppId::Exe("C:\\a.exe".into()), Lang::En),
+            "C:\\a.exe"
+        );
+        assert_eq!(kind_key(EventKind::Drop), Key::KindDrop);
+    }
+
+    #[test]
+    fn notices_resolve_per_language() {
+        let n = Notice::Invalid(Key::ErrExeEmpty);
+        assert!(n.is_error());
+        assert_eq!(n.text(Lang::En), "Enter the path to the .exe file");
+        assert_eq!(n.text(Lang::Vi), "Hãy nhập đường dẫn tới file .exe");
+        let n = Notice::ServiceError("service is busy, try again".into());
+        assert_eq!(n.text(Lang::En), "The service is busy, try again.");
+        let n = Notice::ServiceError("weird".into());
+        assert_eq!(n.text(Lang::Vi), "Lỗi: weird");
+        let n = Notice::Info("done".into());
+        assert!(!n.is_error());
+        assert_eq!(n.text(Lang::Vi), "done");
     }
 }
