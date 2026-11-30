@@ -35,4 +35,4 @@ no code is copied.
 ## Open questions for the user
 1. Approve WFP as the enforcement path?
 2. GitHub repository name (proposal: `netgate`, private) and whether to create it and push.
-3. Tray UI toolkit for M4: egui (single exe, lighter) vs Tauri (as in mydm). Proposal: egui.
+3. Tray UI toolkit for M4: egui (single exe, lighter) vs Tauri. Proposal: egui (chosen, D4).

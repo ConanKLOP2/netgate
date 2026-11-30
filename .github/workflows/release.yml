@@ -1,26 +1,36 @@
 name: Release
 # Runs only when a version tag is pushed (v*) or by hand. Nothing is published otherwise.
+# The build job has read-only rights; only the last job (tags only) can write a GitHub Release.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 env:
   CARGO_TERM_COLOR: always
 jobs:
-  release:
+  build:
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --release
-      - run: cargo build --release --workspace
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: The tag must point at a commit that is on master
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          git fetch origin master
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/master || { echo "tag $GITHUB_REF_NAME is not on master"; exit 1; }
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (the exact version comes from rust-toolchain.toml)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --workspace --release --locked
+      - run: cargo build --release --workspace --locked
+      - name: Third-party licence list
+        run: python scripts/third_party_licenses.py > THIRD_PARTY_LICENSES.txt
       - name: Package
         run: |
           name="netgate-${GITHUB_REF_NAME:-manual}-windows-x64"
@@ -28,22 +38,33 @@ jobs:
           cp target/release/netgate.exe target/release/netgate-service.exe "dist/$name/"
           [ -f target/release/netgate-ui.exe ] && cp target/release/netgate-ui.exe "dist/$name/"
           cp -r scripts "dist/$name/scripts"
-          cp README.md LICENSE docs/INSTALL.md "dist/$name/"
+          cp README.md LICENSE THIRD_PARTY_LICENSES.txt docs/INSTALL.md "dist/$name/"
           (cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null)
           (cd dist && sha256sum "$name.zip" > "$name.zip.sha256")
-          echo "ASSET=dist/$name.zip" >> "$GITHUB_ENV"
-          echo "SUM=dist/$name.zip.sha256" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: netgate-windows-x64
           path: |
-            ${{ env.ASSET }}
-            ${{ env.SUM }}
-      - name: Publish GitHub Release (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
+            dist/*.zip
+            dist/*.sha256
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: netgate-windows-x64
+          path: dist
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "$ASSET" "$SUM" \
-            --title "netgate $GITHUB_REF_NAME" \
-            --notes "Unsigned Windows x64 build. Not yet verified on real machines: read docs/INSTALL.md and the manual test notes first. Verify the SHA-256 file."
+          gh release create "$TAG" dist/*.zip dist/*.sha256 --repo "$REPO" \
+            --title "netgate $TAG" \
+            --notes "Unsigned Windows x64 build (alpha). Read INSTALL.md in the zip and verify the SHA-256 file first. The install scripts and the elevated end-to-end scripts were run on one machine only."

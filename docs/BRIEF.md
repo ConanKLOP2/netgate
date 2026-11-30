@@ -18,7 +18,7 @@ Never lock the user out: always permit DHCP, system DNS, loopback and the tool's
 ## Suggested architecture
 Cargo workspace: `core` (rule model, validation, atomic JSON config; no Windows dependency, unit-testable), `wfp` (thin unsafe layer, SAFETY comments), `service` (elevated), `cli` (`netgate list/add/remove/mode/panic`), tray UI later (Tauri or egui). CLI and UI talk to the service over a local named pipe with a restrictive DACL, never a TCP port.
 
-## Working rules (copy conventions from C:\MyProjects\mydm\AGENTS.md; read-only there)
+## Working rules (the same conventions as in AGENTS.md)
 `AGENTS.md` and `CLAUDE.md` first; default rustfmt and `clippy -D warnings`; one branch and PR per group, merge automatically when CI is green on the exact head; every new behaviour is an option with a safe default; untrusted numbers use `checked_*`/`try_from`; decisions in `docs/DECISIONS.md`. Do NOT change the real WFP filters or Windows Firewall of the user's machine without their explicit confirmation in chat; first experiments use temporary filters, our own provider and an auto-removal timer. No GitHub repo yet: propose a name and ask before creating or pushing anything.
 
 ## Milestones

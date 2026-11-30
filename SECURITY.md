@@ -4,9 +4,12 @@ netgate runs with administrator rights and manipulates the Windows Filtering Pla
 
 ## Reporting a vulnerability
 
-Please **do not open a public issue** for a security problem. Use GitHub's private reporting:
-Security tab of this repository, "Report a vulnerability". If that is unavailable, open an issue that only says you
-have a security report (no details) and the maintainer will arrange a private channel.
+Please **do not open a public issue** for a security problem. Use GitHub's private reporting: Security tab of this
+repository, "Report a vulnerability" (the maintainer must keep *Private vulnerability reporting* enabled under
+Settings > Code security; if the button is missing it is switched off). If it is unavailable, open an issue that only
+says you have a security report (no details, no exploit) and the maintainer will arrange a private channel.
+
+Supported versions: only the latest tagged release and `master`.
 
 Include: affected version or commit, what an attacker needs (local user, admin, remote), steps to reproduce, impact.
 This is a hobby-scale project: expect an answer in days, not hours, and no bounty.

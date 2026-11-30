@@ -286,3 +286,14 @@ Reverse: revert the PR.
 - Tests: pace values, the clamp, the flag reaching the worker; mutation-checked by hand (equal paces, no clamp, flag never set: each made exactly one test fail).
 - Not verified on a real minimised window (needs the egui `minimized` viewport flag to be reported on minimise; the unit tests cover the logic only). Server push of events was not attempted for the same single-instance reason.
 Reverse: revert the PR.
+
+### D28: fourth review round, part 1 (installer, pipe client, CI and release, public files)
+- `install.ps1`: an upgrade restarts the autostart task if it was running, with or without `-Autostart` (before, upgrading without the flag left the machine unprotected until the next boot); `icacls /reset` no longer follows links (`/L`).
+- Pipe client: a pipe whose creating process no longer exists (`OpenProcess` fails with "invalid parameter") is now refused; access-denied and other unknowns still fail open so `panic` always gets through. A fake server can hand its pipe to another process and exit.
+- Config folder moved aside as `netgate.untrusted.<secs>.<nanos>.<pid>` (not guessable).
+- `canonicalize` of a rule path runs on a helper thread with a 5 s limit (a drive letter mapped to a dead share stalled the service while it held the controller lock).
+- CI and release: `--locked` builds, exact toolchain in `rust-toolchain.toml` (1.99.1; bump it on purpose), actions pinned to commit SHAs, a release tag must point at a commit on master, the build job is read-only and a separate job (tags only) holds `contents: write`, a `cargo audit` job (`rustsec/audit-check`; unmaintained-crate warnings do not fail), and `THIRD_PARTY_LICENSES.txt` (name, version, SPDX licence, source of every crate) goes into the release zip. The licence texts themselves are NOT bundled yet (identifiers and sources only).
+- `cargo audit` today: 0 vulnerabilities, 4 unmaintained warnings (ttf-parser via egui fonts; zbus/zvariant are Linux-only).
+- SECURITY.md: supported versions added and a note that private reporting must be enabled in the repository settings (it is OFF now; a repository admin has to switch it on). A local path of another project was removed from BRIEF.md and DESIGN.md.
+- Not verified: the new release workflow has never run (needs a tag); the audit job and the licence step run for the first time in CI.
+Reverse: revert the PR.

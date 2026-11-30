@@ -68,7 +68,7 @@ function Set-StrictAcl([string]$Path, [bool]$UsersRead) {
     }
     (Get-Item -LiteralPath $Path -Force).SetAccessControl($sec)
     # Children that already existed may carry their own explicit entries: make them inherit again.
-    & icacls "$Path\*" /reset /T /C /Q 2>&1 | Out-Null
+    & icacls "$Path\*" /reset /T /L /C /Q 2>&1 | Out-Null
 }
 
 if (-not (Test-Admin)) {
@@ -176,8 +176,12 @@ if ($Autostart) {
             -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
         Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal `
             -Settings $settings -Force | Out-Null
-        if ($taskWasRunning) { Start-ScheduledTask -TaskName $TaskName }
     }
+}
+
+# An upgrade stopped the running task (and with it every filter): start it again even without -Autostart.
+if ($taskWasRunning -and -not $WhatIfPreference) {
+    Start-ScheduledTask -TaskName $TaskName
 }
 
 if ($WhatIfPreference) {
@@ -189,6 +193,9 @@ if ($Autostart) {
     if ($taskWasRunning) { Write-Host 'The task was running before the upgrade and has been started again.' }
     else { Write-Host "It starts at the next boot; start it now with: Start-ScheduledTask $TaskName" }
     Write-Host "Check it with: Get-ScheduledTaskInfo $TaskName"
+}
+elseif ($taskWasRunning) {
+    Write-Host "The existing autostart task was running; it was stopped for the upgrade and has been started again."
 }
 else {
     Write-Host 'Autostart NOT enabled (pass -Autostart to enable). Start by hand: netgate-service.exe run (elevated).'

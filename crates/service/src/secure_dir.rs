@@ -69,9 +69,14 @@ fn prepare(dir: &Path, sd: PSECURITY_DESCRIPTOR) -> Result<(), String> {
     match apply(dir, sd)? {
         Outcome::Ready => Ok(()),
         Outcome::Untrusted(why) => {
+            // Seconds, nanoseconds and the process id: a local user cannot pre-create the name.
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
+                .map_or_else(
+                    |_| "0".to_string(),
+                    |d| format!("{}.{}", d.as_secs(), d.subsec_nanos()),
+                );
+            let stamp = format!("{stamp}.{}", std::process::id());
             let name = dir.file_name().map_or_else(
                 || "netgate".to_string(),
                 |n| n.to_string_lossy().into_owned(),
