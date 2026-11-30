@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex};
 pub const PIPE_NAME: &str = r"\\.\pipe\netgate";
 /// Longest accepted message line. Untrusted input: reading never allocates more than this.
 pub const MAX_LINE: usize = 64 * 1024;
+/// Largest reply line a client accepts (replies carry the whole rule list or up to 500 events,
+/// which can pass [`MAX_LINE`]); the service never sends more and answers with an error instead.
+pub const MAX_REPLY: usize = 4 * 1024 * 1024;
 /// Seconds the user has to confirm allow-list mode before the service reverts to block-list.
 pub const ALLOW_LIST_CONFIRM_SECS: u64 = 60;
 
@@ -79,6 +82,11 @@ impl Response {
 
 /// Reads one line of at most [`MAX_LINE`] bytes (without the newline). `Ok(None)` on clean EOF.
 pub fn read_line_limited(r: &mut impl BufRead) -> io::Result<Option<String>> {
+    read_line_max(r, MAX_LINE)
+}
+
+/// Like [`read_line_limited`] with an explicit limit (the client uses [`MAX_REPLY`]).
+pub fn read_line_max(r: &mut impl BufRead, max: usize) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
         let chunk = r.fill_buf()?;
@@ -95,7 +103,7 @@ pub fn read_line_limited(r: &mut impl BufRead) -> io::Result<Option<String>> {
             Some(i) => (i, true),
             None => (chunk.len(), false),
         };
-        if buf.len().saturating_add(take) > MAX_LINE {
+        if buf.len().saturating_add(take) > max {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
         }
         buf.extend_from_slice(&chunk[..take]);
@@ -1388,6 +1396,11 @@ mod tests {
         assert_eq!(read_line_limited(&mut ok).unwrap(), None);
         let mut big = Cursor::new(vec![b'x'; MAX_LINE + 1]);
         assert!(read_line_limited(&mut big).is_err());
+        // A longer reply line is fine for the client limit, but not beyond it.
+        let mut long = Cursor::new(vec![b'y'; MAX_LINE + 10]);
+        assert!(read_line_max(&mut long, MAX_REPLY).is_ok());
+        let mut huge = Cursor::new(vec![b'y'; MAX_REPLY + 1]);
+        assert!(read_line_max(&mut huge, MAX_REPLY).is_err());
         let mut bad = Cursor::new(vec![0xff, b'\n']);
         assert!(read_line_limited(&mut bad).is_err());
     }

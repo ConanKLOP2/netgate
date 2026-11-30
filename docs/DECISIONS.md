@@ -176,3 +176,9 @@ Reverse: revert the PR.
 - Fix: `list_filters` enumerates without a template (provider key without layer key is rejected) and filters by our provider key in code, so other providers' filters are never listed or removed.
 - Not verified: the E2E run itself needs the user to start it from an elevated shell.
 Reverse: revert the PR.
+
+### D13: IPC limits (Codex review findings 2 and 6)
+- Reply size: the client accepts a reply line up to `MAX_REPLY` (4 MiB) while requests stay at 64 KiB (`MAX_LINE`); 500 events could pass 64 KiB. The worst case List (5000 rules) and Events (500) fit; the service still replaces anything above the limit by a short error.
+- Stuck client: each connection has a 5 s deadline. A watchdog thread calls `CancelIoEx` on the pipe repeatedly after it, so a client that never sends a newline, never reads the reply or never closes cannot block `panic` for others. `FlushFileBuffers` (not cancellable in a known way) was replaced by "write the reply, then read until the client closes its end", which keeps the reply from being discarded by `DisconnectNamedPipe`.
+- Not verified on a real service: the E2E has a new stuck-client check; needs an elevated run.
+Reverse: revert the PR.

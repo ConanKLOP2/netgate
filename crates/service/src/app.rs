@@ -1,17 +1,20 @@
-use netgate_core::proto::{read_line_limited, Controller, Enforcer, Request, Response, PIPE_NAME};
+use netgate_core::proto::{
+    read_line_limited, Controller, Enforcer, Request, Response, MAX_REPLY, PIPE_NAME,
+};
 use netgate_core::{Config, Direction, EventLog, Rule};
 use netgate_wfp::events::Subscription;
 use netgate_wfp::{Dir, Engine};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::windows::io::FromRawHandle;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{LocalFree, ERROR_PIPE_CONNECTED, HLOCAL};
+use windows::Win32::Foundation::{LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -21,6 +24,12 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
+use windows::Win32::System::IO::CancelIoEx;
+
+/// A client connection gets this long for request, handling and reply together; after that its
+/// pending I/O is cancelled and the pipe is released for the next client (a stuck client must
+/// never block `panic` for everyone else).
+const CLIENT_DEADLINE: Duration = Duration::from_secs(5);
 
 /// SYSTEM and Administrators only.
 const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
@@ -313,6 +322,8 @@ fn serve(ctl: &Mutex<Controller<WfpEnforcer>>, cfg_path: &std::path::Path) -> Re
         }
         // SAFETY: the handle is a valid pipe; ManuallyDrop keeps File from closing it.
         let mut file = ManuallyDrop::new(unsafe { File::from_raw_handle(pipe.0) });
+        let finished = Arc::new(AtomicBool::new(false));
+        spawn_watchdog(pipe.0 as usize, Arc::clone(&finished));
         let reply = match read_line_limited(&mut BufReader::new(&mut *file)) {
             Ok(Some(line)) => match serde_json::from_str::<Request>(&line) {
                 Ok(req) => dispatch(ctl, cfg_path, req),
@@ -327,17 +338,51 @@ fn serve(ctl: &Mutex<Controller<WfpEnforcer>>, cfg_path: &std::path::Path) -> Re
                 message: format!("bad request: {e}"),
             },
         };
-        if let Ok(mut json) = serde_json::to_string(&reply) {
+        if let Some(mut json) = encode_reply(&reply) {
             json.push('\n');
-            let _ = file.write_all(json.as_bytes());
-            // `File::flush` is a no-op. FlushFileBuffers (sync_all) on a pipe waits until the client
-            // has READ the reply; without it DisconnectNamedPipe discards unread data and the client
-            // sees "No process is on the other end of the pipe" (found by the E2E run).
-            let _ = file.sync_all();
+            if file.write_all(json.as_bytes()).is_ok() {
+                // DisconnectNamedPipe discards data the client has not read yet (the client saw
+                // "No process is on the other end of the pipe", found by the E2E run), and
+                // `File::flush` is a no-op. Wait until the client closes its end instead, which it
+                // does right after reading its reply. Unlike FlushFileBuffers this wait can be
+                // cancelled by the watchdog when the client never reads or never closes.
+                let mut sink = [0u8; 256];
+                while matches!(file.read(&mut sink), Ok(n) if n > 0) {}
+            }
         }
+        finished.store(true, Ordering::SeqCst);
         // SAFETY: valid pipe handle; disconnect lets the next client connect.
         let _ = unsafe { DisconnectNamedPipe(pipe) };
     }
+}
+
+/// Serializes a reply; one that no client would accept becomes a short error instead.
+fn encode_reply(reply: &Response) -> Option<String> {
+    let json = serde_json::to_string(reply).ok()?;
+    if json.len() < MAX_REPLY {
+        return Some(json);
+    }
+    serde_json::to_string(&Response::Error {
+        message: format!("reply too large ({} bytes)", json.len()),
+    })
+    .ok()
+}
+
+/// After [`CLIENT_DEADLINE`] cancels every pending I/O on the pipe (repeatedly, so a call started
+/// after the first cancel is cancelled too) until the connection is finished.
+fn spawn_watchdog(pipe: usize, finished: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !finished.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(100));
+            if start.elapsed() >= CLIENT_DEADLINE && !finished.load(Ordering::SeqCst) {
+                // SAFETY: `pipe` is the server pipe handle, which stays open for the life of the
+                // service; CancelIoEx with no overlapped pointer cancels all pending I/O on it and
+                // is harmless when nothing is pending.
+                let _ = unsafe { CancelIoEx(HANDLE(pipe as *mut _), None) };
+            }
+        }
+    });
 }
 
 fn dispatch(
