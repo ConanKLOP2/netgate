@@ -304,3 +304,11 @@ Reverse: revert the PR.
 - CLI: arguments are read lossily (`args_os`), so a non-Unicode argument no longer panics; words after a complete command (`netgate remove 3 4`, `netgate status x`) are an error.
 - Reviewed and left: the controller mutex under a slow import (the single pipe instance is the real bottleneck; the canonicalize stall is now bounded, D28).
 Reverse: revert the PR.
+
+### D30: fourth review round, part 3 (UI)
+- Events are fetched in up to four pages per poll while a page is full (500): a burst or the slow pace of a minimised window no longer pushes events out of the service's 2000-event log. This corrects D27, which claimed that slower polling "loses nothing" (it could, for more than 2000 events between two polls).
+- The per-row buttons have accessible names that include the row ("Remove 3 C:\...", "Block C:\..."), so a screen reader can tell them apart.
+- Closing the window while allow-list mode waits for confirmation asks first ("Keep the window open" / "Close anyway"): the service still reverts by itself and the user would lose the Keep button; the text names `netgate confirm` as the way to keep it without the UI.
+- Tests: page logic, row names and the close question; each mutation-checked by hand (page of exactly 500 not counted, name removed, dialog never shown: each made exactly one test fail).
+- Not verified on a real window: the close request flow (needs a real close click while a countdown runs).
+Reverse: revert the PR.
