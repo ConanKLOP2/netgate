@@ -2,9 +2,16 @@
 //! Administrators only: whoever can edit `config.json` can switch on allow-list at start, drop
 //! rules or add rules, so a standard user must never be able to touch it (the pipe already has
 //! the same restriction).
+//!
+//! A folder that already exists is adopted only when it is a real folder (not a junction or
+//! symlink, which would redirect the ACL change and the config writes) owned by SYSTEM or
+//! Administrators. Anything else is moved aside (the link itself, never its target) and a fresh
+//! private folder is created, so a local user cannot keep the service from starting by
+//! pre-creating the name.
 
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{LocalFree, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HLOCAL};
@@ -23,14 +30,23 @@ use windows::Win32::Storage::FileSystem::CreateDirectoryW;
 /// get full control, nobody else gets anything.
 const DIR_SDDL: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
+/// `FILE_ATTRIBUTE_REPARSE_POINT`: junctions, symlinks and other links.
+const REPARSE_POINT: u32 = 0x400;
+
 fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// Creates `dir` with the restricted DACL, or, when it already exists, checks that SYSTEM or
-/// Administrators own it (an attacker-created directory is refused) and re-applies the DACL.
+enum Outcome {
+    /// Created fresh, or adopted and re-protected.
+    Ready,
+    /// Exists but must not be used; carries the reason.
+    Untrusted(String),
+}
+
+/// Creates `dir` with the restricted DACL, or adopts a trusted existing folder, or moves an
+/// untrusted one aside and creates a fresh one.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    let path = wide(dir);
     let sddl = wide(DIR_SDDL);
     let mut sd = PSECURITY_DESCRIPTOR::default();
     // SAFETY: `sddl` is NUL terminated and outlives the call; `sd` is a valid out pointer.
@@ -43,25 +59,48 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
         )
     }
     .map_err(|e| format!("security descriptor: {e}"))?;
-    let result = apply(&path, dir, sd);
+    let result = prepare(dir, sd);
     // SAFETY: `sd` was allocated by the API above and is freed exactly once.
     let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
     result
 }
 
-fn apply(path: &[u16], dir: &Path, sd: PSECURITY_DESCRIPTOR) -> Result<(), String> {
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.0,
-        bInheritHandle: false.into(),
-    };
-    // SAFETY: `path` is NUL terminated; `sa` and the descriptor outlive the call.
-    match unsafe { CreateDirectoryW(PCWSTR(path.as_ptr()), Some(&sa)) } {
-        Ok(()) => return Ok(()),
-        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
-        Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+fn prepare(dir: &Path, sd: PSECURITY_DESCRIPTOR) -> Result<(), String> {
+    match apply(dir, sd)? {
+        Outcome::Ready => Ok(()),
+        Outcome::Untrusted(why) => {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let name = dir.file_name().map_or_else(
+                || "netgate".to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let aside = dir.with_file_name(format!("{name}.untrusted.{stamp}"));
+            // Renaming a junction renames the link, not its target.
+            std::fs::rename(dir, &aside).map_err(|e| {
+                format!(
+                    "{} {why} and could not be moved aside ({e}); delete it as administrator and start again",
+                    dir.display()
+                )
+            })?;
+            eprintln!(
+                "WARNING: {} {why}; it was moved to {} and a new private folder was created (your old rules are NOT loaded)",
+                dir.display(),
+                aside.display()
+            );
+            match apply(dir, sd)? {
+                Outcome::Ready => Ok(()),
+                Outcome::Untrusted(w) => {
+                    Err(format!("{} {w} right after it was created", dir.display()))
+                }
+            }
+        }
     }
-    // Existing directory: only adopt one that SYSTEM or Administrators own.
+}
+
+/// True when SYSTEM or Administrators own `path` (a NUL terminated wide path).
+fn owner_trusted(path: &[u16], shown: &Path) -> Result<bool, String> {
     let mut owner = PSID::default();
     let mut owner_sd = PSECURITY_DESCRIPTOR::default();
     // SAFETY: `path` is NUL terminated; both out pointers are valid. `owner` points into
@@ -81,7 +120,7 @@ fn apply(path: &[u16], dir: &Path, sd: PSECURITY_DESCRIPTOR) -> Result<(), Strin
     if rc != ERROR_SUCCESS {
         return Err(format!(
             "cannot read the owner of {}: error {}",
-            dir.display(),
+            shown.display(),
             rc.0
         ));
     }
@@ -92,10 +131,45 @@ fn apply(path: &[u16], dir: &Path, sd: PSECURITY_DESCRIPTOR) -> Result<(), Strin
     };
     // SAFETY: `owner_sd` was allocated by GetNamedSecurityInfoW and is freed exactly once.
     let _ = unsafe { LocalFree(Some(HLOCAL(owner_sd.0))) };
-    if !trusted {
-        return Err(format!(
-            "{} exists but is not owned by SYSTEM or Administrators; delete it (as administrator) and start again",
-            dir.display()
+    Ok(trusted)
+}
+
+/// Whether the config file may be trusted: owned by SYSTEM or Administrators and not a link. A file
+/// created by a standard user in a folder that used to be writable for them keeps its owner (who
+/// can always change its ACL again), so it must not be loaded.
+pub fn file_trusted(file: &Path) -> Result<bool, String> {
+    let meta = std::fs::symlink_metadata(file).map_err(|e| e.to_string())?;
+    if meta.file_attributes() & REPARSE_POINT != 0 {
+        return Ok(false);
+    }
+    owner_trusted(&wide(file), file)
+}
+
+fn apply(dir: &Path, sd: PSECURITY_DESCRIPTOR) -> Result<Outcome, String> {
+    let path = wide(dir);
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: false.into(),
+    };
+    // SAFETY: `path` is NUL terminated; `sa` and the descriptor outlive the call.
+    match unsafe { CreateDirectoryW(PCWSTR(path.as_ptr()), Some(&sa)) } {
+        Ok(()) => return Ok(Outcome::Ready),
+        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
+        Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+    }
+    // Existing: a link (it would redirect everything below) or a foreign owner is not adopted.
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_attributes() & REPARSE_POINT != 0 => {
+            return Ok(Outcome::Untrusted("is a link (junction or symlink)".into()))
+        }
+        Ok(m) if !m.is_dir() => return Ok(Outcome::Untrusted("is not a folder".into())),
+        Ok(_) => {}
+        Err(e) => return Err(format!("cannot inspect {}: {e}", dir.display())),
+    }
+    if !owner_trusted(&path, dir)? {
+        return Ok(Outcome::Untrusted(
+            "is not owned by SYSTEM or Administrators".into(),
         ));
     }
     let mut present = false.into();
@@ -125,5 +199,5 @@ fn apply(path: &[u16], dir: &Path, sd: PSECURITY_DESCRIPTOR) -> Result<(), Strin
             rc.0
         ));
     }
-    Ok(())
+    Ok(Outcome::Ready)
 }
