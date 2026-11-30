@@ -14,6 +14,8 @@ use model::{LogBuffer, Notice, SeenApps};
 use netgate_core::{Direction, EventKind, Mode, Rule, RuleAction};
 use settings::Settings;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use worker::{Cmd, Msg, Worker};
 
@@ -153,6 +155,8 @@ struct App {
     system_lang: Lang,
     lang: Lang,
     settings_path: Option<PathBuf>,
+    /// Shared with the worker: true while the window is minimised (it then polls slowly).
+    idle: Arc<AtomicBool>,
 }
 
 impl App {
@@ -166,11 +170,13 @@ impl App {
             .map_or_else(Settings::default, Settings::load)
             .language;
         let system_lang = i18n::system_lang();
+        let idle = Arc::new(AtomicBool::new(false));
         Self::with_worker(
-            worker::spawn(move || ctx.request_repaint()),
+            worker::spawn(move || ctx.request_repaint(), Arc::clone(&idle)),
             setting,
             system_lang,
             settings_path,
+            idle,
         )
     }
 
@@ -180,6 +186,7 @@ impl App {
         setting: LangSetting,
         system_lang: Lang,
         settings_path: Option<PathBuf>,
+        idle: Arc<AtomicBool>,
     ) -> Self {
         Self {
             worker,
@@ -209,7 +216,13 @@ impl App {
             system_lang,
             lang: setting.resolve(system_lang),
             settings_path,
+            idle,
         }
+    }
+
+    /// Tells the worker whether the window is minimised (it then polls slowly).
+    fn set_idle(&self, minimised: bool) {
+        self.idle.store(minimised, Ordering::Relaxed);
     }
 
     fn t(&self, key: Key) -> &'static str {
@@ -914,6 +927,7 @@ impl eframe::App for App {
 impl App {
     /// One frame of the whole window (apart from `eframe::App::ui` so tests can draw it too).
     fn draw(&mut self, ui: &mut egui::Ui) {
+        self.set_idle(ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false)));
         self.drain();
         // Keep the remaining-minutes text fresh even without worker messages; tick every second
         // while the allow-list confirmation countdown is shown.
@@ -1074,7 +1088,13 @@ mod render_tests {
         let (worker, tx, rx) = worker::detached();
         // Keep both ends alive for the whole test so nothing sees a closed channel.
         std::mem::forget((tx, rx));
-        App::with_worker(worker, LangSetting::Auto, lang, None)
+        App::with_worker(
+            worker,
+            LangSetting::Auto,
+            lang,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
     }
 
     fn rule(id: u64, path: &str, action: RuleAction, expires_at: Option<u64>) -> Rule {
@@ -1185,6 +1205,16 @@ mod render_tests {
             img.save(std::path::Path::new(&dir).join(format!("{name}.png")))
                 .expect("save png");
         }
+    }
+
+    #[test]
+    fn the_window_state_reaches_the_worker_flag() {
+        let a = app(Lang::En);
+        assert!(!a.idle.load(Ordering::Relaxed));
+        a.set_idle(true);
+        assert!(a.idle.load(Ordering::Relaxed));
+        a.set_idle(false);
+        assert!(!a.idle.load(Ordering::Relaxed));
     }
 
     #[test]
