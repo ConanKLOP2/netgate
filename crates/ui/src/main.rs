@@ -144,6 +144,10 @@ struct App {
     warning: Option<String>,
     /// The last command was an Add (the form is cleared only if the service accepted it).
     adding: bool,
+    /// The "close during the allow-list countdown" question is open; `close_confirmed` lets the
+    /// next close request through.
+    close_open: bool,
+    close_confirmed: bool,
     /// The PANIC confirmation dialog is open (and just opened: focus its button once).
     panic_open: bool,
     panic_just_opened: bool,
@@ -209,6 +213,8 @@ impl App {
             notice_at: 0,
             in_flight: std::cell::Cell::new(0),
             adding: false,
+            close_open: false,
+            close_confirmed: false,
             panic_open: false,
             panic_just_opened: false,
             pending_remove: None,
@@ -563,6 +569,58 @@ impl App {
         }
     }
 
+    /// Seconds left of the allow-list confirmation, if it is pending.
+    fn pending_left(&self) -> Option<u64> {
+        self.pending
+            .map(|(at, s)| s.saturating_sub(at.elapsed().as_secs()))
+    }
+
+    /// Closing the window while allow-list mode waits for confirmation asks first: the service
+    /// would revert by itself, and the user could no longer press Keep here.
+    fn close_guard(&mut self, ctx: &egui::Context) {
+        let requested = ctx.input(|i| i.viewport().close_requested());
+        if requested && !self.close_confirmed && self.pending_left().is_some_and(|s| s > 0) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_open = true;
+        }
+        if !self.close_open {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        let mut stay = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let warn = tr_fmt(
+            self.lang,
+            Key::CloseWarn,
+            &[&self.pending_left().unwrap_or(0).to_string()],
+        );
+        egui::Window::new(self.t(Key::CloseTitle))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.colored_label(red(ui), warn);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(self.t(Key::KeepOpen)).clicked() {
+                        stay = true;
+                    }
+                    if ui.button(self.t(Key::CloseAnyway)).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            self.close_confirmed = true;
+            self.close_open = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if stay || !open {
+            self.close_open = false;
+        }
+    }
+
     fn panic_dialog(&mut self, ctx: &egui::Context) {
         if !self.panic_open {
             return;
@@ -682,7 +740,15 @@ impl App {
                             if armed {
                                 b = b.fill(RED_FILL);
                             }
-                            if ui.add_enabled(idle, b).clicked() {
+                            let resp = ui.add_enabled(idle, b);
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    true,
+                                    format!("{} {} {}", tr(lang, Key::Remove), r.id, app),
+                                )
+                            });
+                            if resp.clicked() {
                                 if armed {
                                     remove = Some(r.id);
                                 } else {
@@ -821,7 +887,15 @@ impl App {
                                     );
                                 } else {
                                     let b = egui::Button::new(tr(lang, Key::BlockShort));
-                                    if ui.add_enabled(idle, b).clicked() {
+                                    let resp = ui.add_enabled(idle, b);
+                                    resp.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::Role::Button,
+                                            true,
+                                            format!("{} {}", tr(lang, Key::BlockShort), r.app),
+                                        )
+                                    });
+                                    if resp.clicked() {
                                         action = Some(LogAction::Block(r.app.clone()));
                                     }
                                 }
@@ -876,7 +950,15 @@ impl App {
             }
             ui.horizontal(|ui| {
                 let b = egui::Button::new(tr(lang, Key::BlockShort));
-                if ui.add_enabled(idle, b).clicked() {
+                let resp = ui.add_enabled(idle, b);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        true,
+                        format!("{} {}", tr(lang, Key::BlockShort), a.path),
+                    )
+                });
+                if resp.clicked() {
                     block = Some(a.path.clone());
                 }
                 ui.vertical(|ui| {
@@ -941,6 +1023,7 @@ impl App {
         let ctx = ui.ctx().clone();
         self.confirm_dialog(&ctx);
         self.panic_dialog(&ctx);
+        self.close_guard(&ctx);
 
         let margin = egui::Margin::symmetric(14, 10);
         egui::Panel::top("top")
@@ -1208,6 +1291,37 @@ mod render_tests {
     }
 
     #[test]
+    fn row_buttons_have_names_that_tell_the_rows_apart() {
+        let mut h = harness(BIG, connected(Lang::En));
+        h.run_steps(3);
+        // Rule ids 1..=4 exist; each Remove button is named with its id.
+        for id in 1..=4 {
+            let n = h
+                .query_all_by_label_contains(&format!("Remove {id} "))
+                .count();
+            assert_eq!(n, 1, "Remove button of rule {id}");
+        }
+        let mut log = connected(Lang::En);
+        log.tab = Tab::Log;
+        let mut h = harness(BIG, log);
+        h.run_steps(3);
+        // A log Block button is named with the app it would block.
+        assert!(h.query_all_by_label_contains("Block C:").count() > 0);
+    }
+
+    #[test]
+    fn the_close_question_offers_both_ways_out() {
+        let mut a = connected(Lang::En);
+        a.mode = Some(Mode::AllowList);
+        a.pending = Some((std::time::Instant::now(), 40));
+        a.close_open = true;
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        assert!(h.query_by_label("Close anyway").is_some());
+        assert!(h.query_by_label("Keep the window open").is_some());
+    }
+
+    #[test]
     fn the_window_state_reaches_the_worker_flag() {
         let a = app(Lang::En);
         assert!(!a.idle.load(Ordering::Relaxed));
@@ -1250,6 +1364,12 @@ mod render_tests {
         let mut a = connected(Lang::En);
         a.confirm_open = true;
         check("dialog_allow_list", a, BIG);
+
+        let mut a = connected(Lang::Vi);
+        a.mode = Some(Mode::AllowList);
+        a.pending = Some((std::time::Instant::now(), 40));
+        a.close_open = true;
+        check("dialog_close_vi", a, MIN);
 
         let mut a = connected(Lang::Vi);
         a.mode = Some(Mode::AllowList);

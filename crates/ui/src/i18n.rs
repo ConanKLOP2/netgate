@@ -197,6 +197,10 @@ strings! {
     // New apps
     NewAppsHeading => "New apps seen", "Ứng dụng mới";
     NewAppsHint => "Apps seen in connection events that have no rule yet. Windows cannot hold a new app's first connection to ask you first, so this list does not control connections.", "Các ứng dụng đã xuất hiện trong nhật ký kết nối mà chưa có luật. Windows không giữ kết nối đầu tiên của ứng dụng mới để hỏi bạn, nên danh sách này không kiểm soát kết nối.";
+    CloseTitle => "Allow-list mode is waiting for your confirmation", "Chế độ allow-list đang chờ bạn xác nhận";
+    CloseWarn => "If you close this window the service still reverts to block-list mode in {0} s unless you confirm with `netgate confirm` from an elevated shell.", "Nếu đóng cửa sổ này, dịch vụ vẫn tự quay về block-list sau {0} giây trừ khi bạn xác nhận bằng `netgate confirm` trong shell quản trị.";
+    CloseAnyway => "Close anyway", "Vẫn đóng";
+    KeepOpen => "Keep the window open", "Giữ cửa sổ";
     WarnPrefix => "Service warning:", "Cảnh báo từ dịch vụ:";
     MsgRuleNotRemoved => "Rule {0} was NOT removed: its filter could not be deleted, try again", "Luật {0} CHƯA được xóa: không gỡ được bộ lọc, hãy thử lại";
     MsgNothingToConfirm => "Nothing to confirm", "Không có gì để xác nhận";

@@ -8,6 +8,16 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The service returns at most this many events per request (`Request::Events`).
+const EVENTS_PAGE: usize = 500;
+/// A page of exactly this size means more events are probably waiting.
+fn page_is_full(len: usize) -> bool {
+    len >= EVENTS_PAGE
+}
+
+/// Pages fetched back to back when the first one is full.
+const MAX_PAGES_PER_POLL: usize = 4;
+
 /// How often the worker asks the service for the rule list and for new events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Polls {
@@ -189,21 +199,30 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool
         }
         if connected && now >= next_events {
             next_events = now + pace.events;
-            match call(&Request::Events { after: last_seq }) {
-                Ok(Response::Events { events }) => {
-                    if let Some(m) = events.iter().map(|e| e.seq).max() {
-                        last_seq = last_seq.max(m);
+            // A full page means more are waiting: fetch up to a few more pages right away, so a
+            // slow pace (minimised window) or a burst does not push events out of the service's log.
+            for _ in 0..MAX_PAGES_PER_POLL {
+                match call(&Request::Events { after: last_seq }) {
+                    Ok(Response::Events { events }) => {
+                        let full = page_is_full(events.len());
+                        if let Some(m) = events.iter().map(|e| e.seq).max() {
+                            last_seq = last_seq.max(m);
+                        }
+                        if !events.is_empty() && !send(Msg::Events(events)) {
+                            return;
+                        }
+                        if !full {
+                            break;
+                        }
                     }
-                    if !events.is_empty() && !send(Msg::Events(events)) {
-                        return;
-                    }
-                }
-                Ok(_) => {}
-                Err(e) if is_transient(&e) => {}
-                Err(e) => {
-                    connected = false;
-                    if !send(Msg::Link(Err(e))) {
-                        return;
+                    Ok(_) => break,
+                    Err(e) if is_transient(&e) => break,
+                    Err(e) => {
+                        connected = false;
+                        if !send(Msg::Link(Err(e))) {
+                            return;
+                        }
+                        break;
                     }
                 }
             }
@@ -222,6 +241,14 @@ fn is_transient(e: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_page_means_ask_again_and_a_short_one_does_not() {
+        assert!(page_is_full(EVENTS_PAGE));
+        assert!(page_is_full(EVENTS_PAGE + 1));
+        assert!(!page_is_full(EVENTS_PAGE - 1));
+        assert!(!page_is_full(0));
+    }
 
     #[test]
     fn a_minimised_window_polls_slower_and_never_faster() {
