@@ -44,6 +44,14 @@ pub struct Worker {
     pub rx: Receiver<Msg>,
 }
 
+/// A worker that does nothing: tests keep the other channel ends, so no pipe is ever touched.
+#[cfg(test)]
+pub fn detached() -> (Worker, Sender<Msg>, Receiver<Cmd>) {
+    let (tx, cmd_rx) = channel::<Cmd>();
+    let (msg_tx, rx) = channel::<Msg>();
+    (Worker { tx, rx }, msg_tx, cmd_rx)
+}
+
 /// Starts the worker. `wake` is called after each message so the UI repaints.
 pub fn spawn(wake: impl Fn() + Send + 'static) -> Worker {
     let (tx, cmd_rx) = channel::<Cmd>();
