@@ -51,6 +51,8 @@ function Ng([string[]]$a) {
 
 $work = Join-Path $env:TEMP 'netgate-e2e'
 $copy = Join-Path $work 'ngtest-curl.exe'
+# Second copy for the slow expiry test, so it can run while other tests use $copy.
+$copy2 = Join-Path $work 'ngtest-curl2.exe'
 $port = Get-Random -Minimum 20000 -Maximum 40000
 $url = "http://127.0.0.1:$port/"
 $svcProc = $null
@@ -64,6 +66,7 @@ function Try-Curl([string]$exe, [string]$u) {
 try {
     New-Item -ItemType Directory -Force -Path $work | Out-Null
     Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\curl.exe') -Destination $copy -Force
+    Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\curl.exe') -Destination $copy2 -Force
     Info "test exe copy: $copy ; server: $url"
 
     # Local HTTP server (separate process, so it is not the process under test).
@@ -140,16 +143,6 @@ try {
     Check 'address scope blocks 127.0.0.1' (-not (Try-Curl $copy $url))
     [void](Ng @('remove', $id))
 
-    # --- temporary rule expires by itself ---
-    $r = Ng @('add', '--exe', $copy, '--out', '--minutes', '1')
-    Check 'add 1-minute temporary rule' ($r.Code -eq 0) $r.Out
-    Start-Sleep -Milliseconds 500
-    Check 'temporary rule blocks now' (-not (Try-Curl $copy $url))
-    Info 'waiting 70 s for the rule to expire...'
-    Start-Sleep -Seconds 70
-    Check 'temporary rule expired by itself and traffic flows again' (Try-Curl $copy $url)
-    Check 'expired rule is gone from the list' (-not ((Ng @('list')).Out -match 'ngtest-curl'))
-
     # --- export / import ---
     $r = Ng @('add', '--exe', $copy, '--out')
     $exp = Join-Path $work 'rules.json'
@@ -170,6 +163,16 @@ try {
     # --- refusals ---
     $m = Ng @('mode', 'allow_list')
     Check 'allow_list without --yes is refused locally (exit 2)' ($m.Code -eq 2) $m.Out
+
+    # --- temporary rule: started here, checked at the very end so its 60 s overlap with the
+    # allow-list waits below (added after the last panic, which would delete it) ---
+    $tmpAdded = $false
+    $r = Ng @('add', '--exe', $copy2, '--out', '--minutes', '1')
+    Check 'add 1-minute temporary rule' ($r.Code -eq 0) $r.Out
+    $tmpAdded = ($r.Code -eq 0)
+    Start-Sleep -Milliseconds 500
+    Check 'temporary rule blocks now' (-not (Try-Curl $copy2 $url))
+    $tmpStart = [Diagnostics.Stopwatch]::StartNew()
 
     # --- allow-list (opt-in: can cut the network for a few seconds) ---
     if ($IncludeAllowList) {
@@ -193,6 +196,14 @@ try {
     }
     else {
         Info 'allow-list phase skipped (pass -IncludeAllowList to run it)'
+    }
+
+    # --- temporary rule must have expired by itself (waits only for what is left of ~70 s) ---
+    if ($tmpAdded) {
+        $left = 70 - [int]$tmpStart.Elapsed.TotalSeconds
+        if ($left -gt 0) { Info "waiting $left s more for the temporary rule to expire..."; Start-Sleep -Seconds $left }
+        Check 'temporary rule expired by itself and traffic flows again' (Try-Curl $copy2 $url)
+        Check 'expired rule is gone from the list' (-not ((Ng @('list')).Out -match 'ngtest-curl2'))
     }
 }
 catch {
