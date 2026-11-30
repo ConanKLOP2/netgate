@@ -1,5 +1,7 @@
 //! `netgate-ui`: desktop front end for the netgate service (egui). Drawing code only; the logic is in `model`.
 //! All pipe calls run on the worker thread, the UI thread never blocks on them.
+// Release builds are a GUI program: without this Windows opens a console window next to the UI.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod i18n;
 mod model;
@@ -35,6 +37,20 @@ fn green(ui: &egui::Ui) -> egui::Color32 {
     } else {
         egui::Color32::from_rgb(20, 110, 40)
     }
+}
+
+/// A widget in a fixed-size cell, left aligned (`add_sized` would centre it). A truncating label
+/// inside gets exactly the cell width.
+fn sized(ui: &mut egui::Ui, size: [f32; 2], widget: impl egui::Widget) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        egui::vec2(size[0], size[1]),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_max_width(size[0]);
+            ui.add(widget)
+        },
+    )
+    .inner
 }
 
 /// White label text for a filled button.
@@ -556,11 +572,11 @@ impl App {
             let row_h = ui.spacing().interact_size.y;
             // Fixed columns; the app column takes the rest and truncates long paths (full path
             // on hover), so Expires and Remove never leave the screen.
-            let [w_id, w_dir, w_act, w_exp, w_btn] = [46.0, 90.0, 90.0, 120.0, 100.0];
+            let [w_id, w_dir, w_act, w_exp, w_btn] = [32.0, 60.0, 56.0, 100.0, 84.0];
             let gaps = ui.spacing().item_spacing.x * 6.0;
             let w_app =
                 (ui.available_width() - (w_id + w_dir + w_act + w_exp + w_btn) - gaps - 20.0)
-                    .max(180.0);
+                    .max(120.0);
             ui.horizontal(|ui| {
                 for (w, k) in [
                     (w_id, Key::ColId),
@@ -569,7 +585,8 @@ impl App {
                     (w_act, Key::ColAction),
                     (w_exp, Key::ColExpires),
                 ] {
-                    ui.add_sized(
+                    sized(
+                        ui,
                         [w, row_h],
                         egui::Label::new(egui::RichText::new(tr(lang, k)).strong()),
                     );
@@ -582,19 +599,22 @@ impl App {
                 .show_rows(ui, row_h, self.rules.len(), |ui, range| {
                     for r in &self.rules[range] {
                         ui.horizontal(|ui| {
-                            ui.add_sized([w_id, row_h], egui::Label::new(r.id.to_string()));
+                            sized(ui, [w_id, row_h], egui::Label::new(r.id.to_string()));
                             let app = model::app_label(&r.app, lang);
-                            ui.add_sized([w_app, row_h], egui::Label::new(&app).truncate())
+                            sized(ui, [w_app, row_h], egui::Label::new(&app).truncate())
                                 .on_hover_text(&app);
-                            ui.add_sized(
+                            sized(
+                                ui,
                                 [w_dir, row_h],
                                 egui::Label::new(model::direction_label(r.direction, lang)),
                             );
-                            ui.add_sized(
+                            sized(
+                                ui,
                                 [w_act, row_h],
                                 egui::Label::new(model::action_label(r.action, lang)),
                             );
-                            ui.add_sized(
+                            sized(
+                                ui,
                                 [w_exp, row_h],
                                 egui::Label::new(model::format_remaining(r.expires_at, now, lang)),
                             );
@@ -658,13 +678,13 @@ impl App {
             {
                 let rows: Vec<&model::LogRow> = self.log.filtered(&self.filter, lang).collect();
                 let row_h = ui.spacing().interact_size.y;
-                let [w_time, w_kind, w_proto, w_remote, w_act] = [70.0, 80.0, 70.0, 190.0, 100.0];
+                let [w_time, w_kind, w_proto, w_remote, w_act] = [62.0, 66.0, 58.0, 150.0, 76.0];
                 let gaps = ui.spacing().item_spacing.x * 6.0;
                 let w_app = (ui.available_width()
                     - (w_time + w_kind + w_proto + w_remote + w_act)
                     - gaps
                     - 20.0)
-                    .max(160.0);
+                    .max(100.0);
                 ui.horizontal(|ui| {
                     for (w, k) in [
                         (w_time, Key::ColTime),
@@ -674,7 +694,8 @@ impl App {
                         (w_remote, Key::ColRemote),
                         (w_act, Key::ColAction),
                     ] {
-                        ui.add_sized(
+                        sized(
+                            ui,
                             [w, row_h],
                             egui::Label::new(egui::RichText::new(tr(lang, k)).strong()),
                         );
@@ -687,12 +708,13 @@ impl App {
                     .show_rows(ui, row_h, rows.len(), |ui, range| {
                         for r in &rows[range] {
                             ui.horizontal(|ui| {
-                                ui.add_sized([w_time, row_h], egui::Label::new(&r.time));
+                                sized(ui, [w_time, row_h], egui::Label::new(&r.time));
                                 let color = match r.kind {
                                     EventKind::Drop => red(ui),
                                     EventKind::Allow => green(ui),
                                 };
-                                ui.add_sized(
+                                sized(
+                                    ui,
                                     [w_kind, row_h],
                                     egui::Label::new(
                                         egui::RichText::new(tr(lang, model::kind_key(r.kind)))
@@ -701,7 +723,8 @@ impl App {
                                 );
                                 let known = r.app != "?";
                                 // Sense::click so the right-click menu works on the label.
-                                ui.add_sized(
+                                sized(
+                                    ui,
                                     [w_app, row_h],
                                     egui::Label::new(&r.app)
                                         .truncate()
@@ -726,8 +749,9 @@ impl App {
                                         ui.close();
                                     }
                                 });
-                                ui.add_sized([w_proto, row_h], egui::Label::new(&r.proto));
-                                ui.add_sized(
+                                sized(ui, [w_proto, row_h], egui::Label::new(&r.proto));
+                                sized(
+                                    ui,
                                     [w_remote, row_h],
                                     egui::Label::new(&r.remote).truncate(),
                                 )
@@ -735,7 +759,8 @@ impl App {
                                 if !known {
                                     ui.add_space(w_act);
                                 } else if ruled.contains(&r.app.to_lowercase()) {
-                                    ui.add_sized(
+                                    sized(
+                                        ui,
                                         [w_act, row_h],
                                         egui::Label::new(
                                             egui::RichText::new(tr(lang, Key::LogHasRule)).weak(),
