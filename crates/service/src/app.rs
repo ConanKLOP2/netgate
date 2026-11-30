@@ -133,6 +133,15 @@ impl Enforcer for WfpEnforcer {
                 self.allow_rule_ids.push(rule);
             }
         }
+        // Never install block-all underneath a permit that should be gone: a leftover permit
+        // (weight above block-all) would keep deciding traffic, e.g. for an expired allow rule.
+        // Refuse; the ids stay recorded and the next attempt retries the delete.
+        if !self.set_ids.is_empty() || !self.allow_rule_ids.is_empty() {
+            return Err(
+                "filters of the previous allow-list session could not be deleted yet; not entering allow-list mode (try again, or run panic)"
+                    .into(),
+            );
+        }
         let mut specs = Vec::new();
         let mut rules = Vec::new();
         for r in allow_rules {

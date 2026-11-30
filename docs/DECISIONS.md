@@ -182,3 +182,11 @@ Reverse: revert the PR.
 - Stuck client: each connection has a 5 s deadline. A watchdog thread calls `CancelIoEx` on the pipe repeatedly after it, so a client that never sends a newline, never reads the reply or never closes cannot block `panic` for others. `FlushFileBuffers` (not cancellable in a known way) was replaced by "write the reply, then read until the client closes its end", which keeps the reply from being discarded by `DisconnectNamedPipe`.
 - Not verified on a real service: the E2E has a new stuck-client check; needs an elevated run.
 Reverse: revert the PR.
+
+### D14: removal order fixes (Codex review findings 1, 3, 4, 5)
+- `panic` (`Engine::remove_all`): block filters (block-all, block rules) are deleted first and all attempted; permits and allow rules are deleted only if every block filter is gone, so a failed delete can no longer leave block-all standing without its DNS/DHCP/loopback permits. Filters report their explicit weight (`FilterInfo::weight`) for this.
+- `Remove`: the filter is deleted FIRST; on failure the rule stays listed and the error says "NOT removed" (retry works). Previously the rule left the config and the live filter became untracked.
+- `Import` rollback: a rule whose filter cannot be deleted stays listed and the config is saved; the error says the rollback is incomplete. Ids are reused only when every rollback succeeded.
+- `enter_allow_list` refuses when leftover permits or allow-rule filters of an earlier session could not be deleted, instead of installing block-all under them.
+- Not verified on real WFP (delete failures cannot be provoked in the E2E).
+Reverse: revert the PR.

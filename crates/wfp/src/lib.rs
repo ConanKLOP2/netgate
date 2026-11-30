@@ -115,6 +115,25 @@ pub enum Dir {
 pub struct FilterInfo {
     pub id: u64,
     pub name: String,
+    /// Explicit weight of the filter (one of the `WEIGHT_*` constants); `u8::MAX` if it has none.
+    pub weight: u8,
+}
+
+/// Order for the panic removal: `(first, after)`. `first` holds the block filters (block-all and
+/// block rules): deleting them can only open the network. `after` holds permits and allow rules:
+/// they are deleted only when no block filter survived, otherwise the machine would end up
+/// blocked with its DNS/DHCP/loopback permits gone.
+pub fn removal_order(filters: &[FilterInfo]) -> (Vec<u64>, Vec<u64>) {
+    let mut first = Vec::new();
+    let mut after = Vec::new();
+    for f in filters {
+        if f.weight == WEIGHT_ALLOW_RULE || f.weight == WEIGHT_FIXED_PERMIT {
+            after.push(f.id);
+        } else {
+            first.push(f.id);
+        }
+    }
+    (first, after)
 }
 
 /// Ids of the filters installed by [`Engine::enter_allow_list`].
@@ -629,9 +648,16 @@ impl Engine {
                     // SAFETY: WFP stores a NUL terminated wide string.
                     unsafe { f.displayData.name.to_string() }.unwrap_or_default()
                 };
+                let weight = if f.weight.r#type == FWP_UINT8 {
+                    // SAFETY: the union member matches the type tag checked just above.
+                    unsafe { f.weight.Anonymous.uint8 }
+                } else {
+                    u8::MAX
+                };
                 out.push(FilterInfo {
                     id: f.filterId,
                     name,
+                    weight,
                 });
             }
             // SAFETY: `entries` was allocated by WFP and is freed once, after the last use.
@@ -657,14 +683,32 @@ impl Engine {
     /// Returns the number of filters removed. Objects of other providers are never touched.
     pub fn remove_all(&self) -> Result<usize, WfpError> {
         let filters = self.list_filters()?;
+        let (first, after) = removal_order(&filters);
         let mut removed = 0usize;
+        // Block filters first, and keep going after a failure: leaving a block filter behind
+        // because an unrelated delete failed is the worst outcome, so every one gets its chance.
         let mut first_err = None;
-        // Keep going after a failure: leaving block-all behind because an unrelated delete failed
-        // is the worst outcome, so every filter gets its chance.
-        for f in &filters {
+        for id in &first {
             // SAFETY: plain call on a valid handle with an id we just enumerated.
             match check("FwpmFilterDeleteById0", unsafe {
-                FwpmFilterDeleteById0(self.handle, f.id)
+                FwpmFilterDeleteById0(self.handle, *id)
+            }) {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        // Permits and allow rules only once every block filter is gone: with a surviving
+        // block-all they are the machine's only way to DNS, DHCP and loopback.
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        let mut first_err = None;
+        for id in &after {
+            // SAFETY: as above.
+            match check("FwpmFilterDeleteById0", unsafe {
+                FwpmFilterDeleteById0(self.handle, *id)
             }) {
                 Ok(()) => removed += 1,
                 Err(e) => {
@@ -682,5 +726,32 @@ impl Engine {
             FwpmProviderDeleteByKey0(self.handle, &PROVIDER_KEY);
         }
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(id: u64, weight: u8) -> FilterInfo {
+        FilterInfo {
+            id,
+            name: String::new(),
+            weight,
+        }
+    }
+
+    #[test]
+    fn panic_removes_blocks_before_permits() {
+        let all = [
+            f(1, WEIGHT_FIXED_PERMIT),
+            f(2, WEIGHT_BLOCK_ALL),
+            f(3, WEIGHT_ALLOW_RULE),
+            f(4, WEIGHT_BLOCK_RULE),
+            f(5, u8::MAX),
+        ];
+        let (first, after) = removal_order(&all);
+        assert_eq!(first, vec![2, 4, 5]);
+        assert_eq!(after, vec![1, 3]);
     }
 }
