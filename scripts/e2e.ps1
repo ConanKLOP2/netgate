@@ -1,0 +1,212 @@
+<#
+.SYNOPSIS
+  End-to-end test of netgate on THIS machine. Needs an elevated PowerShell. Writes a report file.
+.DESCRIPTION
+  Safe by construction:
+    * it blocks only a private COPY of curl.exe (path under %TEMP%\netgate-e2e), never another app;
+    * every request goes to a tiny HTTP server on 127.0.0.1, so no internet is needed;
+    * the service runs in a dynamic WFP session: stopping it (done in 'finally') removes every filter;
+    * the allow-list phase can cut the machine's network for a few seconds, so it only runs with
+      -IncludeAllowList.
+  The report is written to <repo>\target\e2e\report.txt.
+#>
+[CmdletBinding()]
+param(
+    [string]$BinDir = '',
+    [switch]$IncludeAllowList
+)
+$ErrorActionPreference = 'Continue'
+
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $BinDir) { $BinDir = Join-Path $here '..\target\release' }
+$BinDir = (Resolve-Path -LiteralPath $BinDir).Path
+$repo = (Resolve-Path (Join-Path $here '..')).Path
+$outDir = Join-Path $repo 'target\e2e'
+New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+$report = Join-Path $outDir 'report.txt'
+Set-Content -LiteralPath $report -Value ("netgate E2E " + (Get-Date -Format 's')) -Encoding ascii
+
+$script:pass = 0
+$script:fail = 0
+function Log([string]$m) { Add-Content -LiteralPath $report -Value $m -Encoding ascii; Write-Host $m }
+function Check([string]$name, [bool]$ok, [string]$detail = '') {
+    if ($ok) { $script:pass++; Log "PASS  $name" } else { $script:fail++; Log "FAIL  $name  [$detail]" }
+}
+function Info([string]$m) { Log "INFO  $m" }
+
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) { Log 'ABORT not elevated (run as administrator)'; exit 3 }
+
+$ng = Join-Path $BinDir 'netgate.exe'
+$svc = Join-Path $BinDir 'netgate-service.exe'
+foreach ($f in $ng, $svc) { if (-not (Test-Path -LiteralPath $f)) { Log "ABORT missing $f"; exit 3 } }
+if (Get-Process -Name 'netgate-service' -ErrorAction SilentlyContinue) {
+    Log 'ABORT a netgate-service is already running; stop it first'; exit 3
+}
+
+function Ng([string[]]$a) {
+    $o = & $ng @a 2>&1 | Out-String
+    return [pscustomobject]@{ Code = $LASTEXITCODE; Out = $o.Trim() }
+}
+
+$work = Join-Path $env:TEMP 'netgate-e2e'
+$copy = Join-Path $work 'ngtest-curl.exe'
+$port = Get-Random -Minimum 20000 -Maximum 40000
+$url = "http://127.0.0.1:$port/"
+$svcProc = $null
+$server = $null
+
+function Try-Curl([string]$exe, [string]$u) {
+    $o = & $exe -s -o NUL -w '%{http_code}' --max-time 4 $u 2>$null
+    return ($o -eq '200')
+}
+
+try {
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+    Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\curl.exe') -Destination $copy -Force
+    Info "test exe copy: $copy ; server: $url"
+
+    # Local HTTP server (separate process, so it is not the process under test).
+    $server = Start-Job -ArgumentList $port -ScriptBlock {
+        param($p)
+        $l = New-Object System.Net.HttpListener
+        $l.Prefixes.Add("http://127.0.0.1:$p/")
+        $l.Start()
+        while ($true) {
+            $c = $l.GetContext()
+            $b = [Text.Encoding]::ASCII.GetBytes('ok')
+            $c.Response.OutputStream.Write($b, 0, $b.Length)
+            $c.Response.Close()
+        }
+    }
+    Start-Sleep -Seconds 2
+    Check 'baseline: copy reaches local server' (Try-Curl $copy $url)
+    Check 'baseline: system curl reaches local server' (Try-Curl (Join-Path $env:SystemRoot 'System32\curl.exe') $url)
+
+    # --- service ---
+    # Private config folder for the service (it reads its config from the ProgramData folder):
+    # the E2E never reads, writes or depends on the real rules of this machine.
+    $dataDir = Join-Path $work 'programdata'
+    New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+    $oldPD = $env:ProgramData
+    $env:ProgramData = $dataDir
+    try { $svcProc = Start-Process -FilePath $svc -ArgumentList 'run' -WindowStyle Hidden -PassThru }
+    finally { $env:ProgramData = $oldPD }
+    $up = $false
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 500
+        $s = Ng @('status')
+        if ($s.Code -eq 0) { $up = $true; break }
+    }
+    Check 'service starts and answers on the pipe' $up ((Ng @('status')).Out)
+    if (-not $up) { throw 'service did not start' }
+    Info ("status: " + (Ng @('status')).Out)
+
+    # --- plain block rule ---
+    $r = Ng @('add', '--exe', $copy, '--out')
+    Check 'add block rule (outbound)' ($r.Code -eq 0 -and $r.Out -match 'added') $r.Out
+    $id = if ($r.Out -match 'rule (\d+) added') { $Matches[1] } else { '0' }
+    Start-Sleep -Milliseconds 500
+    Check 'blocked copy can NOT reach the server' (-not (Try-Curl $copy $url))
+    Check 'other process (system curl) still reaches the server' (Try-Curl (Join-Path $env:SystemRoot 'System32\curl.exe') $url)
+    $l = Ng @('list')
+    Check 'list shows the rule' ($l.Out -match [regex]::Escape('ngtest-curl.exe')) $l.Out
+    $ev = Ng @('events')
+    Info ("events after a blocked attempt: " + $ev.Out.Replace("`n", ' | '))
+
+    $r = Ng @('remove', $id)
+    Check 'remove rule' ($r.Code -eq 0) $r.Out
+    Start-Sleep -Milliseconds 500
+    Check 'after remove the copy reaches the server again' (Try-Curl $copy $url)
+
+    # --- scopes ---
+    $r = Ng @('add', '--exe', $copy, '--out', '--proto', 'tcp', '--port', "$port")
+    Check 'add scoped rule (tcp + the right port)' ($r.Code -eq 0) $r.Out
+    $id = if ($r.Out -match 'rule (\d+) added') { $Matches[1] } else { '0' }
+    Start-Sleep -Milliseconds 500
+    Check 'scoped rule blocks the matching port' (-not (Try-Curl $copy $url))
+    [void](Ng @('remove', $id))
+    $other = $port + 1
+    $r = Ng @('add', '--exe', $copy, '--out', '--proto', 'tcp', '--port', "$other")
+    Check 'add scoped rule (another port)' ($r.Code -eq 0) $r.Out
+    $id = if ($r.Out -match 'rule (\d+) added') { $Matches[1] } else { '0' }
+    Start-Sleep -Milliseconds 500
+    Check 'scoped rule for another port does NOT block this port' (Try-Curl $copy $url)
+    [void](Ng @('remove', $id))
+    $r = Ng @('add', '--exe', $copy, '--out', '--addr', '127.0.0.1')
+    Check 'add scoped rule (address 127.0.0.1)' ($r.Code -eq 0) $r.Out
+    $id = if ($r.Out -match 'rule (\d+) added') { $Matches[1] } else { '0' }
+    Start-Sleep -Milliseconds 500
+    Check 'address scope blocks 127.0.0.1' (-not (Try-Curl $copy $url))
+    [void](Ng @('remove', $id))
+
+    # --- temporary rule expires by itself ---
+    $r = Ng @('add', '--exe', $copy, '--out', '--minutes', '1')
+    Check 'add 1-minute temporary rule' ($r.Code -eq 0) $r.Out
+    Start-Sleep -Milliseconds 500
+    Check 'temporary rule blocks now' (-not (Try-Curl $copy $url))
+    Info 'waiting 70 s for the rule to expire...'
+    Start-Sleep -Seconds 70
+    Check 'temporary rule expired by itself and traffic flows again' (Try-Curl $copy $url)
+    Check 'expired rule is gone from the list' (-not ((Ng @('list')).Out -match 'ngtest-curl'))
+
+    # --- export / import ---
+    $r = Ng @('add', '--exe', $copy, '--out')
+    $exp = Join-Path $work 'rules.json'
+    Remove-Item -LiteralPath $exp -ErrorAction SilentlyContinue
+    $e = Ng @('export', $exp)
+    Check 'export writes a file' ($e.Code -eq 0 -and (Test-Path -LiteralPath $exp)) $e.Out
+    $p = Ng @('panic')
+    Check 'panic succeeds' ($p.Code -eq 0) $p.Out
+    Start-Sleep -Milliseconds 500
+    Check 'after panic the copy reaches the server' (Try-Curl $copy $url)
+    Check 'after panic the list is empty' (-not ((Ng @('list')).Out -match 'ngtest-curl'))
+    $i = Ng @('import', $exp)
+    Check 'import restores the rule' ($i.Code -eq 0) $i.Out
+    Start-Sleep -Milliseconds 500
+    Check 'imported rule blocks again' (-not (Try-Curl $copy $url))
+    [void](Ng @('panic'))
+
+    # --- refusals ---
+    $m = Ng @('mode', 'allow_list')
+    Check 'allow_list without --yes is refused locally (exit 2)' ($m.Code -eq 2) $m.Out
+
+    # --- allow-list (opt-in: can cut the network for a few seconds) ---
+    if ($IncludeAllowList) {
+        Info 'ALLOW-LIST PHASE: the network may drop for a few seconds'
+        $a = Ng @('mode', 'allow_list', '--yes')
+        Check 'enter allow-list mode' ($a.Code -eq 0) $a.Out
+        Start-Sleep -Milliseconds 800
+        Check 'allow-list: loopback still works for the not-allowed copy (fixed permit)' (Try-Curl $copy $url)
+        $st = Ng @('status')
+        Check 'status shows a pending confirmation' ($st.Out -match 'confirmation pending') $st.Out
+        $b = Ng @('mode', 'block_list')
+        Check 'leave allow-list (block_list)' ($b.Code -eq 0) $b.Out
+        Start-Sleep -Milliseconds 500
+        # Auto-revert: enter again and do NOT confirm; the service must revert within ~65 s.
+        $a = Ng @('mode', 'allow_list', '--yes')
+        Check 're-enter allow-list for the auto-revert test' ($a.Code -eq 0) $a.Out
+        Info 'not confirming: waiting 66 s for the automatic revert...'
+        Start-Sleep -Seconds 66
+        $st = Ng @('status')
+        Check 'unconfirmed allow-list reverted to BlockList by itself' ($st.Out -match 'BlockList') $st.Out
+    }
+    else {
+        Info 'allow-list phase skipped (pass -IncludeAllowList to run it)'
+    }
+}
+catch {
+    $script:fail++
+    Log ("FAIL  script error: " + $_.Exception.Message)
+}
+finally {
+    # Always leave the machine clean: panic, stop the service (its dynamic session drops every filter).
+    try { [void](Ng @('panic')) } catch { }
+    if ($svcProc -and -not $svcProc.HasExited) { Stop-Process -Id $svcProc.Id -Force -ErrorAction SilentlyContinue }
+    Get-Process -Name 'netgate-service' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    if ($server) { Stop-Job $server -ErrorAction SilentlyContinue; Remove-Job $server -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 500
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    Log "CLEANUP done (service stopped, test folder removed)"
+    Log ("E2E RESULT: PASS {0}  FAIL {1}" -f $script:pass, $script:fail)
+}
