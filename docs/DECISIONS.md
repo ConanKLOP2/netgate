@@ -272,3 +272,9 @@ Reverse: revert the PR.
 ### D25: install-test.ps1 helper name
 - The first real run of `scripts/install-test.ps1` failed because its report helper was called `R`, an alias of `Invoke-History` in PowerShell (aliases win over functions). Renamed to `Rep`. Lesson: never name script helpers with 1-2 letters (`R`, `L`, `Lp` hit aliases or look like them).
 Reverse: revert the PR.
+
+### D26: first real runs of the third-round fixes (reports read from the machine)
+- `scripts/install-test.ps1`: 18 of 19 checks passed (WhatIf changes nothing, refusals, binaries and marker, ACL replaced including a stray Users:Modify entry, inherited ACL on the binary, run-as-admin shortcut, upgrade over a running service, junction as config folder refused, uninstall refuses an unmarked folder, WhatIf and real uninstall). The one failure was a test bug: the assertion "no Users in the data folder ACL" also matched the path `C:\Users\...` printed by `icacls`; the path is now removed from the text first. Not run: the scheduled task (`-Autostart`) and its log.
+- `scripts/e2e.ps1 -IncludeAllowList`: 34 of 35 passed, including the new pipe-client server check (the CLI works against the service), a stuck client not blocking others, the whole allow-list phase and the expiry test run in parallel with the other tests. The one failure was the same `C:\Users\...` regex mistake.
+- Correction to D21: net events WERE reported for loopback traffic (drops for 127.0.0.1 appeared in this run). The empty `events` of the first run was a timing effect (events are delivered in batches); the README and MANUAL_TEST_M3 no longer claim that Windows skips loopback.
+Reverse: revert the PR.

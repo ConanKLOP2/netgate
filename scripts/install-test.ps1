@@ -45,7 +45,8 @@ try {
     $acl = (& icacls $inst | Out-String)
     Check 'program folder: Users have no write/modify left' (-not ($acl -match 'BUILTIN\\Users:.*\((M|F|W)\)')) $acl
     Check 'program folder: Users keep read+execute' ($acl -match 'BUILTIN\\Users:.*\(RX\)') $acl
-    $dacl = (& icacls $data | Out-String)
+    # Drop the folder path from the output: it contains "Users" (C:\Users\...) and must not match.
+    $dacl = (& icacls $data | Out-String).Replace($data, '')
     Check 'data folder: SYSTEM and Administrators only' ($dacl -match 'SYSTEM' -and $dacl -match 'Administrators' -and -not ($dacl -match 'Users|Everyone|Authenticated')) $dacl
     $acl2 = (& icacls "$inst\netgate-service.exe" | Out-String)
     Check 'binary inherits the strict ACL (no Users write)' (-not ($acl2 -match 'BUILTIN\\Users:.*\((M|F|W)\)')) $acl2
