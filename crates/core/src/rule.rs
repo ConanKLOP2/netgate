@@ -41,6 +41,8 @@ pub enum RuleAction {
 
 /// Optional narrowing of a rule. Defaults match everything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// A typo such as `remote_prt` must be an error: ignoring it would silently widen the rule.
+#[serde(deny_unknown_fields)]
 pub struct Scope {
     pub protocol: Protocol,
     pub remote_port: Option<(u16, u16)>,
@@ -102,6 +104,8 @@ pub fn scope_conditions(scope: &Scope, family: Family) -> Option<Vec<ScopeCondit
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// Same reason as `Scope`: a misspelt `scope` or `expires_at` must not turn into a wider rule.
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     pub id: u64,
     pub app: AppId,
@@ -298,5 +302,18 @@ mod tests {
         assert_eq!(Rule::expiry_after_minutes(10, 2), Some(130));
         assert_eq!(Rule::expiry_after_minutes(u64::MAX, 1), None);
         assert_eq!(Rule::expiry_after_minutes(0, u64::MAX), None);
+    }
+
+    #[test]
+    fn misspelt_fields_are_rejected_not_ignored() {
+        let ok = r#"{"id":1,"app":{"kind":"exe","value":"a.exe"},"direction":"both","action":"block","scope":{"protocol":"tcp","remote_port":[80,80],"remote_addr":null},"expires_at":null}"#;
+        assert!(serde_json::from_str::<Rule>(ok).is_ok());
+        // `scop` would silently drop the scope and block the whole app.
+        let typo = ok.replace("\"scope\"", "\"scop\"");
+        assert!(serde_json::from_str::<Rule>(&typo).is_err());
+        let typo = ok.replace("remote_port", "remote_prt");
+        assert!(serde_json::from_str::<Rule>(&typo).is_err());
+        let typo = ok.replace("expires_at", "expire_at");
+        assert!(serde_json::from_str::<Rule>(&typo).is_err());
     }
 }
