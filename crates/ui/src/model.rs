@@ -326,11 +326,6 @@ pub fn ruled_exes(rules: &[Rule]) -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// Seconds left until `deadline` (a local unix time); 0 once passed.
-pub fn secs_left(deadline: u64, now: u64) -> u64 {
-    deadline.saturating_sub(now)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,9 +504,6 @@ mod tests {
             build_rule(" ", Direction::Both, RuleAction::Allow, None, 0),
             Err(Key::ErrExeEmpty)
         );
-        assert_eq!(secs_left(100, 40), 60);
-        assert_eq!(secs_left(100, 100), 0);
-        assert_eq!(secs_left(100, 500), 0);
     }
 
     #[test]

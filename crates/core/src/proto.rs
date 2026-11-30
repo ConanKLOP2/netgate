@@ -6,7 +6,7 @@ use crate::events::{EventLog, LoggedEvent};
 use crate::rule::{AppId, Rule, RuleAction};
 use crate::transfer::{rule_key, MAX_RULES as MAX_IMPORT_RULES};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{self, BufRead};
 use std::sync::{Arc, Mutex};
 
@@ -69,6 +69,10 @@ pub enum Response {
         /// event sequence numbers start over. 0 from an older service.
         #[serde(default)]
         instance: u64,
+        /// A condition the user must know about (stored rules that are not enforced, a failing
+        /// revert of allow-list mode); `None` when all is well.
+        #[serde(default)]
+        warning: Option<String>,
     },
     Events {
         events: Vec<LoggedEvent>,
@@ -323,19 +327,33 @@ impl<E: Enforcer> Controller<E> {
         }
         let saved_next_id = self.cfg.next_id;
         // Expired rules still listed (their filter delete failed) do not count: they are about to go.
-        let mut known: HashSet<String> = self
-            .cfg
-            .rules
-            .iter()
-            .filter(|r| !r.is_expired(now))
-            .map(rule_key)
-            .collect();
+        // Key -> how long that rule lasts (`u64::MAX` = permanent). A rule is a duplicate only if an
+        // existing one lasts at least as long: importing a permanent rule next to a temporary one
+        // of the same app must not be skipped, or the protection would end with the temporary one.
+        let mut known: HashMap<String, u64> = HashMap::new();
+        for r in self.cfg.rules.iter().filter(|r| !r.is_expired(now)) {
+            let e = known.entry(rule_key(r)).or_insert(0);
+            *e = (*e).max(r.expires_at.unwrap_or(u64::MAX));
+        }
         let mut added: Vec<u64> = Vec::new();
         let mut skipped = 0usize;
         for (i, mut rule) in rules.into_iter().enumerate() {
             // Normalise first so the duplicate check sees the same path Add would store.
             // An invalid rule falls through to add_rule, which reports the reason.
-            if rule.validate().is_ok() && !known.insert(rule_key(&rule)) {
+            let lasts = rule.expires_at.unwrap_or(u64::MAX);
+            let duplicate = rule.validate().is_ok()
+                && match known.entry(rule_key(&rule)) {
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        let covered = *o.get() >= lasts;
+                        *o.get_mut() = (*o.get()).max(lasts);
+                        covered
+                    }
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(lasts);
+                        false
+                    }
+                };
+            if duplicate {
                 skipped = skipped.saturating_add(1);
                 continue;
             }
@@ -480,6 +498,24 @@ impl<E: Enforcer> Controller<E> {
         }
     }
 
+    /// What the UI must show prominently: the same conditions `status` appends, without the how-to.
+    fn warning(&self, now: u64) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.not_enforced > 0 {
+            parts.push(format!(
+                "{} stored rule(s) were not enforced at start",
+                self.not_enforced
+            ));
+        }
+        if self.pending_secs_left(now) == Some(0) {
+            parts.push("allow-list mode is reverting to block-list".to_string());
+        }
+        if let Some(e) = &self.revert_error {
+            parts.push(format!("could not leave allow-list mode ({e}), retrying"));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
     fn status(&self, now: u64) -> String {
         let mut s = format!("mode {:?}, {} rule(s)", self.cfg.mode, self.cfg.rules.len());
         match self.pending_secs_left(now) {
@@ -516,6 +552,7 @@ impl<E: Enforcer> Controller<E> {
                 rules: self.cfg.rules.clone(),
                 pending_secs: self.pending_secs_left(now),
                 instance: self.instance,
+                warning: self.warning(now),
             },
             Request::Add { rule } => match self.add_rule(rule) {
                 Ok(id) => {
@@ -1540,5 +1577,40 @@ mod tests {
         assert!(changed, "the kept rule must be saved");
         assert_eq!(c.cfg.rules.len(), 1);
         assert_eq!(c.enforcer.live.len(), 1);
+    }
+
+    #[test]
+    fn list_reports_a_warning_while_rules_are_not_enforced() {
+        let mut c = ctl();
+        c.not_enforced = 2;
+        let (r, _) = c.handle(Request::List, 0);
+        assert!(matches!(
+            r,
+            Response::State { warning: Some(ref w), .. } if w.contains("2 stored rule(s)")
+        ));
+        c.not_enforced = 0;
+        let (r, _) = c.handle(Request::List, 0);
+        assert!(matches!(r, Response::State { warning: None, .. }));
+        // An older client's JSON without the field still parses.
+        let old = r#"{"status":"state","mode":"block_list","rules":[]}"#;
+        assert!(serde_json::from_str::<Response>(old).is_ok());
+    }
+
+    #[test]
+    fn import_keeps_a_permanent_rule_next_to_a_temporary_one() {
+        let mut c = ctl();
+        let mut temp = exe_rule(r"C:\a.exe");
+        temp.expires_at = Some(5000);
+        c.handle(Request::Add { rule: temp }, 0);
+        // A permanent rule for the same app is NOT a duplicate of the temporary one...
+        let r = import_with(&mut c, vec![exe_rule(r"C:\a.exe")]);
+        assert!(!is_err(&r), "{r:?}");
+        assert_eq!(c.cfg.rules.len(), 2);
+        // ...but the same permanent rule again, or a shorter temporary one, is.
+        let mut shorter = exe_rule(r"C:\a.exe");
+        shorter.expires_at = Some(100);
+        let r = import_with(&mut c, vec![exe_rule(r"C:\a.exe"), shorter]);
+        assert!(!is_err(&r), "{r:?}");
+        assert_eq!(c.cfg.rules.len(), 2);
     }
 }

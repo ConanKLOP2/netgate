@@ -196,7 +196,15 @@ strings! {
     KindAllow => "Allowed", "Cho qua";
     // New apps
     NewAppsHeading => "New apps seen", "Ứng dụng mới";
-    NewAppsHint => "The service can only block for now (allow-list mode is not supported), so this lists apps seen in events that have no rule yet; it does not control connections.", "Hiện dịch vụ chỉ có thể chặn (chế độ danh sách cho phép chưa được hỗ trợ), nên danh sách này chỉ liệt kê các ứng dụng đã thấy chưa có luật, không kiểm soát kết nối.";
+    NewAppsHint => "Apps seen in connection events that have no rule yet. Windows cannot hold a new app's first connection to ask you first, so this list does not control connections.", "Các ứng dụng đã xuất hiện trong nhật ký kết nối mà chưa có luật. Windows không giữ kết nối đầu tiên của ứng dụng mới để hỏi bạn, nên danh sách này không kiểm soát kết nối.";
+    WarnPrefix => "Service warning:", "Cảnh báo từ dịch vụ:";
+    MsgRuleNotRemoved => "Rule {0} was NOT removed: its filter could not be deleted, try again", "Luật {0} CHƯA được xóa: không gỡ được bộ lọc, hãy thử lại";
+    MsgNothingToConfirm => "Nothing to confirm", "Không có gì để xác nhận";
+    MsgConfirmExpired => "The confirmation window has expired, reverting to block-list mode", "Đã hết thời gian xác nhận, đang quay về chế độ block-list";
+    MsgModeBlock => "Back in block-list mode", "Đã quay về chế độ block-list";
+    MsgPanicFailed => "PANIC did not fully succeed", "PANIC chưa hoàn tất";
+    MsgImportRefused => "Import refused", "Nhập bị từ chối";
+    MsgCouldNotLeave => "Could not leave allow-list mode, it is still on", "Chưa thoát được chế độ allow-list, vẫn đang bật";
     NewAppsEmpty => "No apps.", "Không có ứng dụng nào.";
     LogAllowMenu => "Allow this app (outbound)", "Cho phép ứng dụng này (đi ra)";
     LogFillForm => "Use in the add-rule form", "Dùng trong form thêm luật";
@@ -265,6 +273,38 @@ pub fn localize_service(lang: Lang, raw: &str) -> Option<String> {
     }
     if r == "allow-list mode confirmed and kept" {
         return Some(tr(lang, Key::MsgAllowKept).to_string());
+    }
+    // Messages with a technical tail: translated head, the service's own text after it.
+    let headed = |pre: &str, key: Key| {
+        r.strip_prefix(pre)
+            .map(|rest| format!("{}: {}", tr(lang, key), rest.trim()))
+    };
+    if let Some(t) = headed("panic failed:", Key::MsgPanicFailed)
+        .or_else(|| headed("import refused", Key::MsgImportRefused))
+        .or_else(|| {
+            headed(
+                "could not leave allow-list mode, still on:",
+                Key::MsgCouldNotLeave,
+            )
+        })
+    {
+        return Some(t);
+    }
+    if r == "nothing to confirm" {
+        return Some(tr(lang, Key::MsgNothingToConfirm).to_string());
+    }
+    if r.starts_with("the confirmation window has expired") {
+        return Some(tr(lang, Key::MsgConfirmExpired).to_string());
+    }
+    if r == "mode block_list" {
+        return Some(tr(lang, Key::MsgModeBlock).to_string());
+    }
+    if let Some(rest) = r.strip_prefix("rule ") {
+        if let Some(id) = rest.split(' ').next().filter(|s| digits(s).is_some()) {
+            if rest[id.len()..].starts_with(" NOT removed") {
+                return Some(tr_fmt(lang, Key::MsgRuleNotRemoved, &[id]));
+            }
+        }
     }
     numbered("rule ", " added", Key::MsgRuleAdded)
         .or_else(|| numbered("rule ", " removed", Key::MsgRuleRemoved))
@@ -437,5 +477,23 @@ mod tests {
             describe_error(Lang::Vi, "no rule with id 4"),
             "Lỗi: Không có luật nào có mã 4"
         );
+    }
+
+    #[test]
+    fn more_service_messages_are_translated() {
+        let vi = |m: &str| describe_info(Lang::Vi, m);
+        assert_eq!(vi("nothing to confirm"), "Không có gì để xác nhận");
+        assert_eq!(vi("mode block_list"), "Đã quay về chế độ block-list");
+        assert_eq!(
+            vi("rule 7 NOT removed, its filter could not be deleted (try again): boom"),
+            "Luật 7 CHƯA được xóa: không gỡ được bộ lọc, hãy thử lại"
+        );
+        assert!(vi("panic failed: 0x80320003").starts_with("PANIC chưa hoàn tất: 0x80320003"));
+        assert!(
+            vi("the confirmation window has expired, reverting to block_list")
+                .contains("hết thời gian")
+        );
+        // Unknown text stays as it is.
+        assert_eq!(vi("something new"), "something new");
     }
 }
