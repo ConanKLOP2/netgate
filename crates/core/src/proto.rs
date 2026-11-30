@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex};
 pub const PIPE_NAME: &str = r"\\.\pipe\netgate";
 /// Longest accepted message line. Untrusted input: reading never allocates more than this.
 pub const MAX_LINE: usize = 64 * 1024;
+/// Largest request line the service accepts: an import of the maximum 5000 rules fits (a normal
+/// request is a few hundred bytes). The pipe is restricted to SYSTEM and Administrators.
+pub const MAX_REQUEST: usize = 4 * 1024 * 1024;
 /// Largest reply line a client accepts (replies carry the whole rule list or up to 500 events,
 /// which can pass [`MAX_LINE`]); the service never sends more and answers with an error instead.
 pub const MAX_REPLY: usize = 4 * 1024 * 1024;
@@ -143,6 +146,8 @@ pub struct Controller<E: Enforcer> {
     pending_until: Option<u64>,
     /// Last failure to leave allow-list mode on expiry; shown by `Status` until it succeeds.
     revert_error: Option<String>,
+    /// Rules that were stored but could not be enforced at the last start.
+    not_enforced: usize,
 }
 
 /// What this version can actually enforce. Everything else is refused, never silently stored.
@@ -161,6 +166,7 @@ impl<E: Enforcer> Controller<E> {
             events: Arc::default(),
             pending_until: None,
             revert_error: None,
+            not_enforced: 0,
         }
     }
 
@@ -202,6 +208,7 @@ impl<E: Enforcer> Controller<E> {
         self.pending_until = None;
         self.revert_error = None;
         let mut warnings = Vec::new();
+        self.not_enforced = 0;
         for r in &self.cfg.rules {
             if let Some(why) = unsupported(r) {
                 warnings.push(format!("rule {} skipped: {why}", r.id));
@@ -211,6 +218,7 @@ impl<E: Enforcer> Controller<E> {
                 }
             }
         }
+        self.not_enforced = warnings.len();
         if self.cfg.mode == Mode::AllowList {
             if !self.cfg.allow_list_at_start {
                 self.cfg.mode = Mode::BlockList;
@@ -476,6 +484,12 @@ impl<E: Enforcer> Controller<E> {
                 ", allow-list confirmation pending: {left} s left (run `netgate confirm`)"
             )),
             None => {}
+        }
+        if self.not_enforced > 0 {
+            s.push_str(&format!(
+                ", WARNING: {} stored rule(s) were NOT enforced at start (see the service console); remove and add them again",
+                self.not_enforced
+            ));
         }
         if let Some(e) = &self.revert_error {
             s.push_str(&format!(

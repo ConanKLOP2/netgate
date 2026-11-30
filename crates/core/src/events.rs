@@ -53,14 +53,17 @@ impl EventLog {
         });
     }
 
-    /// Events with `seq > after`, oldest first, at most `limit`.
+    /// Events with `seq > after`, oldest first, at most `limit`. With `after == 0` (no cursor yet)
+    /// the NEWEST `limit` events are returned: a first look must show what just happened, not the
+    /// oldest entries of a long log. Later calls page forward from the last seq seen.
     pub fn since(&self, after: u64, limit: usize) -> Vec<LoggedEvent> {
-        self.items
-            .iter()
-            .filter(|e| e.seq > after)
-            .take(limit)
-            .cloned()
-            .collect()
+        let newer = self.items.iter().filter(|e| e.seq > after);
+        if after == 0 {
+            let all: Vec<&LoggedEvent> = newer.collect();
+            let skip = all.len().saturating_sub(limit);
+            return all.into_iter().skip(skip).cloned().collect();
+        }
+        newer.take(limit).cloned().collect()
     }
 
     pub fn clear(&mut self) {
@@ -98,6 +101,19 @@ mod tests {
         assert_eq!(tail.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![4, 5]);
         assert_eq!(l.since(0, 2).len(), 2);
         assert!(l.since(5, 10).is_empty());
+    }
+
+    #[test]
+    fn no_cursor_returns_the_newest_events() {
+        let mut l = EventLog::default();
+        for p in 1..=5 {
+            l.push(ev(p));
+        }
+        let first = l.since(0, 2);
+        assert_eq!(first.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![4, 5]);
+        // With a cursor it pages forward from there, oldest first.
+        let next = l.since(1, 2);
+        assert_eq!(next.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2, 3]);
     }
 
     #[test]
