@@ -278,3 +278,11 @@ Reverse: revert the PR.
 - `scripts/e2e.ps1 -IncludeAllowList`: 34 of 35 passed, including the new pipe-client server check (the CLI works against the service), a stuck client not blocking others, the whole allow-list phase and the expiry test run in parallel with the other tests. The one failure was the same `C:\Users\...` regex mistake.
 - Correction to D21: net events WERE reported for loopback traffic (drops for 127.0.0.1 appeared in this run). The empty `events` of the first run was a timing effect (events are delivered in batches); the README and MANUAL_TEST_M3 no longer claim that Windows skips loopback.
 Reverse: revert the PR.
+
+### D27: slower polling while the UI is minimised (request from the diskwatch session)
+- Asked: one persistent pipe connection in the worker. NOT done, on purpose: the service has ONE pipe instance (`CreateNamedPipeW` with 1 instance) and drops a client that sends nothing for 2 s (D15). A kept-open UI connection would be cut after 2 s, or, if it kept talking, would hold the only instance so `netgate panic` from the CLI gets "service is busy". Serving several clients at once needs a multi-instance server with a thread per client, a new security-critical design that must not be a side effect of a polling tweak.
+- Cost of the current design: about 1.3 local connections per second, each a few hundred microseconds plus the server check (`GetNamedPipeServerProcessId`, token query). It is a deliberate trade for the emergency path; the check still runs on every connection, so a fake server is detected at every request, not just at connect time.
+- Done instead: while the window is minimised the worker polls the list every 15 s and events every 5 s (3 s and 1 s otherwise); the pace is read once per second, so restoring the window pulls the next poll in at once (`worker::polls`, `clamp_next`, `App::set_idle`). Events lose nothing: the service keeps the last 2000.
+- Tests: pace values, the clamp, the flag reaching the worker; mutation-checked by hand (equal paces, no clamp, flag never set: each made exactly one test fail).
+- Not verified on a real minimised window (needs the egui `minimized` viewport flag to be reported on minimise; the unit tests cover the logic only). Server push of events was not attempted for the same single-instance reason.
+Reverse: revert the PR.

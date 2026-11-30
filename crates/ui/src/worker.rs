@@ -3,11 +3,42 @@
 use netgate_core::client::call;
 use netgate_core::proto::{Request, Response};
 use netgate_core::{LoggedEvent, Mode, Rule};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const EVENTS_EVERY: Duration = Duration::from_secs(1);
-const LIST_EVERY: Duration = Duration::from_secs(3);
+/// How often the worker asks the service for the rule list and for new events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Polls {
+    pub list: Duration,
+    pub events: Duration,
+}
+
+/// Poll intervals: every request costs the single-instance service a connection, so while the window
+/// is minimised (nobody sees the data) the worker asks rarely. The service keeps the last 2000
+/// events, so a slower pace loses nothing; the table is refreshed at once when the window returns.
+/// A connection kept open between requests is NOT an option: the service has one pipe instance and
+/// would lock out `netgate panic` (and drops idle clients after 2 s).
+pub fn polls(idle: bool) -> Polls {
+    if idle {
+        Polls {
+            list: Duration::from_secs(15),
+            events: Duration::from_secs(5),
+        }
+    } else {
+        Polls {
+            list: Duration::from_secs(3),
+            events: Duration::from_secs(1),
+        }
+    }
+}
+
+/// The next poll time after the pace changed: a deadline set under the slow pace is pulled in when the
+/// pace became fast (the window came back), a nearer one is kept.
+pub fn clamp_next(next: Instant, now: Instant, every: Duration) -> Instant {
+    next.min(now + every)
+}
 
 /// What the UI asks for (besides the automatic polling).
 pub enum Cmd {
@@ -55,14 +86,15 @@ pub fn detached() -> (Worker, Sender<Msg>, Receiver<Cmd>) {
 }
 
 /// Starts the worker. `wake` is called after each message so the UI repaints.
-pub fn spawn(wake: impl Fn() + Send + 'static) -> Worker {
+/// `idle` is set by the UI while its window is minimised.
+pub fn spawn(wake: impl Fn() + Send + 'static, idle: Arc<AtomicBool>) -> Worker {
     let (tx, cmd_rx) = channel::<Cmd>();
     let (msg_tx, rx) = channel::<Msg>();
-    std::thread::spawn(move || run(cmd_rx, msg_tx, wake));
+    std::thread::spawn(move || run(cmd_rx, msg_tx, wake, &idle));
     Worker { tx, rx }
 }
 
-fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
+fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool) {
     let send = |m: Msg| {
         let ok = out.send(m).is_ok();
         wake();
@@ -74,9 +106,15 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
     let mut next_events = Instant::now();
     let mut next_list = Instant::now();
     loop {
+        let pace = polls(idle.load(Ordering::Relaxed));
+        let now = Instant::now();
+        next_list = clamp_next(next_list, now, pace.list);
+        next_events = clamp_next(next_events, now, pace.events);
+        // Wake at least once a second to notice that the window came back.
         let wait = next_events
             .min(next_list)
-            .saturating_duration_since(Instant::now());
+            .saturating_duration_since(now)
+            .min(Duration::from_secs(1));
         match cmds.recv_timeout(wait) {
             Ok(cmd) => {
                 let req = match cmd {
@@ -103,7 +141,7 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
         }
         let now = Instant::now();
         if now >= next_list {
-            next_list = now + LIST_EVERY;
+            next_list = now + pace.list;
             match call(&Request::List) {
                 Ok(Response::State {
                     mode,
@@ -150,7 +188,7 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
             }
         }
         if connected && now >= next_events {
-            next_events = now + EVENTS_EVERY;
+            next_events = now + pace.events;
             match call(&Request::Events { after: last_seq }) {
                 Ok(Response::Events { events }) => {
                     if let Some(m) = events.iter().map(|e| e.seq).max() {
@@ -170,7 +208,7 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
                 }
             }
         } else if !connected {
-            next_events = now + EVENTS_EVERY;
+            next_events = now + pace.events;
         }
     }
 }
@@ -184,6 +222,28 @@ fn is_transient(e: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_minimised_window_polls_slower_and_never_faster() {
+        let (active, idle) = (polls(false), polls(true));
+        assert_eq!(active.list, Duration::from_secs(3));
+        assert_eq!(active.events, Duration::from_secs(1));
+        assert!(idle.list >= active.list * 4 && idle.events >= active.events * 4);
+    }
+
+    #[test]
+    fn the_next_poll_is_pulled_in_when_the_pace_gets_faster() {
+        let now = Instant::now();
+        let far = now + Duration::from_secs(15);
+        let near = now + Duration::from_millis(400);
+        // Window restored: the 15 s deadline becomes at most `every` away.
+        assert_eq!(
+            clamp_next(far, now, Duration::from_secs(3)),
+            now + Duration::from_secs(3)
+        );
+        // A nearer deadline is kept (a poll is never delayed by the clamp).
+        assert_eq!(clamp_next(near, now, Duration::from_secs(3)), near);
+    }
 
     #[test]
     fn busy_is_transient_but_a_missing_service_is_not() {
