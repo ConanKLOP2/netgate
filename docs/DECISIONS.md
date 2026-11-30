@@ -169,4 +169,10 @@ Reverse: revert the PR.
 - `Response::State` gained `pending_secs: Option<u64>` (`#[serde(default)]`, so old clients still parse it); the UI counts down locally between 3 s polls, the service stays the authority.
 - UI: Mode panel (enter via warning dialog with an "I understand" checkbox, then a Keep button with countdown; leave button), rule form can add Allow rules, service messages for enter/confirm are translated.
 - Not verified: the UI against a real service in allow-list mode (needs the E2E/manual run), visual layout.
+
+### D11: E2E script and two bugs it found
+- `scripts/e2e.ps1` (elevated, local-only: blocks a private copy of curl.exe against a 127.0.0.1 server, dynamic WFP session; allow-list phase only with `-IncludeAllowList`). Report: `target/e2e/report.txt`.
+- Fix: the service pipe server now uses `sync_all` (FlushFileBuffers) before `DisconnectNamedPipe`; `File::flush` is a no-op and the client lost the reply.
+- Fix: `list_filters` enumerates without a template (provider key without layer key is rejected) and filters by our provider key in code, so other providers' filters are never listed or removed.
+- Not verified: the E2E run itself needs the user to start it from an elevated shell.
 Reverse: revert the PR.
