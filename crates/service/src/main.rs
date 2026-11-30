@@ -5,6 +5,8 @@
 //! closed. The pipe only accepts SYSTEM and Administrators and rejects remote clients.
 #[cfg(windows)]
 mod app;
+#[cfg(windows)]
+mod secure_dir;
 
 #[cfg(windows)]
 fn main() {

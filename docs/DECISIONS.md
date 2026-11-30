@@ -199,3 +199,9 @@ Reverse: revert the PR.
 - Not done, left for the user to decide: restrictive ACL on the config directory, request limit vs import limit (64 KiB vs 5000 rules), `deny_unknown_fields` on rules, UI restart/busy handling, `events` returning the oldest 500, corrupt-config startup, `~` in path components.
 - Not verified on a real service.
 Reverse: revert the PR.
+
+### D16: private data folder and strict rule parsing
+- `%ProgramData%\netgate` is created with a protected DACL (SYSTEM and Administrators full control, inherited by `config.json`). An existing folder is adopted only when SYSTEM or Administrators own it (otherwise the service refuses to start and tells the user to delete it), then the same DACL is applied. Reason: whoever can edit `config.json` can enable allow-list at start or change rules, and a standard user could pre-create the folder or a temp file.
+- `Rule` and `Scope` use `deny_unknown_fields`: a typo such as `scop` or `remote_prt` is now an error instead of a silently wider rule (applies to the pipe, import files and `config.json`). `Config` itself stays lenient: a misspelt `allow_list_at_start` falls back to the safe default, and failing to start would leave the machine unprotected.
+- E2E checks the folder ACL with `icacls`. Not verified: an attacker-pre-created folder (refusal path) and a non-elevated run.
+Reverse: revert the PR.

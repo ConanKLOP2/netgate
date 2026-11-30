@@ -105,6 +105,11 @@ try {
     if (-not $up) { throw 'service did not start' }
     Info ("status: " + (Ng @('status')).Out)
 
+    # --- the data folder must be restricted to SYSTEM and Administrators ---
+    $acl = (& icacls (Join-Path $dataDir 'netgate') 2>&1 | Out-String)
+    Check 'data folder is created with an ACL' ($acl -match 'SYSTEM' -and $acl -match 'Administrators') $acl
+    Check 'data folder grants nothing to Users/Everyone/Authenticated Users' (-not ($acl -match 'Users|Everyone|Authenticated')) $acl
+
     # --- export / import ---
     $r = Ng @('add', '--exe', $copy, '--out')
     $exp = Join-Path $work 'rules.json'

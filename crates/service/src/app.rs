@@ -245,7 +245,11 @@ fn now() -> u64 {
 fn config_path() -> Result<PathBuf, String> {
     let base = std::env::var_os("ProgramData").ok_or("ProgramData is not set")?;
     let dir = PathBuf::from(base).join("netgate");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Parent folders may be missing in odd setups; the data folder itself is created private.
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    crate::secure_dir::ensure_private_dir(&dir)?;
     Ok(dir.join("config.json"))
 }
 
