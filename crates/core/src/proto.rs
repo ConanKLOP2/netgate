@@ -1,7 +1,7 @@
 //! IPC protocol (one JSON object per line over the local named pipe) and the pure controller that
 //! applies requests to the config through an [`Enforcer`]. No Windows dependency.
 
-use crate::config::{Config, ConfigError, Mode};
+use crate::config::{Config, Mode};
 use crate::events::{EventLog, LoggedEvent};
 use crate::rule::{AppId, Rule, RuleAction};
 use crate::transfer::{rule_key, MAX_RULES as MAX_IMPORT_RULES};
@@ -299,11 +299,11 @@ impl<E: Enforcer> Controller<E> {
     }
 
     /// All-or-nothing import. Returns the summary and whether anything was added.
-    fn import(&mut self, rules: Vec<Rule>, now: u64) -> Result<(String, bool), String> {
+    fn import(&mut self, rules: Vec<Rule>, now: u64) -> Result<(String, bool), (String, bool)> {
         if rules.len() > MAX_IMPORT_RULES {
-            return Err(format!(
-                "{} rules, at most {MAX_IMPORT_RULES} allowed",
-                rules.len()
+            return Err((
+                format!("{} rules, at most {MAX_IMPORT_RULES} allowed", rules.len()),
+                false,
             ));
         }
         let saved_next_id = self.cfg.next_id;
@@ -327,18 +327,30 @@ impl<E: Enforcer> Controller<E> {
             match self.add_rule(rule) {
                 Ok(id) => added.push(id),
                 Err(e) => {
-                    let mut all_unblocked = true;
+                    let mut stuck = 0usize;
                     for id in added.iter().rev() {
-                        all_unblocked &= self.enforcer.unblock(*id).is_ok();
-                        let _ = self.cfg.remove(*id);
+                        // A rule whose filter cannot be deleted stays listed: it still owns a
+                        // live filter, and the user can remove it (or panic) later.
+                        if self.enforcer.unblock(*id).is_ok() {
+                            let _ = self.cfg.remove(*id);
+                        } else {
+                            stuck += 1;
+                        }
                     }
                     // Reuse the ids only when every filter is really gone: an id whose filter
                     // could not be deleted must not be handed to a different rule.
-                    if all_unblocked {
+                    if stuck == 0 {
                         self.cfg.next_id = saved_next_id;
+                        return Err((
+                            format!("import refused at rule #{i}: {e}; nothing was imported"),
+                            false,
+                        ));
                     }
-                    return Err(format!(
-                        "import refused at rule #{i}: {e}; nothing was imported"
+                    return Err((
+                        format!(
+                            "import refused at rule #{i}: {e}; rollback incomplete: {stuck} imported rule(s) could not be removed and are still active, remove them with `remove` or run panic"
+                        ),
+                        true,
                     ));
                 }
             }
@@ -495,21 +507,31 @@ impl<E: Enforcer> Controller<E> {
                     changed |= any;
                     Response::ok(summary)
                 }
-                Err(e) => Response::err(e),
-            },
-            Request::Remove { id } => match self.cfg.remove(id) {
-                Err(ConfigError::NotFound(_)) => Response::err(format!("no rule with id {id}")),
-                Err(e) => Response::err(e.to_string()),
-                Ok(_) => {
-                    changed = true;
-                    match self.enforcer.unblock(id) {
-                        Ok(()) => Response::ok(format!("rule {id} removed")),
-                        Err(e) => {
-                            Response::err(format!("rule {id} removed from config, filter: {e}"))
-                        }
-                    }
+                Err((e, save)) => {
+                    changed |= save;
+                    Response::err(e)
                 }
             },
+            Request::Remove { id } => {
+                if !self.cfg.rules.iter().any(|r| r.id == id) {
+                    Response::err(format!("no rule with id {id}"))
+                } else {
+                    // Delete the filter FIRST: if that fails the rule stays listed, so the user
+                    // can retry and the filter is never left live without a rule that owns it.
+                    match self.enforcer.unblock(id) {
+                        Ok(()) => match self.cfg.remove(id) {
+                            Ok(_) => {
+                                changed = true;
+                                Response::ok(format!("rule {id} removed"))
+                            }
+                            Err(e) => Response::err(e.to_string()),
+                        },
+                        Err(e) => Response::err(format!(
+                            "rule {id} NOT removed, its filter could not be deleted (try again): {e}"
+                        )),
+                    }
+                }
+            }
             Request::SetMode {
                 mode: Mode::BlockList,
                 ..
@@ -1454,5 +1476,47 @@ mod tests {
             s.contains("reverting") && !s.contains("run `netgate confirm`"),
             "{s}"
         );
+    }
+
+    #[test]
+    fn remove_keeps_the_rule_when_its_filter_cannot_be_deleted() {
+        let mut c = ctl();
+        c.handle(
+            Request::Add {
+                rule: exe_rule(r"C:\a.exe"),
+            },
+            0,
+        );
+        c.enforcer.fail_unblock = true;
+        let (r, changed) = c.handle(Request::Remove { id: 1 }, 0);
+        assert!(matches!(r, Response::Error { ref message } if message.contains("NOT removed")));
+        assert!(!changed);
+        assert_eq!(
+            c.cfg.rules.len(),
+            1,
+            "rule stays listed so it can be retried"
+        );
+        c.enforcer.fail_unblock = false;
+        let (r, changed) = c.handle(Request::Remove { id: 1 }, 0);
+        assert!(changed && matches!(r, Response::Ok { .. }));
+        assert!(c.cfg.rules.is_empty() && c.enforcer.live.is_empty());
+    }
+
+    #[test]
+    fn import_rollback_that_cannot_unblock_keeps_the_rule_and_saves() {
+        let mut c = ctl();
+        c.enforcer.fail_unblock = true;
+        let (r, changed) = c.handle(
+            Request::Import {
+                rules: vec![exe_rule(r"C:\a.exe"), exe_rule(r"..\bad.exe")],
+            },
+            0,
+        );
+        assert!(
+            matches!(r, Response::Error { ref message } if message.contains("rollback incomplete"))
+        );
+        assert!(changed, "the kept rule must be saved");
+        assert_eq!(c.cfg.rules.len(), 1);
+        assert_eq!(c.enforcer.live.len(), 1);
     }
 }
