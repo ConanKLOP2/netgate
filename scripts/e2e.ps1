@@ -106,7 +106,9 @@ try {
     Info ("status: " + (Invoke-Ng @('status')).Out)
 
     # --- the data folder must be restricted to SYSTEM and Administrators ---
-    $acl = (& icacls (Join-Path $dataDir 'netgate') 2>&1 | Out-String)
+    $aclPath = Join-Path $dataDir 'netgate'
+    # Drop the folder path from the output: it contains "Users" (C:\Users\...) and must not match.
+    $acl = (& icacls $aclPath 2>&1 | Out-String).Replace($aclPath, '')
     Check 'data folder is created with an ACL' ($acl -match 'SYSTEM' -and $acl -match 'Administrators') $acl
     Check 'data folder grants nothing to Users/Everyone/Authenticated Users' (-not ($acl -match 'Users|Everyone|Authenticated')) $acl
 

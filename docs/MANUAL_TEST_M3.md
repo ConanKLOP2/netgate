@@ -3,8 +3,9 @@
 Same safety as `MANUAL_TEST_M2.md`: dynamic session, closing the service window removes every filter at once.
 
 Steps 2-4 and the tcp+port and address scopes of step 7 are automated by `scripts/e2e.ps1` (it uses a private copy of curl
-and a local server); only the port range, UDP and IPv6 checks remain manual. **Net events are not generated for 127.0.0.1
-traffic**: to see `netgate events` rows, block an app and connect to the machine's LAN address.
+and a local server); only the port range, UDP and IPv6 checks remain manual. **Net events arrive in batches and can
+be late**: after a blocked attempt wait a few seconds before `netgate events` (drops for 127.0.0.1 and for the LAN
+address both showed up in the E2E runs; see D26).
 
 1. Shell A (elevated): `cargo run -p netgate-service -- run`
 2. Shell B (elevated): `cargo run -p netgate -- status`, then

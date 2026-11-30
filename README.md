@@ -95,8 +95,8 @@ $env:NETGATE_UI_SNAPSHOTS = "$PWD\snaps"; cargo test -p netgate-ui render_tests 
 ```
 
 `e2e.ps1` chỉ chặn một bản sao của curl, chỉ gọi tới 127.0.0.1, dùng thư mục cấu hình riêng và phiên WFP dynamic; báo cáo ở
-`target\e2e\report.txt`. Windows **không báo sự kiện cho lưu lượng loopback**: thử `netgate events` bằng kết nối tới địa chỉ LAN
-của máy. Test giao diện (`render_tests`) vẽ mọi màn hình với dữ liệu giả và kiểm tra không có nút nào tràn ra ngoài (D22).
+`target\e2e\report.txt`. Sự kiện kết nối (`netgate events`) được WFP giao theo lô nên có thể đến trễ một lúc; trong các lần
+chạy E2E, lưu lượng bị chặn tới 127.0.0.1 cũng như tới địa chỉ LAN của máy đều có sự kiện Drop (D26). Test giao diện (`render_tests`) vẽ mọi màn hình với dữ liệu giả và kiểm tra không có nút nào tràn ra ngoài (D22).
 
 ## Dùng thử
 
