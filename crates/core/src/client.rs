@@ -19,7 +19,7 @@ const SQOS_IDENTIFICATION: u32 = 0x0010_0000 | 0x0001_0000;
 #[cfg(windows)]
 fn server_is_trusted(pipe: &std::fs::File) -> Option<bool> {
     use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, HANDLE};
     use windows::Win32::Security::{
         GetTokenInformation, IsWellKnownSid, TokenElevation, TokenUser, WinLocalSystemSid,
         TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
@@ -33,7 +33,14 @@ fn server_is_trusted(pipe: &std::fs::File) -> Option<bool> {
     // SAFETY: `pipe` is a valid open pipe handle for the duration of the call; `pid` is writable.
     unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }.ok()?;
     // SAFETY: plain call; the handle it returns is closed below.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let process = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(p) => p,
+        // The process that created the pipe no longer exists (a fake server can hand its pipe
+        // handle to another process and exit): the pipe is not served by a netgate service.
+        Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Some(false),
+        // Access denied and the like: cannot tell, do not block (`panic` must get through).
+        Err(_) => return None,
+    };
     let mut token = HANDLE::default();
     // SAFETY: `process` is a valid handle; `token` is a writable out pointer.
     let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };

@@ -159,10 +159,32 @@ impl Drop for AppIdBlob {
     }
 }
 
+/// `std::fs::canonicalize` on a helper thread with a time limit: a drive letter mapped to a share
+/// that no longer answers can block it for a minute or more, and the caller holds the service's
+/// controller lock (a stalled `panic` and allow-list revert). The abandoned thread ends on its own
+/// when the call finally returns.
+fn canonicalize_within(
+    path: &str,
+    limit: std::time::Duration,
+) -> Result<std::path::PathBuf, WfpError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owned = path.to_string();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::canonicalize(owned));
+    });
+    match rx.recv_timeout(limit) {
+        Ok(r) => r.map_err(|e| WfpError::Path(e.to_string())),
+        Err(_) => Err(WfpError::Path(format!(
+            "the path did not answer within {} s (an unreachable drive?)",
+            limit.as_secs()
+        ))),
+    }
+}
+
 /// Validate and canonicalise an exe path, then resolve its WFP app id.
 fn prepare_exe(path: &str) -> Result<(String, AppIdBlob), WfpError> {
     let clean = validate_exe_path(path).map_err(|e| WfpError::Path(e.to_string()))?;
-    let canon = std::fs::canonicalize(&clean).map_err(|e| WfpError::Path(e.to_string()))?;
+    let canon = canonicalize_within(&clean, std::time::Duration::from_secs(5))?;
     let canon = canon.to_string_lossy();
     let canon = canon.strip_prefix("\\\\?\\").unwrap_or(&canon);
     if !canon.eq_ignore_ascii_case(&clean) {
@@ -746,5 +768,19 @@ mod tests {
         let (first, after) = removal_order(&all);
         assert_eq!(first, vec![2, 4, 5]);
         assert_eq!(after, vec![1, 3]);
+    }
+
+    #[test]
+    fn canonicalize_within_answers_for_a_real_path_and_reports_a_missing_one() {
+        let ok = canonicalize_within(
+            r"C:\Windows\System32\cmd.exe",
+            std::time::Duration::from_secs(5),
+        );
+        assert!(ok.is_ok(), "{ok:?}");
+        let missing = canonicalize_within(
+            r"C:\definitely\not\here.exe",
+            std::time::Duration::from_secs(5),
+        );
+        assert!(matches!(missing, Err(WfpError::Path(_))));
     }
 }
