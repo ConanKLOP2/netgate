@@ -301,6 +301,7 @@ pub fn run() -> Result<(), String> {
         },
     );
     ctl.events = log;
+    ctl.instance = now();
     for w in ctl.startup(now()) {
         eprintln!("warning: {w}");
     }

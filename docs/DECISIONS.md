@@ -213,3 +213,11 @@ Reverse: revert the PR.
 - Path validation refuses only 8.3-shaped components (`PROGRA~1`, `PROGRA~1.EXE`), not every `~`; real short names are still caught by the canonical-path comparison where the path is resolved.
 - Not done here: UI restart/busy handling (combined with the UI/UX review).
 Reverse: revert the PR.
+
+### D18: UI safety and connection handling (from docs/UI_UX_REVIEW.md)
+- `Response::State` carries `instance` (service start time, `#[serde(default)]`); the worker resets its event cursor and the log when it changes, so a restart between two polls no longer hides the new service's events.
+- A busy service ("service is busy", "closed the connection") is transient: no Disconnected flash, no log wipe. A real disconnect clears mode, rules and the countdown (stale values are never shown as live), shows a wrapped banner with the start instructions, and disables the mode panel, the add form and PANIC.
+- PANIC asks for confirmation (it deletes every rule; the dialog states how many; Enter confirms, Esc cancels). Remove needs a second click within 4 s. Buttons wait while a command is in flight (no duplicate commands) and a "Working..." line shows. Esc closes the allow-list dialog. Enter submits the add form; the form is cleared only when the service accepted the rule. Notices fade after 10 s. Adding an Allow rule in block-list mode warns that it does nothing yet.
+- Not done from the review: log-to-rule action, virtualised tables, colours and contrast, accessibility names, untranslated service messages, countdown clock drift.
+- Verified only by unit tests and a 6 s smoke start; not looked at on screen.
+Reverse: revert the PR.
