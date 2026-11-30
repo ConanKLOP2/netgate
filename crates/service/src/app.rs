@@ -10,9 +10,8 @@ use std::io::{BufReader, Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::windows::io::FromRawHandle;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
@@ -26,10 +25,35 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::IO::CancelIoEx;
 
-/// A client connection gets this long for request, handling and reply together; after that its
-/// pending I/O is cancelled and the pipe is released for the next client (a stuck client must
-/// never block `panic` for everyone else).
-const CLIENT_DEADLINE: Duration = Duration::from_secs(5);
+/// A client has this long to send its request line, and this long to take the reply; after that
+/// its pending I/O is cancelled and the pipe is released for the next client (a stuck client
+/// must never block `panic` for everyone else). Handling the request is never cancelled, so a
+/// slow `import` still gets its reply.
+const READ_DEADLINE: Duration = Duration::from_secs(2);
+const WRITE_DEADLINE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Reading,
+    Handling,
+    Writing,
+}
+
+/// State of the connection being served, shared with its watchdog thread. One mutex guards the
+/// phase AND the cancel call, so a cancel can never land after `finished` (on the next client).
+struct Conn {
+    phase: Phase,
+    since: Instant,
+    finished: bool,
+}
+
+type SharedConn = Arc<Mutex<Conn>>;
+
+fn set_phase(conn: &SharedConn, phase: Phase) {
+    let mut c = conn.lock().unwrap_or_else(|e| e.into_inner());
+    c.phase = phase;
+    c.since = Instant::now();
+}
 
 /// SYSTEM and Administrators only.
 const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
@@ -326,14 +350,26 @@ fn serve(ctl: &Mutex<Controller<WfpEnforcer>>, cfg_path: &std::path::Path) -> Re
         if let Err(e) = unsafe { ConnectNamedPipe(pipe, None) } {
             if e.code() != ERROR_PIPE_CONNECTED.to_hresult() {
                 eprintln!("connect: {e}");
+                // A client that connected and left between two clients (ERROR_NO_DATA) leaves
+                // the pipe in the closing state: without a disconnect every retry fails the same
+                // way and the service would spin without ever serving `panic` again.
+                // SAFETY: valid pipe handle.
+                let _ = unsafe { DisconnectNamedPipe(pipe) };
+                std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
         }
         // SAFETY: the handle is a valid pipe; ManuallyDrop keeps File from closing it.
         let mut file = ManuallyDrop::new(unsafe { File::from_raw_handle(pipe.0) });
-        let finished = Arc::new(AtomicBool::new(false));
-        spawn_watchdog(pipe.0 as usize, Arc::clone(&finished));
-        let reply = match read_line_limited(&mut BufReader::new(&mut *file)) {
+        let conn: SharedConn = Arc::new(Mutex::new(Conn {
+            phase: Phase::Reading,
+            since: Instant::now(),
+            finished: false,
+        }));
+        spawn_watchdog(pipe.0 as usize, Arc::clone(&conn));
+        let read = read_line_limited(&mut BufReader::new(&mut *file));
+        set_phase(&conn, Phase::Handling);
+        let reply = match read {
             Ok(Some(line)) => match serde_json::from_str::<Request>(&line) {
                 Ok(req) => dispatch(ctl, cfg_path, req),
                 Err(e) => Response::Error {
@@ -347,6 +383,7 @@ fn serve(ctl: &Mutex<Controller<WfpEnforcer>>, cfg_path: &std::path::Path) -> Re
                 message: format!("bad request: {e}"),
             },
         };
+        set_phase(&conn, Phase::Writing);
         if let Some(mut json) = encode_reply(&reply) {
             json.push('\n');
             if file.write_all(json.as_bytes()).is_ok() {
@@ -359,7 +396,7 @@ fn serve(ctl: &Mutex<Controller<WfpEnforcer>>, cfg_path: &std::path::Path) -> Re
                 while matches!(file.read(&mut sink), Ok(n) if n > 0) {}
             }
         }
-        finished.store(true, Ordering::SeqCst);
+        conn.lock().unwrap_or_else(|e| e.into_inner()).finished = true;
         // SAFETY: valid pipe handle; disconnect lets the next client connect.
         let _ = unsafe { DisconnectNamedPipe(pipe) };
     }
@@ -377,19 +414,26 @@ fn encode_reply(reply: &Response) -> Option<String> {
     .ok()
 }
 
-/// After [`CLIENT_DEADLINE`] cancels every pending I/O on the pipe (repeatedly, so a call started
-/// after the first cancel is cancelled too) until the connection is finished.
-fn spawn_watchdog(pipe: usize, finished: Arc<AtomicBool>) {
-    std::thread::spawn(move || {
-        let start = std::time::Instant::now();
-        while !finished.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(100));
-            if start.elapsed() >= CLIENT_DEADLINE && !finished.load(Ordering::SeqCst) {
-                // SAFETY: `pipe` is the server pipe handle, which stays open for the life of the
-                // service; CancelIoEx with no overlapped pointer cancels all pending I/O on it and
-                // is harmless when nothing is pending.
-                let _ = unsafe { CancelIoEx(HANDLE(pipe as *mut _), None) };
-            }
+/// Cancels every pending I/O on the pipe (repeatedly, so a call started after the first cancel is
+/// cancelled too) once the current phase is past its deadline, until the connection is finished.
+fn spawn_watchdog(pipe: usize, conn: SharedConn) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let c = conn.lock().unwrap_or_else(|e| e.into_inner());
+        if c.finished {
+            return;
+        }
+        let limit = match c.phase {
+            Phase::Reading => Some(READ_DEADLINE),
+            Phase::Handling => None,
+            Phase::Writing => Some(WRITE_DEADLINE),
+        };
+        if limit.is_some_and(|l| c.since.elapsed() >= l) {
+            // SAFETY: `pipe` is the server pipe handle, which stays open for the life of the
+            // service; CancelIoEx with no overlapped pointer cancels all pending I/O on it and is
+            // harmless when nothing is pending. The lock is held, so `finished` is still false
+            // and the connection (not a later client) is the one being cancelled.
+            let _ = unsafe { CancelIoEx(HANDLE(pipe as *mut _), None) };
         }
     });
 }
