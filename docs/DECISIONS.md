@@ -221,3 +221,8 @@ Reverse: revert the PR.
 - Not done from the review: log-to-rule action, virtualised tables, colours and contrast, accessibility names, untranslated service messages, countdown clock drift.
 - Verified only by unit tests and a 6 s smoke start; not looked at on screen.
 Reverse: revert the PR.
+
+### D19: log rows become rules (UI)
+- Each log row has an Action cell: a Block button (outbound, permanent, same as the new-apps list) or "has a rule" when the exe already has one; rows without a known app have neither. Right-click on the app cell: use in the add-rule form, copy path, allow (outbound). Allow only takes effect in allow-list mode (the add form warns about it; the menu item does not).
+- Not verified on screen; only unit test for `ruled_exes` and a 6 s smoke start.
+Reverse: revert the PR.

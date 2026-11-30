@@ -607,6 +607,11 @@ impl App {
                 ui.label(tr(lang, Key::LogEmpty));
                 return;
             }
+            ui.weak(tr(lang, Key::LogRowHint));
+            ui.add_space(4.0);
+            let idle = self.idle();
+            let ruled = model::ruled_exes(&self.rules);
+            let mut action: Option<LogAction> = None;
             egui::ScrollArea::both()
                 .id_salt("log_scroll")
                 .auto_shrink([false, false])
@@ -621,6 +626,7 @@ impl App {
                                 Key::ColApp,
                                 Key::ColProto,
                                 Key::ColRemote,
+                                Key::ColAction,
                             ] {
                                 ui.strong(tr(lang, h));
                             }
@@ -632,14 +638,65 @@ impl App {
                                     EventKind::Allow => GREEN,
                                 };
                                 ui.colored_label(color, tr(lang, model::kind_key(r.kind)));
-                                ui.label(&r.app);
+                                let known = r.app != "?";
+                                ui.label(&r.app).context_menu(|ui| {
+                                    if !known {
+                                        return;
+                                    }
+                                    if ui.button(tr(lang, Key::LogFillForm)).clicked() {
+                                        action = Some(LogAction::Fill(r.app.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button(tr(lang, Key::LogCopyPath)).clicked() {
+                                        action = Some(LogAction::Copy(r.app.clone()));
+                                        ui.close();
+                                    }
+                                    let allow = egui::Button::new(tr(lang, Key::LogAllowMenu));
+                                    if ui.add_enabled(idle, allow).clicked() {
+                                        action = Some(LogAction::Allow(r.app.clone()));
+                                        ui.close();
+                                    }
+                                });
                                 ui.label(&r.proto);
                                 ui.label(&r.remote);
+                                if !known {
+                                    ui.label("");
+                                } else if ruled.contains(&r.app.to_lowercase()) {
+                                    ui.weak(tr(lang, Key::LogHasRule));
+                                } else {
+                                    let b = egui::Button::new(tr(lang, Key::BlockShort));
+                                    if ui.add_enabled(idle, b).clicked() {
+                                        action = Some(LogAction::Block(r.app.clone()));
+                                    }
+                                }
                                 ui.end_row();
                             }
                         });
                 });
+            if let Some(a) = action {
+                self.apply_log_action(ui.ctx(), a);
+            }
         });
+    }
+
+    /// Turns a log row action into a command or a form fill.
+    fn apply_log_action(&mut self, ctx: &egui::Context, a: LogAction) {
+        let (path, action) = match a {
+            LogAction::Fill(p) => {
+                self.exe = p;
+                return;
+            }
+            LogAction::Copy(p) => {
+                ctx.copy_text(p);
+                return;
+            }
+            LogAction::Block(p) => (p, RuleAction::Block),
+            LogAction::Allow(p) => (p, RuleAction::Allow),
+        };
+        match model::build_rule(&path, Direction::Outbound, action, None, now_secs()) {
+            Ok(rule) => self.send(Cmd::Add(rule)),
+            Err(k) => self.set_notice(Notice::Invalid(k)),
+        }
     }
 
     fn new_apps_list(&mut self, ui: &mut egui::Ui) {
@@ -683,6 +740,14 @@ impl App {
             }
         }
     }
+}
+
+/// Something the user chose on a log row (applied after the table is drawn).
+enum LogAction {
+    Block(String),
+    Allow(String),
+    Fill(String),
+    Copy(String),
 }
 
 /// A framed group with a heading that fills the available width.

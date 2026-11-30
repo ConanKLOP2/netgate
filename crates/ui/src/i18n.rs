@@ -198,6 +198,11 @@ strings! {
     NewAppsHeading => "New apps seen", "Ứng dụng mới";
     NewAppsHint => "The service can only block for now (allow-list mode is not supported), so this lists apps seen in events that have no rule yet; it does not control connections.", "Hiện dịch vụ chỉ có thể chặn (chế độ danh sách cho phép chưa được hỗ trợ), nên danh sách này chỉ liệt kê các ứng dụng đã thấy chưa có luật, không kiểm soát kết nối.";
     NewAppsEmpty => "No apps.", "Không có ứng dụng nào.";
+    LogAllowMenu => "Allow this app (outbound)", "Cho phép ứng dụng này (đi ra)";
+    LogFillForm => "Use in the add-rule form", "Dùng trong form thêm luật";
+    LogCopyPath => "Copy path", "Sao chép đường dẫn";
+    LogHasRule => "has a rule", "đã có luật";
+    LogRowHint => "Right-click the app for more actions", "Bấm chuột phải vào ứng dụng để xem thêm";
     BlockShort => "Block", "Chặn";
     NewAppCounts => "(dropped {0}, allowed {1})", "(chặn {0}, cho qua {1})";
     // Errors
