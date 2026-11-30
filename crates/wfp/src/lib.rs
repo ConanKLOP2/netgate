@@ -590,17 +590,14 @@ impl Engine {
 
     /// All filters that belong to our provider.
     pub fn list_filters(&self) -> Result<Vec<FilterInfo>, WfpError> {
-        let mut pkey = PROVIDER_KEY;
-        let template = FWPM_FILTER_ENUM_TEMPLATE0 {
-            providerKey: &mut pkey,
-            enumType: FWP_FILTER_ENUM_OVERLAPPING,
-            actionMask: 0xFFFF_FFFF,
-            ..Default::default()
-        };
+        // No template: a template with a provider key but no layer key is rejected by the engine
+        // (FWP_E_LAYER_NOT_FOUND, found by the E2E run). Enumerate everything and keep only the
+        // filters whose provider key is OURS, so other providers' filters are never listed, let
+        // alone deleted by `remove_all`.
         let mut eh = HANDLE::default();
-        // SAFETY: `template` and `pkey` outlive the call; `eh` is a valid out pointer.
+        // SAFETY: a null template is allowed (all filters); `eh` is a valid out pointer.
         check("FwpmFilterCreateEnumHandle0", unsafe {
-            FwpmFilterCreateEnumHandle0(self.handle, Some(&template), &mut eh)
+            FwpmFilterCreateEnumHandle0(self.handle, None, &mut eh)
         })?;
         let mut out = Vec::new();
         let mut err = None;
@@ -621,6 +618,11 @@ impl Engine {
             for &f in slice {
                 // SAFETY: each entry pointer is valid until FwpmFreeMemory0 below.
                 let f = unsafe { &*f };
+                // SAFETY: when non-null, `providerKey` points at a GUID owned by this entry.
+                let ours = !f.providerKey.is_null() && unsafe { *f.providerKey } == PROVIDER_KEY;
+                if !ours {
+                    continue;
+                }
                 let name = if f.displayData.name.is_null() {
                     String::new()
                 } else {

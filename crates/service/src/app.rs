@@ -330,7 +330,10 @@ fn serve(ctl: &Mutex<Controller<WfpEnforcer>>, cfg_path: &std::path::Path) -> Re
         if let Ok(mut json) = serde_json::to_string(&reply) {
             json.push('\n');
             let _ = file.write_all(json.as_bytes());
-            let _ = file.flush();
+            // `File::flush` is a no-op. FlushFileBuffers (sync_all) on a pipe waits until the client
+            // has READ the reply; without it DisconnectNamedPipe discards unread data and the client
+            // sees "No process is on the other end of the pipe" (found by the E2E run).
+            let _ = file.sync_all();
         }
         // SAFETY: valid pipe handle; disconnect lets the next client connect.
         let _ = unsafe { DisconnectNamedPipe(pipe) };
