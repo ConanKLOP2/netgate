@@ -10,7 +10,7 @@ pub fn call(req: &Request) -> Result<Response, String> {
     let mut json = serde_json::to_string(req).map_err(|e| e.to_string())?;
     json.push('\n');
     let mut pipe = None;
-    for _ in 0..20 {
+    for _ in 0..40 {
         match OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
             Ok(f) => {
                 pipe = Some(f);

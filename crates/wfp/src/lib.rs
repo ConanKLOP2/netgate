@@ -115,8 +115,8 @@ pub enum Dir {
 pub struct FilterInfo {
     pub id: u64,
     pub name: String,
-    /// Explicit weight of the filter (one of the `WEIGHT_*` constants); `u8::MAX` if it has none.
-    pub weight: u8,
+    /// The filter permits traffic (fixed permits and allow rules); everything else blocks.
+    pub permit: bool,
 }
 
 /// Order for the panic removal: `(first, after)`. `first` holds the block filters (block-all and
@@ -127,7 +127,7 @@ pub fn removal_order(filters: &[FilterInfo]) -> (Vec<u64>, Vec<u64>) {
     let mut first = Vec::new();
     let mut after = Vec::new();
     for f in filters {
-        if f.weight == WEIGHT_ALLOW_RULE || f.weight == WEIGHT_FIXED_PERMIT {
+        if f.permit {
             after.push(f.id);
         } else {
             first.push(f.id);
@@ -648,16 +648,13 @@ impl Engine {
                     // SAFETY: WFP stores a NUL terminated wide string.
                     unsafe { f.displayData.name.to_string() }.unwrap_or_default()
                 };
-                let weight = if f.weight.r#type == FWP_UINT8 {
-                    // SAFETY: the union member matches the type tag checked just above.
-                    unsafe { f.weight.Anonymous.uint8 }
-                } else {
-                    u8::MAX
-                };
+                // The action type is what decides traffic and is always reported back; the
+                // weight is not relied on here.
+                let permit = f.action.r#type == FWP_ACTION_PERMIT;
                 out.push(FilterInfo {
                     id: f.filterId,
                     name,
-                    weight,
+                    permit,
                 });
             }
             // SAFETY: `entries` was allocated by WFP and is freed once, after the last use.
@@ -689,10 +686,8 @@ impl Engine {
         // because an unrelated delete failed is the worst outcome, so every one gets its chance.
         let mut first_err = None;
         for id in &first {
-            // SAFETY: plain call on a valid handle with an id we just enumerated.
-            match check("FwpmFilterDeleteById0", unsafe {
-                FwpmFilterDeleteById0(self.handle, *id)
-            }) {
+            // A filter that vanished since the enumeration counts as removed.
+            match self.remove_filter_if_exists(*id) {
                 Ok(()) => removed += 1,
                 Err(e) => {
                     first_err.get_or_insert(e);
@@ -706,10 +701,8 @@ impl Engine {
         }
         let mut first_err = None;
         for id in &after {
-            // SAFETY: as above.
-            match check("FwpmFilterDeleteById0", unsafe {
-                FwpmFilterDeleteById0(self.handle, *id)
-            }) {
+            // A filter that vanished since the enumeration counts as removed.
+            match self.remove_filter_if_exists(*id) {
                 Ok(()) => removed += 1,
                 Err(e) => {
                     first_err.get_or_insert(e);
@@ -733,22 +726,22 @@ impl Engine {
 mod tests {
     use super::*;
 
-    fn f(id: u64, weight: u8) -> FilterInfo {
+    fn f(id: u64, permit: bool) -> FilterInfo {
         FilterInfo {
             id,
             name: String::new(),
-            weight,
+            permit,
         }
     }
 
     #[test]
     fn panic_removes_blocks_before_permits() {
         let all = [
-            f(1, WEIGHT_FIXED_PERMIT),
-            f(2, WEIGHT_BLOCK_ALL),
-            f(3, WEIGHT_ALLOW_RULE),
-            f(4, WEIGHT_BLOCK_RULE),
-            f(5, u8::MAX),
+            f(1, true),
+            f(2, false),
+            f(3, true),
+            f(4, false),
+            f(5, false),
         ];
         let (first, after) = removal_order(&all);
         assert_eq!(first, vec![2, 4, 5]);

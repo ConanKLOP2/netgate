@@ -190,3 +190,12 @@ Reverse: revert the PR.
 - `enter_allow_list` refuses when leftover permits or allow-rule filters of an earlier session could not be deleted, instead of installing block-all under them.
 - Not verified on real WFP (delete failures cannot be provoked in the E2E).
 Reverse: revert the PR.
+
+### D15: fixes from the second review round (subagent, Claude)
+- Pipe server: a failed `ConnectNamedPipe` now disconnects and sleeps 50 ms (an ERROR_NO_DATA pipe no longer makes the service spin and never serve `panic` again).
+- Deadlines are per phase: 2 s to receive the request line, 5 s to take the reply; handling a request is never cancelled (a slow `import` still gets its reply). One mutex guards the phase and the `CancelIoEx` call, so a cancel can never reach the next client.
+- Client retries a busy pipe for ~10 s (was ~5 s), longer than a stuck client can hold it, so `panic` does not fail with "service is busy".
+- `panic` ordering classifies filters by action type (permit or not) instead of the weight echoed by the engine, and a filter that vanished since the enumeration counts as removed.
+- Not done, left for the user to decide: restrictive ACL on the config directory, request limit vs import limit (64 KiB vs 5000 rules), `deny_unknown_fields` on rules, UI restart/busy handling, `events` returning the oldest 500, corrupt-config startup, `~` in path components.
+- Not verified on a real service.
+Reverse: revert the PR.
