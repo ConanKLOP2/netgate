@@ -90,4 +90,4 @@ Quyết định: [docs/DECISIONS.md](docs/DECISIONS.md). Quy tắc làm việc: 
 
 ## Giấy phép
 
-MIT, xem [LICENSE](LICENSE). Các công cụ tham khảo (simplewall, Portmaster, OpenSnitch, TinyWall, Fort Firewall) chỉ lấy ý tưởng, không sao chép mã.
+Bảo lưu mọi quyền (All Rights Reserved), xem [LICENSE](LICENSE). Các công cụ tham khảo (simplewall, Portmaster, OpenSnitch, TinyWall, Fort Firewall) chỉ lấy ý tưởng, không sao chép mã.
