@@ -279,10 +279,21 @@ pub fn parse_minutes(text: &str) -> Result<Option<u64>, Key> {
     }
 }
 
-/// Builds the block rule the service accepts today (exe, no scope).
+/// Builds a block rule (exe, no scope).
 pub fn block_rule(
     exe: &str,
     direction: Direction,
+    minutes: Option<u64>,
+    now: u64,
+) -> Result<Rule, Key> {
+    build_rule(exe, direction, RuleAction::Block, minutes, now)
+}
+
+/// Builds a rule the service accepts (exe, no scope). Allow rules only take effect in allow-list mode.
+pub fn build_rule(
+    exe: &str,
+    direction: Direction,
+    action: RuleAction,
     minutes: Option<u64>,
     now: u64,
 ) -> Result<Rule, Key> {
@@ -298,10 +309,15 @@ pub fn block_rule(
         id: 0,
         app: AppId::Exe(exe.to_string()),
         direction,
-        action: RuleAction::Block,
+        action,
         scope: Scope::default(),
         expires_at,
     })
+}
+
+/// Seconds left until `deadline` (a local unix time); 0 once passed.
+pub fn secs_left(deadline: u64, now: u64) -> u64 {
+    deadline.saturating_sub(now)
 }
 
 #[cfg(test)]
@@ -472,6 +488,19 @@ mod tests {
             block_rule("C:\\a.exe", Direction::Both, Some(u64::MAX), 100),
             Err(Key::ErrMinutesTooLarge)
         );
+    }
+
+    #[test]
+    fn allow_rules_and_countdown() {
+        let r = build_rule(r"C:\a.exe", Direction::Outbound, RuleAction::Allow, None, 0).unwrap();
+        assert_eq!(r.action, RuleAction::Allow);
+        assert_eq!(
+            build_rule(" ", Direction::Both, RuleAction::Allow, None, 0),
+            Err(Key::ErrExeEmpty)
+        );
+        assert_eq!(secs_left(100, 40), 60);
+        assert_eq!(secs_left(100, 100), 0);
+        assert_eq!(secs_left(100, 500), 0);
     }
 
     #[test]

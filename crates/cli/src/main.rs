@@ -330,7 +330,7 @@ fn main() {
     };
     match call(&req) {
         Ok(Response::Ok { message }) => println!("{message}"),
-        Ok(Response::State { mode, rules }) => {
+        Ok(Response::State { mode, rules, .. }) => {
             println!("mode: {mode:?}");
             for r in rules {
                 println!("{}", rule_line(&r, mode));

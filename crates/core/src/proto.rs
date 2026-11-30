@@ -50,10 +50,22 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Response {
-    Ok { message: String },
-    State { mode: Mode, rules: Vec<Rule> },
-    Events { events: Vec<LoggedEvent> },
-    Error { message: String },
+    Ok {
+        message: String,
+    },
+    State {
+        mode: Mode,
+        rules: Vec<Rule>,
+        /// Seconds left to confirm allow-list mode (0 = deadline passed, reverting); `None` = nothing pending.
+        #[serde(default)]
+        pending_secs: Option<u64>,
+    },
+    Events {
+        events: Vec<LoggedEvent>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 impl Response {
@@ -461,6 +473,7 @@ impl<E: Enforcer> Controller<E> {
             Request::List => Response::State {
                 mode: self.cfg.mode,
                 rules: self.cfg.rules.clone(),
+                pending_secs: self.pending_secs_left(now),
             },
             Request::Add { rule } => match self.add_rule(rule) {
                 Ok(id) => {
