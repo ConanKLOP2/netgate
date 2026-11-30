@@ -164,3 +164,9 @@ Reverse: revert the PR.
 - `netgate add` refuses `--allow` together with `--block`.
 - Known and accepted: fixed permits (weight 4) sit above user block rules (weight 3), so a block rule cannot stop that app's loopback, DNS (port 53) or ICMPv6 while allow-list is on; the ICMPv6 permit has no ICMP-type condition (broader than neighbour discovery alone). Narrowing it needs a real-machine test of which ICMPv6 types the ALE layers see.
 - Round 2 of the review (all fixed): `allow_rules(now)` never grants an expired rule that is only kept because its filter delete failed; import duplicate detection ignores such dying rules; `status` and a repeated enable say "reverting" instead of pointing at `netgate confirm` once the deadline has passed; the service appends (never overwrites) filter ids of an allow rule and retries leftover allow-rule filters on the next enter.
+
+### D12: UI for allow-list mode
+- `Response::State` gained `pending_secs: Option<u64>` (`#[serde(default)]`, so old clients still parse it); the UI counts down locally between 3 s polls, the service stays the authority.
+- UI: Mode panel (enter via warning dialog with an "I understand" checkbox, then a Keep button with countdown; leave button), rule form can add Allow rules, service messages for enter/confirm are translated.
+- Not verified: the UI against a real service in allow-list mode (needs the E2E/manual run), visual layout.
+Reverse: revert the PR.

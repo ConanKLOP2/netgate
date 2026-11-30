@@ -9,7 +9,7 @@ mod worker;
 use eframe::egui;
 use i18n::{tr, tr_fmt, Key, Lang, LangSetting};
 use model::{LogBuffer, Notice, SeenApps};
-use netgate_core::{Direction, EventKind, Mode, Rule};
+use netgate_core::{Direction, EventKind, Mode, Rule, RuleAction};
 use settings::Settings;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -78,6 +78,14 @@ struct App {
     exe: String,
     direction: Direction,
     minutes: String,
+    /// Action of the rule being added.
+    action: RuleAction,
+    /// Local unix time at which the pending allow-list confirmation runs out.
+    pending_deadline: Option<u64>,
+    /// The "enable allow-list" warning dialog is open.
+    confirm_open: bool,
+    /// The user ticked "I understand" in that dialog.
+    confirm_understood: bool,
     /// Last result of a user command.
     notice: Option<Notice>,
     setting: LangSetting,
@@ -110,6 +118,10 @@ impl App {
             exe: String::new(),
             direction: Direction::Outbound,
             minutes: String::new(),
+            action: RuleAction::Block,
+            pending_deadline: None,
+            confirm_open: false,
+            confirm_understood: false,
             notice: None,
             setting,
             system_lang,
@@ -141,9 +153,15 @@ impl App {
             match m {
                 Msg::Link(Ok(())) => self.link = Link::Up,
                 Msg::Link(Err(e)) => self.link = Link::Down(e),
-                Msg::State { mode, rules } => {
+                Msg::State {
+                    mode,
+                    rules,
+                    pending_secs,
+                } => {
                     self.mode = Some(mode);
                     self.rules = rules;
+                    // Count down locally between polls; the service stays the authority.
+                    self.pending_deadline = pending_secs.map(|s| now_secs().saturating_add(s));
                 }
                 Msg::Events(events) => {
                     let offset = local_utc_offset_secs();
@@ -259,6 +277,13 @@ impl App {
             }
         });
         ui.add_space(6.0);
+        ui.label(egui::RichText::new(self.t(Key::ActionLabel)).strong());
+        ui.horizontal(|ui| {
+            for a in [RuleAction::Block, RuleAction::Allow] {
+                ui.selectable_value(&mut self.action, a, model::action_label(a, self.lang));
+            }
+        });
+        ui.add_space(6.0);
         ui.label(egui::RichText::new(self.t(Key::MinutesLabel)).strong());
         ui.add(
             egui::TextEdit::singleline(&mut self.minutes)
@@ -266,11 +291,15 @@ impl App {
                 .hint_text(tr(lang, Key::MinutesHint)),
         );
         ui.add_space(10.0);
-        let button = egui::Button::new(self.t(Key::BlockButton))
-            .min_size(egui::vec2(ui.available_width(), 34.0));
+        let label = match self.action {
+            RuleAction::Block => Key::BlockButton,
+            RuleAction::Allow => Key::AllowButton,
+        };
+        let button =
+            egui::Button::new(self.t(label)).min_size(egui::vec2(ui.available_width(), 34.0));
         if ui.add(button).clicked() {
             let rule = model::parse_minutes(&self.minutes)
-                .and_then(|m| model::block_rule(&self.exe, self.direction, m, now));
+                .and_then(|m| model::build_rule(&self.exe, self.direction, self.action, m, now));
             match rule {
                 Ok(rule) => {
                     self.send(Cmd::Add(rule));
@@ -282,6 +311,95 @@ impl App {
         }
         ui.add_space(4.0);
         ui.label(egui::RichText::new(self.t(Key::AddNote)).small().weak());
+    }
+
+    fn mode_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(mode) = self.mode else {
+            ui.weak(self.t(Key::StatusConnecting));
+            return;
+        };
+        let now = now_secs();
+        let pending = self.pending_deadline.map(|d| model::secs_left(d, now));
+        match mode {
+            Mode::BlockList => {
+                ui.label(self.t(Key::ModeBlockHelp));
+                ui.add_space(6.0);
+                if ui.button(self.t(Key::EnterAllowList)).clicked() {
+                    self.confirm_open = true;
+                    self.confirm_understood = false;
+                }
+            }
+            Mode::AllowList => {
+                ui.label(self.t(Key::ModeAllowHelp));
+                ui.add_space(6.0);
+                match pending {
+                    Some(0) => {
+                        ui.colored_label(RED, self.t(Key::RevertingBanner));
+                    }
+                    Some(left) => {
+                        ui.colored_label(
+                            RED,
+                            tr_fmt(self.lang, Key::PendingBanner, &[&left.to_string()]),
+                        );
+                        let keep = egui::Button::new(self.t(Key::KeepButton))
+                            .fill(GREEN)
+                            .min_size(egui::vec2(ui.available_width(), 34.0));
+                        if ui.add(keep).clicked() {
+                            self.send(Cmd::Confirm);
+                        }
+                    }
+                    None => {}
+                }
+                ui.add_space(6.0);
+                if ui.button(self.t(Key::LeaveAllowList)).clicked() {
+                    self.send(Cmd::SetMode {
+                        mode: Mode::BlockList,
+                        confirm: false,
+                    });
+                }
+            }
+        }
+    }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        if !self.confirm_open {
+            return;
+        }
+        let mut open = true;
+        let mut enable = false;
+        let mut cancel = false;
+        egui::Window::new(self.t(Key::ConfirmTitle))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.colored_label(RED, self.t(Key::ConfirmWarning));
+                ui.add_space(8.0);
+                let understand = tr(self.lang, Key::ConfirmUnderstand);
+                ui.checkbox(&mut self.confirm_understood, understand);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let ok = egui::Button::new(self.t(Key::ConfirmEnable)).fill(RED);
+                    if ui.add_enabled(self.confirm_understood, ok).clicked() {
+                        enable = true;
+                    }
+                    if ui.button(self.t(Key::Cancel)).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if enable {
+            self.send(Cmd::SetMode {
+                mode: Mode::AllowList,
+                confirm: true,
+            });
+        }
+        if enable || cancel || !open {
+            self.confirm_open = false;
+            self.confirm_understood = false;
+        }
     }
 
     fn rules_tab(&mut self, ui: &mut egui::Ui) {
@@ -443,9 +561,17 @@ fn section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain();
-        // Keep the remaining-minutes text fresh even without worker messages.
+        // Keep the remaining-minutes text fresh even without worker messages; tick every second
+        // while the allow-list confirmation countdown is shown.
+        let every = if self.pending_deadline.is_some() {
+            1
+        } else {
+            5
+        };
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs(5));
+            .request_repaint_after(std::time::Duration::from_secs(every));
+        let ctx = ui.ctx().clone();
+        self.confirm_dialog(&ctx);
 
         let margin = egui::Margin::symmetric(14, 10);
         egui::Panel::top("top")
@@ -463,6 +589,8 @@ impl eframe::App for App {
                     .id_salt("left_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        section(ui, self.t(Key::ModeHeading), |ui| self.mode_panel(ui));
+                        ui.add_space(10.0);
                         section(ui, self.t(Key::AddHeading), |ui| self.add_rule_form(ui));
                         ui.add_space(10.0);
                         section(ui, self.t(Key::NewAppsHeading), |ui| self.new_apps_list(ui));

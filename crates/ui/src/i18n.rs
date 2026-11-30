@@ -148,14 +148,30 @@ strings! {
     RemExpired => "expired", "đã hết hạn";
     RemMinutes => "{0} min left", "còn {0} phút";
     // Add-rule form
-    AddHeading => "Add a block rule", "Thêm luật chặn";
+    AddHeading => "Add a rule", "Thêm luật";
+    ActionLabel => "Action", "Hành động";
     ExeLabel => "Program (.exe)", "Chương trình (.exe)";
     ExeHint => r"C:\Program Files\App\app.exe", r"C:\Program Files\App\app.exe";
     DirectionLabel => "Direction", "Hướng";
     MinutesLabel => "Minutes", "Số phút";
     MinutesHint => "empty = permanent", "để trống = vĩnh viễn";
     BlockButton => "Block this app", "Chặn ứng dụng này";
-    AddNote => "The service currently supports block rules only and reports an error if it refuses a request.", "Hiện dịch vụ chỉ hỗ trợ luật chặn; dịch vụ sẽ báo lỗi nếu từ chối một yêu cầu.";
+    AllowButton => "Allow this app", "Cho phép ứng dụng này";
+    AddNote => "Allow rules only take effect in allow-list mode.", "Luật cho phép chỉ có hiệu lực ở chế độ allow-list.";
+    // Mode panel
+    ModeHeading => "Mode", "Chế độ";
+    ModeBlockHelp => "Everything is allowed except apps with a block rule.", "Mọi thứ được phép, trừ các ứng dụng có luật chặn.";
+    ModeAllowHelp => "Everything is blocked except loopback, DHCP, DNS, ICMPv6 and apps with an allow rule.", "Mọi thứ bị chặn, trừ loopback, DHCP, DNS, ICMPv6 và ứng dụng có luật cho phép.";
+    EnterAllowList => "Enter allow-list mode...", "Vào chế độ allow-list...";
+    LeaveAllowList => "Back to block-list mode", "Quay lại chế độ block-list";
+    ConfirmTitle => "Enable allow-list mode?", "Bật chế độ allow-list?";
+    ConfirmWarning => "This blocks ALL network traffic except loopback, DHCP, DNS, ICMPv6 and apps with an allow rule. It can cut this PC off the network, including remote sessions. If you do not confirm within 60 seconds it reverts by itself. PANIC always restores the network.", "Chế độ này chặn TOÀN BỘ lưu lượng mạng, trừ loopback, DHCP, DNS, ICMPv6 và ứng dụng có luật cho phép. Máy có thể mất mạng, kể cả phiên điều khiển từ xa. Nếu không xác nhận trong 60 giây, chế độ tự quay lại. Nút PANIC luôn khôi phục mạng.";
+    ConfirmUnderstand => "I understand, this PC may lose network access", "Tôi hiểu, máy có thể mất kết nối mạng";
+    ConfirmEnable => "Enable", "Bật";
+    Cancel => "Cancel", "Hủy";
+    PendingBanner => "Allow-list mode is on. Keep it? Reverts to block-list in {0} s.", "Chế độ allow-list đang bật. Giữ lại? Tự quay về block-list sau {0} giây.";
+    KeepButton => "Keep allow-list mode", "Giữ chế độ allow-list";
+    RevertingBanner => "Reverting to block-list mode...", "Đang quay về chế độ block-list...";
     // Log
     LogHeading => "Connection log", "Nhật ký kết nối";
     FilterLabel => "Filter", "Lọc";
@@ -192,6 +208,8 @@ strings! {
     ErrOnlyExe => "Only .exe rules are enforced for now", "Hiện chỉ áp dụng luật theo file .exe";
     ErrScopes => "Protocol, port and address scopes are not enforced yet", "Phạm vi theo giao thức, cổng, địa chỉ chưa được áp dụng";
     ErrAllowListMode => "Allow-list mode is not supported yet", "Chế độ allow-list chưa được hỗ trợ";
+    MsgAllowOn => "Allow-list mode is on. Confirm within 60 s or it reverts.", "Đã bật allow-list. Hãy xác nhận trong 60 giây, nếu không sẽ tự quay lại.";
+    MsgAllowKept => "Allow-list mode confirmed and kept", "Đã xác nhận và giữ chế độ allow-list";
     ErrCouldNotApply => "Could not apply", "Không áp dụng được";
     ErrUnexpectedReply => "Unexpected reply from the service.", "Phản hồi không mong đợi từ dịch vụ.";
 }
@@ -228,6 +246,12 @@ pub fn localize_service(lang: Lang, raw: &str) -> Option<String> {
         let n = digits(r.strip_prefix(pre)?.strip_suffix(post)?)?;
         Some(tr_fmt(lang, key, &[n]))
     };
+    if r.starts_with("allow-list mode ON.") {
+        return Some(tr(lang, Key::MsgAllowOn).to_string());
+    }
+    if r == "allow-list mode confirmed and kept" {
+        return Some(tr(lang, Key::MsgAllowKept).to_string());
+    }
     numbered("rule ", " added", Key::MsgRuleAdded)
         .or_else(|| numbered("rule ", " removed", Key::MsgRuleRemoved))
         .or_else(|| {

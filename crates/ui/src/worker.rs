@@ -14,6 +14,12 @@ pub enum Cmd {
     Panic,
     Add(Rule),
     Remove(u64),
+    SetMode {
+        mode: Mode,
+        confirm: bool,
+    },
+    /// Keep allow-list mode (stops the service's revert timer).
+    Confirm,
 }
 
 /// What the worker reports back.
@@ -23,6 +29,8 @@ pub enum Msg {
     State {
         mode: Mode,
         rules: Vec<Rule>,
+        /// Seconds left to confirm allow-list mode (see `Response::State`).
+        pending_secs: Option<u64>,
     },
     Events(Vec<LoggedEvent>),
     /// The service restarted or we reconnected: sequence numbers start over, drop the old log.
@@ -64,6 +72,8 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
                     Cmd::Panic => Request::Panic,
                     Cmd::Add(rule) => Request::Add { rule },
                     Cmd::Remove(id) => Request::Remove { id },
+                    Cmd::SetMode { mode, confirm } => Request::SetMode { mode, confirm },
+                    Cmd::Confirm => Request::ConfirmMode,
                 };
                 let res = match call(&req) {
                     Ok(Response::Ok { message }) => Ok(message),
@@ -84,7 +94,11 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
         if now >= next_list {
             next_list = now + LIST_EVERY;
             match call(&Request::List) {
-                Ok(Response::State { mode, rules }) => {
+                Ok(Response::State {
+                    mode,
+                    rules,
+                    pending_secs,
+                }) => {
                     if !connected {
                         connected = true;
                         last_seq = 0;
@@ -92,7 +106,13 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
                             return;
                         }
                     }
-                    if !send(Msg::Link(Ok(()))) || !send(Msg::State { mode, rules }) {
+                    if !send(Msg::Link(Ok(())))
+                        || !send(Msg::State {
+                            mode,
+                            rules,
+                            pending_secs,
+                        })
+                    {
                         return;
                     }
                 }
