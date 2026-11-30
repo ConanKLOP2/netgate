@@ -233,3 +233,10 @@ Reverse: revert the PR.
 - Colours: text colours depend on the theme (`red(ui)`, `green(ui)`), filled buttons use darker fills with white text.
 - Not verified on screen (needs a running service for filled tables); unit tests and a 6 s smoke start only.
 Reverse: revert the PR.
+
+### D21: fixes found by running the real UI against a real service
+- A release build of `netgate-ui` opened a console window next to the UI (missing `windows_subsystem = "windows"`); it is now a GUI program in release builds (debug builds keep the console for logs).
+- Table cells are left-aligned with fixed widths (`sized`) and narrower columns: with the 380 px left panel the log table was wider than the central panel and the Action column ("has a rule") was cut off.
+- Observed in the real run (elevated service, private config, one private curl copy, dynamic WFP session): connected state, rules table with truncated long paths, log rows with real drop events (also other apps' drops, shown as `?`), the right-click menu, the PANIC dialog ("DELETES all 3 rule(s)"), the disconnected banner with locked controls. Net events are NOT reported for loopback (127.0.0.1) traffic but are for the machine's LAN address, which explains the empty `events` in the first E2E.
+- Not verified on screen: the log table after the layout fix, the allow-list dialog and countdown. UI automation limit: posted window messages (PostMessage) are accepted by a non-elevated egui window but were ignored by the elevated one, and real input would take over the user's mouse, so the clicking part of the run was not repeated.
+Reverse: revert the PR.
