@@ -205,3 +205,11 @@ Reverse: revert the PR.
 - `Rule` and `Scope` use `deny_unknown_fields`: a typo such as `scop` or `remote_prt` is now an error instead of a silently wider rule (applies to the pipe, import files and `config.json`). `Config` itself stays lenient: a misspelt `allow_list_at_start` falls back to the safe default, and failing to start would leave the machine unprotected.
 - E2E checks the folder ACL with `icacls`. Not verified: an attacker-pre-created folder (refusal path) and a non-elevated run.
 Reverse: revert the PR.
+
+### D17: leftovers of the second review
+- Requests may be up to `MAX_REQUEST` (4 MiB, the service reads with it) so an import of the maximum 5000 rules passes the pipe; `MAX_LINE` (64 KiB) remains only for `read_line_limited`. The CLI import check uses `MAX_REQUEST`.
+- `events` without a cursor (`after == 0`) returns the NEWEST 500 events, later calls page forward.
+- A config that cannot be loaded is renamed to `config.json.bad` and the service starts with the default config and a warning (running unprotected is worse than losing the rules). Rules that were stored but not enforced at start are reported by `status` ("WARNING: N stored rule(s) were NOT enforced").
+- Path validation refuses only 8.3-shaped components (`PROGRA~1`, `PROGRA~1.EXE`), not every `~`; real short names are still caught by the canonical-path comparison where the path is resolved.
+- Not done here: UI restart/busy handling (combined with the UI/UX review).
+Reverse: revert the PR.

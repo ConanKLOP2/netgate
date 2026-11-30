@@ -1,5 +1,5 @@
 use netgate_core::proto::{
-    read_line_limited, Controller, Enforcer, Request, Response, MAX_REPLY, PIPE_NAME,
+    read_line_max, Controller, Enforcer, Request, Response, MAX_REPLY, MAX_REQUEST, PIPE_NAME,
 };
 use netgate_core::{Config, Direction, EventLog, Rule};
 use netgate_wfp::events::Subscription;
@@ -255,7 +255,25 @@ fn config_path() -> Result<PathBuf, String> {
 
 pub fn run() -> Result<(), String> {
     let path = config_path()?;
-    let cfg = Config::load(&path).map_err(|e| e.to_string())?;
+    // A config that cannot be read (corrupt, hand-edited wrongly, newer version) must not keep
+    // the service down: the machine would run unprotected. The bad file is kept as `.bad` and the
+    // service starts with the safe default (block-list, no rules).
+    let cfg = match Config::load(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            let bad = path.with_extension("json.bad");
+            let kept = std::fs::rename(&path, &bad).is_ok();
+            eprintln!(
+                "WARNING: config could not be loaded ({e}); starting with the default config{}",
+                if kept {
+                    format!(", the old file was kept as {}", bad.display())
+                } else {
+                    " (the old file could not be moved aside)".to_string()
+                }
+            );
+            Config::default()
+        }
+    };
     let engine = Engine::open_dynamic().map_err(|e| e.to_string())?;
     engine.ensure_provider().map_err(|e| e.to_string())?;
     let log = Arc::new(Mutex::new(EventLog::default()));
@@ -371,7 +389,7 @@ fn serve(ctl: &Mutex<Controller<WfpEnforcer>>, cfg_path: &std::path::Path) -> Re
             finished: false,
         }));
         spawn_watchdog(pipe.0 as usize, Arc::clone(&conn));
-        let read = read_line_limited(&mut BufReader::new(&mut *file));
+        let read = read_line_max(&mut BufReader::new(&mut *file), MAX_REQUEST);
         set_phase(&conn, Phase::Handling);
         let reply = match read {
             Ok(Some(line)) => match serde_json::from_str::<Request>(&line) {

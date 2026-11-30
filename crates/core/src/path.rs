@@ -77,7 +77,7 @@ pub fn validate_exe_path(input: &str) -> Result<String, PathError> {
         match comp {
             "" => return Err(PathError::NotAbsoluteDrivePath),
             "." | ".." => return Err(PathError::ParentComponent),
-            c if c.contains('~') => return Err(PathError::ShortName),
+            c if is_short_name(c) => return Err(PathError::ShortName),
             c if c.ends_with('.') || c.ends_with(' ') => {
                 return Err(PathError::ForbiddenChar(c.chars().last().unwrap_or(' ')))
             }
@@ -93,6 +93,22 @@ pub fn validate_exe_path(input: &str) -> Result<String, PathError> {
     out.push_str(":\\");
     out.push_str(&parts.join("\\"));
     Ok(out)
+}
+
+/// True for an 8.3 short name such as `PROGRA~1` or `PROGRA~1.EXE`: 1 to 6 base characters, `~`,
+/// digits, then an optional extension of at most 3 characters. A folder that merely contains a
+/// `~` (`App~Name`) is a legitimate long name. Real short names that sneak past this shape are
+/// still caught by the canonical-path comparison done where the path is resolved.
+fn is_short_name(c: &str) -> bool {
+    let Some(i) = c.find('~') else {
+        return false;
+    };
+    let (base, rest) = (&c[..i], &c[i + 1..]);
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    let ext = &rest[digits..];
+    (1..=6).contains(&base.chars().count())
+        && digits > 0
+        && (ext.is_empty() || (ext.starts_with('.') && ext.len() <= 4 && !ext[1..].contains('.')))
 }
 
 #[cfg(test)]
@@ -127,6 +143,22 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(validate_exe_path(input), Err(want), "{input}");
         }
+    }
+
+    #[test]
+    fn only_short_name_shapes_are_refused() {
+        assert!(is_short_name("PROGRA~1"));
+        assert!(is_short_name("PROGRA~1.EXE"));
+        assert!(is_short_name("A~12"));
+        assert!(!is_short_name("App~Name"));
+        assert!(!is_short_name("my~tool"));
+        assert!(!is_short_name("tilde~"));
+        assert!(!is_short_name("LONGERNAME~1"));
+        assert!(!is_short_name("plain"));
+        assert_eq!(
+            validate_exe_path("C:\\Apps\\App~Name\\a.exe").as_deref(),
+            Ok("C:\\Apps\\App~Name\\a.exe")
+        );
     }
 
     #[test]

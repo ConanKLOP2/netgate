@@ -9,7 +9,7 @@
 //! netgate import <file>              (all or nothing, duplicates skipped)
 
 use netgate_core::client::call;
-use netgate_core::proto::{Request, Response, MAX_LINE};
+use netgate_core::proto::{Request, Response, MAX_REQUEST};
 use netgate_core::transfer::{export_rules, import_rules, MAX_BYTES};
 use netgate_core::{AppId, Config, Direction, Mode, Protocol, Rule, RuleAction, Scope};
 use std::io::Read;
@@ -304,9 +304,9 @@ fn import(args: &[String]) -> Request {
     let rules = import_rules(&text, now_secs()).unwrap_or_else(|e| die(e));
     let req = Request::Import { rules };
     match serde_json::to_string(&req) {
-        Ok(j) if j.len() < MAX_LINE => req,
+        Ok(j) if j.len() < MAX_REQUEST => req,
         Ok(_) => die(format!(
-            "too many rules for one request (the pipe accepts at most {MAX_LINE} bytes); split the file"
+            "too many rules for one request (the pipe accepts at most {MAX_REQUEST} bytes); split the file"
         )),
         Err(e) => die(e),
     }
