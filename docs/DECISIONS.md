@@ -268,3 +268,7 @@ Reverse: revert the PR.
 - Import: a rule is a duplicate only if an existing one lasts at least as long (a permanent rule imported next to a temporary one of the same app is kept).
 - Not done: names for the Remove/Block buttons per row, a warning when the window is closed during the countdown, the layout shift of the notice line, a stale allow rule making `enter_allow_list` fail (fails safe and says so), partly failed `panic` leaving rules listed.
 Reverse: revert the PR.
+
+### D25: install-test.ps1 helper name
+- The first real run of `scripts/install-test.ps1` failed because its report helper was called `R`, an alias of `Invoke-History` in PowerShell (aliases win over functions). Renamed to `Rep`. Lesson: never name script helpers with 1-2 letters (`R`, `L`, `Lp` hit aliases or look like them).
+Reverse: revert the PR.

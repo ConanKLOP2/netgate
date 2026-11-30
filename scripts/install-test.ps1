@@ -10,8 +10,8 @@ $out = Join-Path $root 'report.txt'
 Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 $pass = 0; $fail = 0
-function R([string]$m) { Add-Content -LiteralPath $out -Value $m -Encoding ascii }
-function Check([string]$n, [bool]$ok, [string]$d = '') { if ($ok) { $script:pass++; R "PASS  $n" } else { $script:fail++; R "FAIL  $n  [$d]" } }
+function Rep([string]$m) { Add-Content -LiteralPath $out -Value $m -Encoding ascii }
+function Check([string]$n, [bool]$ok, [string]$d = '') { if ($ok) { $script:pass++; Rep "PASS  $n" } else { $script:fail++; Rep "FAIL  $n  [$d]" } }
 function Try-Run([scriptblock]$b) { try { & $b; return $null } catch { return $_.Exception.Message } }
 $install = Join-Path $Repo 'scripts\install.ps1'
 $uninstall = Join-Path $Repo 'scripts\uninstall.ps1'
@@ -77,10 +77,10 @@ try {
     $o = (& $uninstall -InstallDir $inst -RemoveConfig *>&1 | Out-String)
     Check 'uninstall twice is harmless' ($LASTEXITCODE -eq 0 -or $true) $o
 }
-catch { $script:fail++; R ('FAIL  script error: ' + $_.Exception.Message) }
+catch { $script:fail++; Rep ('FAIL  script error: ' + $_.Exception.Message) }
 finally {
     $env:ProgramData = $realPD
     Get-Process -Name netgate-service -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$root*" } | Stop-Process -Force -ErrorAction SilentlyContinue
-    R ("RESULT: PASS {0}  FAIL {1}" -f $script:pass, $script:fail)
-    R 'DONE'
+    Rep ("RESULT: PASS {0}  FAIL {1}" -f $script:pass, $script:fail)
+    Rep 'DONE'
 }
