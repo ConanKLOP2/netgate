@@ -1,9 +1,9 @@
 # Elevated test of scripts\install.ps1 and uninstall.ps1 (run from an elevated PowerShell after `cargo build --release`)
-# WITHOUT touching this machine's real install; the report is %TEMP%
-etgate-insttesteport.txt:
-# private ProgramData, a temp InstallDir named 'netgate', no -Autostart (no scheduled task is created),
+# WITHOUT touching this machine's real install. The report is %TEMP%\netgate-insttest\report.txt.
+# Private ProgramData, a temp InstallDir named 'netgate', no -Autostart (no scheduled task is created),
 # the installed service only runs in a dynamic WFP session and is stopped at the end.
-param([string]$Repo = 'C:\MyProjects\netgate')
+param([string]$Repo = '')
+if (-not $Repo) { $Repo = (Resolve-Path (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) '..')).Path }
 $ErrorActionPreference = 'Continue'
 $root = Join-Path $env:TEMP 'netgate-insttest'
 $out = Join-Path $root 'report.txt'
