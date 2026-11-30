@@ -126,8 +126,9 @@ struct App {
     minutes: String,
     /// Action of the rule being added.
     action: RuleAction,
-    /// Local unix time at which the pending allow-list confirmation runs out.
-    pending_deadline: Option<u64>,
+    /// Seconds left to confirm allow-list mode as last reported by the service, and when that
+    /// was received; counted down with the monotonic clock (a wall clock step cannot move it).
+    pending: Option<(std::time::Instant, u64)>,
     /// The "enable allow-list" warning dialog is open.
     confirm_open: bool,
     /// The user ticked "I understand" in that dialog.
@@ -137,6 +138,8 @@ struct App {
     notice_at: u64,
     /// Commands sent to the worker and not answered yet; buttons wait while this is not 0.
     in_flight: std::cell::Cell<u32>,
+    /// Condition reported by the service that stays visible while it lasts.
+    warning: Option<String>,
     /// The last command was an Add (the form is cleared only if the service accepted it).
     adding: bool,
     /// The PANIC confirmation dialog is open (and just opened: focus its button once).
@@ -191,7 +194,8 @@ impl App {
             direction: Direction::Outbound,
             minutes: String::new(),
             action: RuleAction::Block,
-            pending_deadline: None,
+            pending: None,
+            warning: None,
             confirm_open: false,
             confirm_understood: false,
             notice: None,
@@ -249,17 +253,20 @@ impl App {
                     // Never show stale state as if it were live.
                     self.mode = None;
                     self.rules.clear();
-                    self.pending_deadline = None;
+                    self.pending = None;
+                    self.warning = None;
                 }
                 Msg::State {
                     mode,
                     rules,
                     pending_secs,
+                    warning,
                 } => {
                     self.mode = Some(mode);
                     self.rules = rules;
+                    self.warning = warning;
                     // Count down locally between polls; the service stays the authority.
-                    self.pending_deadline = pending_secs.map(|s| now_secs().saturating_add(s));
+                    self.pending = pending_secs.map(|s| (std::time::Instant::now(), s));
                 }
                 Msg::Events(events) => {
                     let offset = local_utc_offset_secs();
@@ -338,12 +345,20 @@ impl App {
                 }
             });
         });
-        if self.notice.is_some() && now_secs().saturating_sub(self.notice_at) >= NOTICE_SECS {
+        // A result that went wrong (a failed PANIC, a refused change) stays until the next result
+        // replaces it: it must not disappear before the user has read it.
+        if self.notice.as_ref().is_some_and(|n| !n.is_error())
+            && now_secs().saturating_sub(self.notice_at) >= NOTICE_SECS
+        {
             self.notice = None;
         }
         if !self.idle() {
             ui.add_space(4.0);
             ui.weak(self.t(Key::Working));
+        }
+        if let Some(w) = &self.warning {
+            ui.add_space(4.0);
+            ui.colored_label(red(ui), format!("{} {}", self.t(Key::WarnPrefix), w));
         }
         if let Some(n) = &self.notice {
             ui.add_space(4.0);
@@ -374,12 +389,14 @@ impl App {
 
     fn add_rule_form(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
-        ui.label(egui::RichText::new(self.t(Key::ExeLabel)).strong());
-        let exe_resp = ui.add(
-            egui::TextEdit::singleline(&mut self.exe)
-                .desired_width(f32::INFINITY)
-                .hint_text(tr(lang, Key::ExeHint)),
-        );
+        let exe_label = ui.label(egui::RichText::new(self.t(Key::ExeLabel)).strong());
+        let exe_resp = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.exe)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(tr(lang, Key::ExeHint)),
+            )
+            .labelled_by(exe_label.id);
         ui.add_space(6.0);
         ui.label(egui::RichText::new(self.t(Key::DirectionLabel)).strong());
         ui.horizontal(|ui| {
@@ -395,12 +412,14 @@ impl App {
             }
         });
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(self.t(Key::MinutesLabel)).strong());
-        let min_resp = ui.add(
-            egui::TextEdit::singleline(&mut self.minutes)
-                .desired_width(f32::INFINITY)
-                .hint_text(tr(lang, Key::MinutesHint)),
-        );
+        let min_label = ui.label(egui::RichText::new(self.t(Key::MinutesLabel)).strong());
+        let min_resp = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.minutes)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(tr(lang, Key::MinutesHint)),
+            )
+            .labelled_by(min_label.id);
         // Enter in either field submits (a text edit loses focus when Enter is pressed).
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter))
             && (exe_resp.lost_focus() || min_resp.lost_focus());
@@ -443,9 +462,10 @@ impl App {
             ui.weak(self.t(Key::StatusConnecting));
             return;
         };
-        let now = now_secs();
         let idle = self.idle();
-        let pending = self.pending_deadline.map(|d| model::secs_left(d, now));
+        let pending = self
+            .pending
+            .map(|(at, s)| s.saturating_sub(at.elapsed().as_secs()));
         match mode {
             Mode::BlockList => {
                 ui.label(self.t(Key::ModeBlockHelp));
@@ -897,7 +917,7 @@ impl App {
         self.drain();
         // Keep the remaining-minutes text fresh even without worker messages; tick every second
         // while the allow-list confirmation countdown is shown.
-        let every = if self.pending_deadline.is_some() || self.pending_remove.is_some() {
+        let every = if self.pending.is_some() || self.pending_remove.is_some() {
             1
         } else {
             5
@@ -1203,12 +1223,12 @@ mod render_tests {
 
         let mut a = connected(Lang::Vi);
         a.mode = Some(Mode::AllowList);
-        a.pending_deadline = Some(now_secs() + 45);
+        a.pending = Some((std::time::Instant::now(), 45));
         check("allow_list_pending_vi", a, MIN);
 
         let mut a = connected(Lang::En);
         a.mode = Some(Mode::AllowList);
-        a.pending_deadline = Some(now_secs() + 45);
+        a.pending = Some((std::time::Instant::now(), 45));
         check("allow_list_pending", a, BIG);
 
         let mut a = app(Lang::En);

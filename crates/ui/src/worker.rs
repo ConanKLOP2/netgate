@@ -31,6 +31,8 @@ pub enum Msg {
         rules: Vec<Rule>,
         /// Seconds left to confirm allow-list mode (see `Response::State`).
         pending_secs: Option<u64>,
+        /// See `Response::State`.
+        warning: Option<String>,
     },
     Events(Vec<LoggedEvent>),
     /// The service restarted or we reconnected: sequence numbers start over, drop the old log.
@@ -108,6 +110,7 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
                     rules,
                     pending_secs,
                     instance,
+                    warning,
                 }) => {
                     // A new connection or a restarted service (new instance id): sequence
                     // numbers start over, so the old log and cursor are dropped.
@@ -124,6 +127,7 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
                             mode,
                             rules,
                             pending_secs,
+                            warning,
                         })
                     {
                         return;

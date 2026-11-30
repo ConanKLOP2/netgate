@@ -258,3 +258,13 @@ Reverse: revert the PR.
 - Not verified: `scripts/install-test.ps1` (elevated, private folders, no scheduled task) has not been run yet; the new pipe-client server check needs one `scripts/e2e.ps1` run.
 - Docs brought up to date: README (status, UI section, tests section, import limit), INSTALL (release zip, upgrade, elevation, log), DESIGN, BRIEF, ALLOWLIST_DESIGN, MANUAL_TEST_M2/M3.
 Reverse: revert the PR.
+
+### D24: UI and import leftovers of the third review
+- `Response::State` carries `warning` (`#[serde(default)]`): stored rules not enforced at start, an allow-list revert in progress or failing. The UI shows it as a persistent line under the top bar (before, a service that failed to enforce rules still looked "Connected" with "Active rules").
+- A failed result (PANIC, refused change) stays on screen until the next result replaces it; only success messages fade after 10 s.
+- The allow-list countdown is counted with the monotonic clock from the seconds the service reported, so a wall-clock step cannot make it rise or jump.
+- More service messages are translated (nothing to confirm, expired confirmation, rule not removed, PANIC failed, import refused, could not leave allow-list); the text after a colon stays as the service wrote it. The "new apps" hint no longer says allow-list mode is unsupported.
+- Text fields are linked to their labels for screen readers (`labelled_by`).
+- Import: a rule is a duplicate only if an existing one lasts at least as long (a permanent rule imported next to a temporary one of the same app is kept).
+- Not done: names for the Remove/Block buttons per row, a warning when the window is closed during the countdown, the layout shift of the notice line, a stale allow rule making `enter_allow_list` fail (fails safe and says so), partly failed `panic` leaving rules listed.
+Reverse: revert the PR.
