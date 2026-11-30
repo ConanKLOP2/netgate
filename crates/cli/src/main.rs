@@ -104,6 +104,16 @@ fn parse(args: &[String]) -> Result<Request, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    // Words after a complete command are an error, not silently ignored (`netgate remove 3 4`).
+    let most = match args.first().map(String::as_str) {
+        Some("status" | "list" | "panic" | "confirm") => 1,
+        Some("remove" | "events") => 2,
+        Some("mode") if args.get(1).map(String::as_str) == Some("block_list") => 2,
+        _ => usize::MAX,
+    };
+    if args.len() > most {
+        return Err(format!("unexpected argument: {}", args[most]));
+    }
     match args.first().map(String::as_str) {
         Some("status") => Ok(Request::Status),
         Some("list") => Ok(Request::List),
@@ -313,7 +323,12 @@ fn import(args: &[String]) -> Request {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `args()` panics on a non-Unicode argument; take it lossily (a path that is not valid Unicode
+    // is refused by the path validation anyway).
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     if args.first().map(String::as_str) == Some("export") {
         return export(&args[1..]);
     }
@@ -398,6 +413,21 @@ mod tests {
             })
         );
         assert_eq!(parse(&a(&["confirm"])), Ok(Request::ConfirmMode));
+        // Extra words after a complete command are refused, not ignored.
+        for extra in [
+            &["status", "x"][..],
+            &["list", "x"],
+            &["panic", "now"],
+            &["confirm", "yes"],
+            &["remove", "3", "4"],
+            &["events", "5", "6"],
+            &["mode", "block_list", "now"],
+        ] {
+            assert!(
+                matches!(parse(&a(extra)), Err(ref m) if m.starts_with("unexpected argument")),
+                "{extra:?}"
+            );
+        }
     }
 
     #[test]
