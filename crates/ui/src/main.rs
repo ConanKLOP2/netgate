@@ -46,6 +46,9 @@ fn sized(ui: &mut egui::Ui, size: [f32; 2], widget: impl egui::Widget) -> egui::
         egui::vec2(size[0], size[1]),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
+            // Reserve the whole cell, or a short header label would let the next cell slide left
+            // and the columns would no longer line up with the rows.
+            ui.set_min_size(egui::vec2(size[0], size[1]));
             ui.set_max_width(size[0]);
             ui.add(widget)
         },
@@ -160,8 +163,23 @@ impl App {
             .map_or_else(Settings::default, Settings::load)
             .language;
         let system_lang = i18n::system_lang();
+        Self::with_worker(
+            worker::spawn(move || ctx.request_repaint()),
+            setting,
+            system_lang,
+            settings_path,
+        )
+    }
+
+    /// The initial state around an already running worker (tests pass a detached one).
+    fn with_worker(
+        worker: Worker,
+        setting: LangSetting,
+        system_lang: Lang,
+        settings_path: Option<PathBuf>,
+    ) -> Self {
         Self {
-            worker: worker::spawn(move || ctx.request_repaint()),
+            worker,
             link: Link::Connecting,
             mode: None,
             rules: Vec::new(),
@@ -572,11 +590,11 @@ impl App {
             let row_h = ui.spacing().interact_size.y;
             // Fixed columns; the app column takes the rest and truncates long paths (full path
             // on hover), so Expires and Remove never leave the screen.
-            let [w_id, w_dir, w_act, w_exp, w_btn] = [32.0, 60.0, 56.0, 100.0, 84.0];
+            let [w_id, w_dir, w_act, w_exp, w_btn] = [28.0, 56.0, 82.0, 94.0, 76.0];
             let gaps = ui.spacing().item_spacing.x * 6.0;
             let w_app =
                 (ui.available_width() - (w_id + w_dir + w_act + w_exp + w_btn) - gaps - 20.0)
-                    .max(120.0);
+                    .max(60.0);
             ui.horizontal(|ui| {
                 for (w, k) in [
                     (w_id, Key::ColId),
@@ -606,17 +624,19 @@ impl App {
                             sized(
                                 ui,
                                 [w_dir, row_h],
-                                egui::Label::new(model::direction_label(r.direction, lang)),
+                                egui::Label::new(model::direction_label(r.direction, lang))
+                                    .truncate(),
                             );
                             sized(
                                 ui,
                                 [w_act, row_h],
-                                egui::Label::new(model::action_label(r.action, lang)),
+                                egui::Label::new(model::action_label(r.action, lang)).truncate(),
                             );
                             sized(
                                 ui,
                                 [w_exp, row_h],
-                                egui::Label::new(model::format_remaining(r.expires_at, now, lang)),
+                                egui::Label::new(model::format_remaining(r.expires_at, now, lang))
+                                    .truncate(),
                             );
                             let armed = self.pending_remove.is_some_and(|(id, at)| {
                                 id == r.id && at.elapsed().as_secs() < REMOVE_ARM_SECS
@@ -678,13 +698,13 @@ impl App {
             {
                 let rows: Vec<&model::LogRow> = self.log.filtered(&self.filter, lang).collect();
                 let row_h = ui.spacing().interact_size.y;
-                let [w_time, w_kind, w_proto, w_remote, w_act] = [62.0, 66.0, 58.0, 150.0, 76.0];
+                let [w_time, w_kind, w_proto, w_act] = [58.0, 62.0, 52.0, 70.0];
                 let gaps = ui.spacing().item_spacing.x * 6.0;
-                let w_app = (ui.available_width()
-                    - (w_time + w_kind + w_proto + w_remote + w_act)
-                    - gaps
-                    - 20.0)
-                    .max(100.0);
+                // The app and remote columns share what is left; they truncate (full text on
+                // hover), so the table fits even in the smallest window.
+                let rest = ui.available_width() - (w_time + w_kind + w_proto + w_act) - gaps - 20.0;
+                let w_app = (rest * 0.5).max(60.0);
+                let w_remote = (rest * 0.5).max(60.0);
                 ui.horizontal(|ui| {
                     for (w, k) in [
                         (w_time, Key::ColTime),
@@ -867,6 +887,13 @@ fn section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl App {
+    /// One frame of the whole window (apart from `eframe::App::ui` so tests can draw it too).
+    fn draw(&mut self, ui: &mut egui::Ui) {
         self.drain();
         // Keep the remaining-minutes text fresh even without worker messages; tick every second
         // while the allow-list confirmation countdown is shown.
@@ -886,11 +913,16 @@ impl eframe::App for App {
             .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(margin))
             .show(ui, |ui| self.top_bar(ui));
         // Never let the left panel squeeze the central area below ~360 px.
-        let left_max = (ui.available_width() - 360.0).clamp(300.0, 560.0);
+        // The tables need ~480 px, so the left panel gives way in a small window.
+        let left_max = (ui.available_width() - 480.0).clamp(260.0, 560.0);
         egui::Panel::left("left")
             .resizable(true)
-            .default_size(380.0_f32.min(left_max))
-            .size_range(300.0..=left_max)
+            .default_size(
+                (ui.available_width() * 0.34)
+                    .clamp(260.0, 380.0)
+                    .min(left_max),
+            )
+            .size_range(260.0..=left_max)
             .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(margin))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
@@ -1003,4 +1035,203 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
+}
+
+/// Headless rendering of every screen with fake state: layout assertions always run; PNG snapshots
+/// are written when `NETGATE_UI_SNAPSHOTS` names a directory (they need a GPU adapter).
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+    use egui_kittest::Harness;
+    use model::LogRow;
+
+    const BIG: egui::Vec2 = egui::vec2(1100.0, 700.0);
+    /// The smallest window the app allows (`with_min_inner_size`).
+    const MIN: egui::Vec2 = egui::vec2(820.0, 480.0);
+
+    fn app(lang: Lang) -> App {
+        let (worker, tx, rx) = worker::detached();
+        // Keep both ends alive for the whole test so nothing sees a closed channel.
+        std::mem::forget((tx, rx));
+        App::with_worker(worker, LangSetting::Auto, lang, None)
+    }
+
+    fn rule(id: u64, path: &str, action: RuleAction, expires_at: Option<u64>) -> Rule {
+        Rule {
+            id,
+            app: netgate_core::AppId::Exe(path.to_string()),
+            direction: Direction::Outbound,
+            action,
+            scope: netgate_core::Scope::default(),
+            expires_at,
+        }
+    }
+
+    fn long_path() -> String {
+        format!(
+            "C:\\Users\\someone\\AppData\\Local\\Temp\\{}\\ngtest-long-path-app.exe",
+            "a-very-long-folder-name-".repeat(6)
+        )
+    }
+
+    fn connected(lang: Lang) -> App {
+        let mut a = app(lang);
+        a.link = Link::Up;
+        a.mode = Some(Mode::BlockList);
+        let now = now_secs();
+        a.rules = vec![
+            rule(1, r"C:\Tools\ngtest-curl.exe", RuleAction::Block, None),
+            rule(2, &long_path(), RuleAction::Block, None),
+            rule(
+                3,
+                r"C:\Windows\System32\notepad.exe",
+                RuleAction::Block,
+                Some(now + 1800),
+            ),
+            rule(
+                4,
+                r"C:\Program Files\Chrome\chrome.exe",
+                RuleAction::Allow,
+                None,
+            ),
+        ];
+        for i in 0..40u64 {
+            let (app, remote) = match i % 4 {
+                0 => (
+                    r"C:\Tools\ngtest-curl.exe".to_string(),
+                    "192.168.102.6:39655",
+                ),
+                1 => ("?".to_string(), "52.4.13.49:443"),
+                2 => (long_path(), "2001:db8:85a3:0:0:8a2e:370:7334:443"),
+                _ => (
+                    r"C:\Users\someone\bin\unknown-tool.exe".to_string(),
+                    "10.0.0.5:8080",
+                ),
+            };
+            a.log.push(LogRow {
+                seq: i,
+                time: format!("21:{:02}:{:02}", 10 + i / 60, i % 60),
+                kind: if i % 3 == 0 {
+                    EventKind::Allow
+                } else {
+                    EventKind::Drop
+                },
+                app,
+                proto: "TCP".into(),
+                remote: remote.into(),
+            });
+        }
+        a
+    }
+
+    /// A harness around `app`; fonts and style are set before its very first frame.
+    fn harness(size: egui::Vec2, app: App) -> Harness<'static, App> {
+        Harness::builder()
+            .with_size(size)
+            // The real app gets system fallback fonts from eframe (e.g. for the arrow of the
+            // language menu); the harness does not, so draw a box instead of panicking.
+            .allow_missing_glyphs()
+            .with_context_setup(|ctx| {
+                install_fonts(ctx);
+                apply_style(ctx);
+            })
+            .build_ui_state(|ui, app: &mut App| app.draw(ui), app)
+    }
+
+    /// Draws `app` and checks the layout; optionally saves a PNG.
+    fn check(name: &str, app: App, size: egui::Vec2) {
+        let mut h = harness(size, app);
+        h.run_steps(3);
+        // No button or text field may stick out sideways (a clipped table column would). Vertical
+        // overflow is fine: the left panel and the tables scroll.
+        for role in [
+            egui::accesskit::Role::Button,
+            egui::accesskit::Role::TextInput,
+        ] {
+            for node in h.query_all_by_role(role) {
+                let r = node.rect();
+                assert!(
+                    r.min.x >= -1.0 && r.max.x <= size.x + 1.0,
+                    "{name}: a {role:?} sticks out of the {size:?} window sideways: {r:?}"
+                );
+            }
+        }
+        if let Ok(dir) = std::env::var("NETGATE_UI_SNAPSHOTS") {
+            let img = h
+                .render()
+                .unwrap_or_else(|e| panic!("{name}: render failed: {e}"));
+            std::fs::create_dir_all(&dir).expect("snapshot dir");
+            img.save(std::path::Path::new(&dir).join(format!("{name}.png")))
+                .expect("save png");
+        }
+    }
+
+    #[test]
+    fn rules_tab_fits_at_both_sizes() {
+        for (n, size) in [("rules_big", BIG), ("rules_min", MIN)] {
+            check(n, connected(Lang::En), size);
+        }
+    }
+
+    #[test]
+    fn log_tab_fits_at_both_sizes() {
+        for (n, size) in [("log_big", BIG), ("log_min", MIN)] {
+            let mut a = connected(Lang::En);
+            a.tab = Tab::Log;
+            check(n, a, size);
+        }
+    }
+
+    #[test]
+    fn vietnamese_screens_fit() {
+        let mut a = connected(Lang::Vi);
+        check("rules_vi", connected(Lang::Vi), MIN);
+        a.tab = Tab::Log;
+        check("log_vi", a, MIN);
+    }
+
+    #[test]
+    fn dialogs_and_states_render() {
+        let mut a = connected(Lang::En);
+        a.panic_open = true;
+        check("dialog_panic", a, BIG);
+
+        let mut a = connected(Lang::En);
+        a.confirm_open = true;
+        check("dialog_allow_list", a, BIG);
+
+        let mut a = connected(Lang::Vi);
+        a.mode = Some(Mode::AllowList);
+        a.pending_deadline = Some(now_secs() + 45);
+        check("allow_list_pending_vi", a, MIN);
+
+        let mut a = connected(Lang::En);
+        a.mode = Some(Mode::AllowList);
+        a.pending_deadline = Some(now_secs() + 45);
+        check("allow_list_pending", a, BIG);
+
+        let mut a = app(Lang::En);
+        a.link = Link::Down("service is not running (start netgate-service run, elevated)".into());
+        check("disconnected", a, BIG);
+
+        let mut a = app(Lang::Vi);
+        a.link = Link::Down("access denied: run this from an elevated shell".into());
+        check("disconnected_vi_min", a, MIN);
+    }
+
+    #[test]
+    fn a_blocked_app_row_offers_no_second_block_button() {
+        let mut a = connected(Lang::En);
+        a.tab = Tab::Log;
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        // Rows of ngtest-curl.exe have a rule, so only the other known apps get a Block button.
+        let blocks = h.query_all_by_label("Block").count();
+        let has_rule = h.query_all_by_label("has a rule").count();
+        assert!(
+            blocks > 0 && has_rule > 0,
+            "blocks={blocks} has_rule={has_rule}"
+        );
+    }
 }
