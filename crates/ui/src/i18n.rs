@@ -122,6 +122,15 @@ strings! {
     ModeBlockList => "mode: block list", "chế độ: danh sách chặn";
     ModeAllowList => "mode: allow list", "chế độ: danh sách cho phép";
     Panic => "PANIC", "PANIC";
+    PanicTitle => "Run PANIC?", "Chạy PANIC?";
+    PanicWarn => "PANIC removes ALL netgate filters and DELETES all {0} rule(s). It cannot be undone. Use it to get the network back at once.", "PANIC gỡ TOÀN BỘ bộ lọc của netgate và XÓA cả {0} luật, không hoàn tác được. Dùng khi cần có lại mạng ngay.";
+    PanicNow => "PANIC now", "PANIC ngay";
+    RemoveConfirm => "Sure?", "Chắc chắn?";
+    Working => "Working...", "Đang xử lý...";
+    DownTitle => "Not connected to the netgate service", "Chưa kết nối tới dịch vụ netgate";
+    DownHelp => "Start netgate-service as administrator (netgate-service run). The controls are disabled and the values shown earlier are cleared because they may no longer be true. Filters of a service that stopped are removed with it; netgate panic in an elevated shell is the fallback.", "Hãy chạy netgate-service bằng quyền quản trị (netgate-service run). Các nút đã bị khóa và số liệu cũ đã bị xóa vì có thể không còn đúng. Bộ lọc của dịch vụ đã dừng sẽ mất theo nó; dùng netgate panic trong cửa sổ quản trị nếu cần.";
+    NotConnectedEmpty => "Not connected.", "Chưa kết nối.";
+    AllowInactive => "Block-list mode is on: this allow rule is stored but does nothing until you enter allow-list mode.", "Đang ở chế độ block-list: luật cho phép này chỉ được lưu, chưa có tác dụng cho tới khi bạn vào chế độ allow-list.";
     PanicHover => "Remove all netgate filters and delete every rule", "Gỡ toàn bộ bộ lọc của netgate và xóa mọi luật";
     LangMenu => "Language", "Ngôn ngữ";
     LangAuto => "Auto (system)", "Tự động (hệ thống)";

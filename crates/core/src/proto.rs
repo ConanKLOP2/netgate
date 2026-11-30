@@ -65,6 +65,10 @@ pub enum Response {
         /// Seconds left to confirm allow-list mode (0 = deadline passed, reverting); `None` = nothing pending.
         #[serde(default)]
         pending_secs: Option<u64>,
+        /// Identifies this run of the service (its start time); changes on a restart, when the
+        /// event sequence numbers start over. 0 from an older service.
+        #[serde(default)]
+        instance: u64,
     },
     Events {
         events: Vec<LoggedEvent>,
@@ -142,6 +146,8 @@ pub struct Controller<E: Enforcer> {
     pub enforcer: E,
     /// Shared with the thread that receives WFP events.
     pub events: Arc<Mutex<EventLog>>,
+    /// Identifies this run of the service; reported in `List` (see `Response::State`).
+    pub instance: u64,
     /// Deadline (unix seconds) of the pending allow-list confirmation, if any.
     pending_until: Option<u64>,
     /// Last failure to leave allow-list mode on expiry; shown by `Status` until it succeeds.
@@ -164,6 +170,7 @@ impl<E: Enforcer> Controller<E> {
             cfg,
             enforcer,
             events: Arc::default(),
+            instance: 0,
             pending_until: None,
             revert_error: None,
             not_enforced: 0,
@@ -508,6 +515,7 @@ impl<E: Enforcer> Controller<E> {
                 mode: self.cfg.mode,
                 rules: self.cfg.rules.clone(),
                 pending_secs: self.pending_secs_left(now),
+                instance: self.instance,
             },
             Request::Add { rule } => match self.add_rule(rule) {
                 Ok(id) => {

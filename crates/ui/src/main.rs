@@ -18,6 +18,10 @@ use worker::{Cmd, Msg, Worker};
 const GREEN: egui::Color32 = egui::Color32::from_rgb(40, 160, 60);
 const RED: egui::Color32 = egui::Color32::from_rgb(200, 60, 40);
 const GREY: egui::Color32 = egui::Color32::from_rgb(150, 150, 150);
+/// How long a result message stays under the top bar.
+const NOTICE_SECS: u64 = 10;
+/// How long a first click on Remove stays armed.
+const REMOVE_ARM_SECS: u64 = 4;
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -86,8 +90,19 @@ struct App {
     confirm_open: bool,
     /// The user ticked "I understand" in that dialog.
     confirm_understood: bool,
-    /// Last result of a user command.
+    /// Last result of a user command, and when it was set (it fades after `NOTICE_SECS`).
     notice: Option<Notice>,
+    notice_at: u64,
+    /// Commands sent to the worker and not answered yet; buttons wait while this is not 0.
+    in_flight: std::cell::Cell<u32>,
+    /// The last command was an Add (the form is cleared only if the service accepted it).
+    adding: bool,
+    /// The PANIC confirmation dialog is open (and just opened: focus its button once).
+    panic_open: bool,
+    panic_just_opened: bool,
+    /// A Remove button armed by a first click: (rule id, when). A second click within a few
+    /// seconds confirms.
+    pending_remove: Option<(u64, std::time::Instant)>,
     setting: LangSetting,
     /// Language of the Windows user locale, read once at start.
     system_lang: Lang,
@@ -123,6 +138,12 @@ impl App {
             confirm_open: false,
             confirm_understood: false,
             notice: None,
+            notice_at: 0,
+            in_flight: std::cell::Cell::new(0),
+            adding: false,
+            panic_open: false,
+            panic_just_opened: false,
+            pending_remove: None,
             setting,
             system_lang,
             lang: setting.resolve(system_lang),
@@ -135,8 +156,22 @@ impl App {
     }
 
     fn send(&self, cmd: Cmd) {
+        self.in_flight.set(self.in_flight.get().saturating_add(1));
         // The worker only goes away when the app closes.
         let _ = self.worker.tx.send(cmd);
+    }
+
+    fn set_notice(&mut self, n: Notice) {
+        self.notice = Some(n);
+        self.notice_at = now_secs();
+    }
+
+    fn link_up(&self) -> bool {
+        matches!(self.link, Link::Up)
+    }
+
+    fn idle(&self) -> bool {
+        self.in_flight.get() == 0
     }
 
     fn set_language(&mut self, setting: LangSetting) {
@@ -152,7 +187,13 @@ impl App {
         while let Ok(m) = self.worker.rx.try_recv() {
             match m {
                 Msg::Link(Ok(())) => self.link = Link::Up,
-                Msg::Link(Err(e)) => self.link = Link::Down(e),
+                Msg::Link(Err(e)) => {
+                    self.link = Link::Down(e);
+                    // Never show stale state as if it were live.
+                    self.mode = None;
+                    self.rules.clear();
+                    self.pending_deadline = None;
+                }
                 Msg::State {
                     mode,
                     rules,
@@ -175,10 +216,15 @@ impl App {
                     self.seen.clear();
                 }
                 Msg::Done(r) => {
-                    self.notice = Some(match r {
+                    self.in_flight.set(self.in_flight.get().saturating_sub(1));
+                    if std::mem::take(&mut self.adding) && r.is_ok() {
+                        self.exe.clear();
+                        self.minutes.clear();
+                    }
+                    self.set_notice(match r {
                         Ok(m) => Notice::Info(m),
                         Err(m) => Notice::ServiceError(m),
-                    })
+                    });
                 }
             }
         }
@@ -196,12 +242,14 @@ impl App {
             )
             .fill(egui::Color32::from_rgb(200, 30, 30))
             .min_size(egui::vec2(140.0, 40.0));
+            let up = self.link_up();
             if ui
-                .add(panic)
+                .add_enabled(up, panic)
                 .on_hover_text(self.t(Key::PanicHover))
                 .clicked()
             {
-                self.send(Cmd::Panic);
+                self.panic_open = true;
+                self.panic_just_opened = true;
             }
             ui.add_space(8.0);
             self.language_menu(ui);
@@ -233,6 +281,13 @@ impl App {
                 }
             });
         });
+        if self.notice.is_some() && now_secs().saturating_sub(self.notice_at) >= NOTICE_SECS {
+            self.notice = None;
+        }
+        if !self.idle() {
+            ui.add_space(4.0);
+            ui.weak(self.t(Key::Working));
+        }
         if let Some(n) = &self.notice {
             ui.add_space(4.0);
             let color = if n.is_error() { RED } else { GREEN };
@@ -261,10 +316,9 @@ impl App {
     }
 
     fn add_rule_form(&mut self, ui: &mut egui::Ui) {
-        let now = now_secs();
         let lang = self.lang;
         ui.label(egui::RichText::new(self.t(Key::ExeLabel)).strong());
-        ui.add(
+        let exe_resp = ui.add(
             egui::TextEdit::singleline(&mut self.exe)
                 .desired_width(f32::INFINITY)
                 .hint_text(tr(lang, Key::ExeHint)),
@@ -285,11 +339,14 @@ impl App {
         });
         ui.add_space(6.0);
         ui.label(egui::RichText::new(self.t(Key::MinutesLabel)).strong());
-        ui.add(
+        let min_resp = ui.add(
             egui::TextEdit::singleline(&mut self.minutes)
                 .desired_width(f32::INFINITY)
                 .hint_text(tr(lang, Key::MinutesHint)),
         );
+        // Enter in either field submits (a text edit loses focus when Enter is pressed).
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter))
+            && (exe_resp.lost_focus() || min_resp.lost_focus());
         ui.add_space(10.0);
         let label = match self.action {
             RuleAction::Block => Key::BlockButton,
@@ -297,20 +354,28 @@ impl App {
         };
         let button =
             egui::Button::new(self.t(label)).min_size(egui::vec2(ui.available_width(), 34.0));
-        if ui.add(button).clicked() {
-            let rule = model::parse_minutes(&self.minutes)
-                .and_then(|m| model::build_rule(&self.exe, self.direction, self.action, m, now));
-            match rule {
-                Ok(rule) => {
-                    self.send(Cmd::Add(rule));
-                    self.exe.clear();
-                    self.minutes.clear();
-                }
-                Err(k) => self.notice = Some(Notice::Invalid(k)),
-            }
+        let idle = self.idle();
+        if ui.add_enabled(idle, button).clicked() || (enter && idle) {
+            self.submit_rule();
         }
         ui.add_space(4.0);
+        if self.action == RuleAction::Allow && self.mode == Some(Mode::BlockList) {
+            ui.colored_label(RED, egui::RichText::new(self.t(Key::AllowInactive)).small());
+        }
         ui.label(egui::RichText::new(self.t(Key::AddNote)).small().weak());
+    }
+
+    /// Validates the form and sends the rule; the form is cleared when the service accepts it.
+    fn submit_rule(&mut self) {
+        let rule = model::parse_minutes(&self.minutes)
+            .and_then(|m| model::build_rule(&self.exe, self.direction, self.action, m, now_secs()));
+        match rule {
+            Ok(rule) => {
+                self.adding = true;
+                self.send(Cmd::Add(rule));
+            }
+            Err(k) => self.set_notice(Notice::Invalid(k)),
+        }
     }
 
     fn mode_panel(&mut self, ui: &mut egui::Ui) {
@@ -319,12 +384,14 @@ impl App {
             return;
         };
         let now = now_secs();
+        let idle = self.idle();
         let pending = self.pending_deadline.map(|d| model::secs_left(d, now));
         match mode {
             Mode::BlockList => {
                 ui.label(self.t(Key::ModeBlockHelp));
                 ui.add_space(6.0);
-                if ui.button(self.t(Key::EnterAllowList)).clicked() {
+                let enter = egui::Button::new(self.t(Key::EnterAllowList));
+                if ui.add_enabled(idle, enter).clicked() {
                     self.confirm_open = true;
                     self.confirm_understood = false;
                 }
@@ -344,14 +411,15 @@ impl App {
                         let keep = egui::Button::new(self.t(Key::KeepButton))
                             .fill(GREEN)
                             .min_size(egui::vec2(ui.available_width(), 34.0));
-                        if ui.add(keep).clicked() {
+                        if ui.add_enabled(idle, keep).clicked() {
                             self.send(Cmd::Confirm);
                         }
                     }
                     None => {}
                 }
                 ui.add_space(6.0);
-                if ui.button(self.t(Key::LeaveAllowList)).clicked() {
+                let leave = egui::Button::new(self.t(Key::LeaveAllowList));
+                if ui.add_enabled(idle, leave).clicked() {
                     self.send(Cmd::SetMode {
                         mode: Mode::BlockList,
                         confirm: false,
@@ -367,7 +435,7 @@ impl App {
         }
         let mut open = true;
         let mut enable = false;
-        let mut cancel = false;
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::Window::new(self.t(Key::ConfirmTitle))
             .open(&mut open)
             .collapsible(false)
@@ -402,15 +470,62 @@ impl App {
         }
     }
 
+    fn panic_dialog(&mut self, ctx: &egui::Context) {
+        if !self.panic_open {
+            return;
+        }
+        let mut open = true;
+        let mut go = false;
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let warn = tr_fmt(self.lang, Key::PanicWarn, &[&self.rules.len().to_string()]);
+        let focus = std::mem::take(&mut self.panic_just_opened);
+        egui::Window::new(self.t(Key::PanicTitle))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.colored_label(RED, warn);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let ok = ui.add(egui::Button::new(self.t(Key::PanicNow)).fill(RED));
+                    if focus {
+                        // Enter confirms right away: PANIC is an emergency button.
+                        ok.request_focus();
+                    }
+                    if ok.clicked() {
+                        go = true;
+                    }
+                    if ui.button(self.t(Key::Cancel)).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if go {
+            self.send(Cmd::Panic);
+        }
+        if go || cancel || !open {
+            self.panic_open = false;
+        }
+    }
+
     fn rules_tab(&mut self, ui: &mut egui::Ui) {
         let now = now_secs();
         section(ui, self.t(Key::RulesHeading), |ui| {
             if self.rules.is_empty() {
-                ui.label(self.t(Key::NoRules));
+                let key = if self.link_up() {
+                    Key::NoRules
+                } else {
+                    Key::NotConnectedEmpty
+                };
+                ui.label(self.t(key));
                 return;
             }
             let lang = self.lang;
+            let idle = self.idle();
             let mut remove = None;
+            let mut arm = None;
             egui::ScrollArea::both()
                 .id_salt("rules_scroll")
                 .auto_shrink([false, true])
@@ -436,14 +551,36 @@ impl App {
                                 ui.label(model::direction_label(r.direction, lang));
                                 ui.label(model::action_label(r.action, lang));
                                 ui.label(model::format_remaining(r.expires_at, now, lang));
-                                if ui.button(tr(lang, Key::Remove)).clicked() {
-                                    remove = Some(r.id);
+                                let armed = self.pending_remove.is_some_and(|(id, at)| {
+                                    id == r.id && at.elapsed().as_secs() < REMOVE_ARM_SECS
+                                });
+                                let mut b = egui::Button::new(tr(
+                                    lang,
+                                    if armed {
+                                        Key::RemoveConfirm
+                                    } else {
+                                        Key::Remove
+                                    },
+                                ));
+                                if armed {
+                                    b = b.fill(RED);
+                                }
+                                if ui.add_enabled(idle, b).clicked() {
+                                    if armed {
+                                        remove = Some(r.id);
+                                    } else {
+                                        arm = Some(r.id);
+                                    }
                                 }
                                 ui.end_row();
                             }
                         });
                 });
+            if let Some(id) = arm {
+                self.pending_remove = Some((id, std::time::Instant::now()));
+            }
             if let Some(id) = remove {
+                self.pending_remove = None;
                 self.send(Cmd::Remove(id));
             }
         });
@@ -518,13 +655,15 @@ impl App {
             ui.label(tr(lang, Key::NewAppsEmpty));
             return;
         }
+        let idle = self.idle();
         let mut block = None;
         for (i, a) in apps.iter().enumerate() {
             if i > 0 {
                 ui.separator();
             }
             ui.horizontal(|ui| {
-                if ui.button(tr(lang, Key::BlockShort)).clicked() {
+                let b = egui::Button::new(tr(lang, Key::BlockShort));
+                if ui.add_enabled(idle, b).clicked() {
                     block = Some(a.path.clone());
                 }
                 ui.vertical(|ui| {
@@ -540,7 +679,7 @@ impl App {
         if let Some(path) = block {
             match model::block_rule(&path, Direction::Outbound, None, now_secs()) {
                 Ok(rule) => self.send(Cmd::Add(rule)),
-                Err(k) => self.notice = Some(Notice::Invalid(k)),
+                Err(k) => self.set_notice(Notice::Invalid(k)),
             }
         }
     }
@@ -563,7 +702,7 @@ impl eframe::App for App {
         self.drain();
         // Keep the remaining-minutes text fresh even without worker messages; tick every second
         // while the allow-list confirmation countdown is shown.
-        let every = if self.pending_deadline.is_some() {
+        let every = if self.pending_deadline.is_some() || self.pending_remove.is_some() {
             1
         } else {
             5
@@ -572,6 +711,7 @@ impl eframe::App for App {
             .request_repaint_after(std::time::Duration::from_secs(every));
         let ctx = ui.ctx().clone();
         self.confirm_dialog(&ctx);
+        self.panic_dialog(&ctx);
 
         let margin = egui::Margin::symmetric(14, 10);
         egui::Panel::top("top")
@@ -589,9 +729,14 @@ impl eframe::App for App {
                     .id_salt("left_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        section(ui, self.t(Key::ModeHeading), |ui| self.mode_panel(ui));
+                        let up = self.link_up();
+                        section(ui, self.t(Key::ModeHeading), |ui| {
+                            ui.add_enabled_ui(up, |ui| self.mode_panel(ui));
+                        });
                         ui.add_space(10.0);
-                        section(ui, self.t(Key::AddHeading), |ui| self.add_rule_form(ui));
+                        section(ui, self.t(Key::AddHeading), |ui| {
+                            ui.add_enabled_ui(up, |ui| self.add_rule_form(ui));
+                        });
                         ui.add_space(10.0);
                         section(ui, self.t(Key::NewAppsHeading), |ui| self.new_apps_list(ui));
                     });
@@ -600,6 +745,19 @@ impl eframe::App for App {
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(margin))
             .show(ui, |ui| {
                 let lang = self.lang;
+                if let Link::Down(e) = &self.link {
+                    let detail = i18n::describe_error(lang, e);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.colored_label(
+                            RED,
+                            egui::RichText::new(tr(lang, Key::DownTitle)).strong(),
+                        );
+                        ui.label(detail);
+                        ui.label(egui::RichText::new(tr(lang, Key::DownHelp)).small());
+                    });
+                    ui.add_space(6.0);
+                }
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::Rules, tr(lang, Key::TabRules));
                     ui.selectable_value(&mut self.tab, Tab::Log, tr(lang, Key::TabLog));

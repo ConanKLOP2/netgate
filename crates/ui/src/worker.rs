@@ -59,6 +59,7 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
         ok
     };
     let mut last_seq = 0u64;
+    let mut last_instance = 0u64;
     let mut connected = false;
     let mut next_events = Instant::now();
     let mut next_list = Instant::now();
@@ -98,9 +99,13 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
                     mode,
                     rules,
                     pending_secs,
+                    instance,
                 }) => {
-                    if !connected {
+                    // A new connection or a restarted service (new instance id): sequence
+                    // numbers start over, so the old log and cursor are dropped.
+                    if !connected || instance != last_instance {
                         connected = true;
+                        last_instance = instance;
                         last_seq = 0;
                         if !send(Msg::LogReset) {
                             return;
@@ -122,6 +127,8 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
                     }
                 }
                 Ok(_) => {}
+                // A busy service is not a lost one: no "disconnected" flash, no log wipe.
+                Err(e) if is_transient(&e) => {}
                 Err(e) => {
                     connected = false;
                     if !send(Msg::Link(Err(e))) {
@@ -142,6 +149,7 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
                     }
                 }
                 Ok(_) => {}
+                Err(e) if is_transient(&e) => {}
                 Err(e) => {
                     connected = false;
                     if !send(Msg::Link(Err(e))) {
@@ -152,5 +160,28 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn()) {
         } else if !connected {
             next_events = now + EVENTS_EVERY;
         }
+    }
+}
+
+/// Errors that only mean "try again in a moment" (the single pipe instance is serving someone
+/// else, or the service closed that one connection).
+fn is_transient(e: &str) -> bool {
+    e.starts_with("service is busy") || e.starts_with("service closed the connection")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_is_transient_but_a_missing_service_is_not() {
+        assert!(is_transient("service is busy, try again"));
+        assert!(is_transient("service closed the connection"));
+        assert!(!is_transient(
+            "service is not running (start netgate-service run, elevated)"
+        ));
+        assert!(!is_transient(
+            "access denied: run this from an elevated shell"
+        ));
     }
 }
