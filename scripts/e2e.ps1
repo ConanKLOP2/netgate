@@ -170,6 +170,17 @@ try {
     Check 'address scope blocks 127.0.0.1' (-not (Try-Curl $copy $url))
     [void](Ng @('remove', $id))
 
+    # --- a stuck client must not block the service (it is dropped after ~5 s) ---
+    $hung = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'netgate', [System.IO.Pipes.PipeDirection]::InOut)
+    try {
+        $hung.Connect(3000)   # connects and then sends nothing
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $s = Ng @('status')   # waits (pipe busy) until the service drops the stuck client
+        Check 'stuck client does not block other clients for long' ($s.Code -eq 0 -and $sw.Elapsed.TotalSeconds -lt 15) ("code {0} after {1:N1} s: {2}" -f $s.Code, $sw.Elapsed.TotalSeconds, $s.Out)
+    }
+    catch { Check 'stuck client test could run' $false $_.Exception.Message }
+    finally { $hung.Dispose() }
+
     # --- refusals ---
     $m = Ng @('mode', 'allow_list')
     Check 'allow_list without --yes is refused locally (exit 2)' ($m.Code -eq 2) $m.Out

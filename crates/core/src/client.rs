@@ -1,6 +1,6 @@
 //! Blocking named-pipe client for the service (std only). Shared by the CLI and the UI.
 
-use crate::proto::{read_line_limited, Request, Response, PIPE_NAME};
+use crate::proto::{read_line_max, Request, Response, MAX_REPLY, PIPE_NAME};
 use std::fs::OpenOptions;
 use std::io::{BufReader, Write};
 use std::time::Duration;
@@ -31,7 +31,7 @@ pub fn call(req: &Request) -> Result<Response, String> {
     }
     let mut pipe = pipe.ok_or("service is busy, try again")?;
     pipe.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
-    let line = read_line_limited(&mut BufReader::new(&mut pipe))
+    let line = read_line_max(&mut BufReader::new(&mut pipe), MAX_REPLY)
         .map_err(|e| e.to_string())?
         .ok_or("service closed the connection")?;
     serde_json::from_str(&line).map_err(|e| format!("bad reply: {e}"))
