@@ -1,4 +1,4 @@
-# netgate design (M0, draft for approval)
+# netgate design (approved; later decisions are in DECISIONS.md)
 
 ## Recommendation
 Use the **Windows Filtering Platform (WFP) directly** (`windows` crate, `Win32::NetworkManagement::WindowsFilteringPlatform`),
@@ -9,7 +9,7 @@ with our own `FWPM_PROVIDER` and `FWPM_SUBLAYER`. Do not use the Windows Firewal
 |---|---|---|
 | Ownership | Everything hangs off our provider GUID: list/remove never touches others' rules | Rules share the user's own rule list; ours are only tagged by name/group |
 | Layers | `ALE_AUTH_CONNECT_V4/V6` (out), `ALE_AUTH_RECV_ACCEPT_V4/V6` (in) | Same engine underneath, less control |
-| Temporary/non-persistent | `FWPM_FILTER_FLAG_NONE` filters vanish on reboot; session-owned dynamic filters vanish when our handle closes (ideal for experiments) | Always persistent |
+| Temporary/non-persistent | filters without `FWPM_FILTER_FLAG_PERSISTENT` are removed at reboot; session-owned dynamic filters vanish when our handle closes (ideal for experiments) | Always persistent |
 | Net events | `FwpmNetEventSubscribe` (drops/allows) for "new app wants the internet" | Only via the audit log |
 | App identity | `FWPM_CONDITION_ALE_APP_ID` (from `FwpmGetAppIdFromFileName`), package SID, service SID | Path or package family name |
 | Cost | Unsafe FFI, more code, needs admin | Simpler API |
@@ -20,12 +20,12 @@ with our own `FWPM_PROVIDER` and `FWPM_SUBLAYER`. Do not use the Windows Firewal
 - **Filter arbitration**: a WFP permit does not override another sublayer's block (block wins across sublayers). Our sublayer
   weight is chosen so that our permits are evaluated first, but a Windows Firewall block can still win. Documented limitation.
 - **Path-based identity can be bypassed** by renaming or replacing the exe; document honestly, consider file-hash rules later.
-- **Elevation**: WFP management needs admin; the CLI checks the token and refuses with a clear message.
+- **Elevation**: WFP management needs admin. The pipe DACL admits only SYSTEM and Administrators, so a non-elevated CLI or UI gets "access denied" and says to run from an elevated shell (there is no separate token check in the CLI).
 - **Paths**: canonicalised (no `..`, links, 8.3 names, UNC) before they become a condition; never a shell.
 
 ## Architecture
 Workspace: `core` (rule model, validation, atomic JSON config, no Windows dependency), `wfp` (thin unsafe layer),
-`service` (elevated), `cli` (`netgate list/add/remove/mode/panic`). Later a tray UI (egui or Tauri).
+`service` (elevated), `cli` (`netgate list/add/remove/mode/panic`). The UI is egui; a tray icon was skipped (D4, D6).
 CLI and UI talk to the service over a local named pipe with a restrictive DACL, never a TCP port.
 
 ## Reference tools (ideas only, never copy code)

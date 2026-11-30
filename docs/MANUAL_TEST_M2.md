@@ -16,5 +16,5 @@ Touches the real Windows Filtering Platform of this machine. Do not run without 
 3. After the timer the app connects again. Expect `timer done, removing`.
 
 ## Not covered yet
-Inbound blocks, net events (`FwpmNetEventSubscribe`), persistent filters, fixed permits for DHCP/DNS/loopback
-(needed in M3 before block-by-default exists).
+Persistent filters (not used: the project only uses dynamic sessions). Net events, fixed permits and inbound/scoped
+rules came later and are exercised by `scripts/e2e.ps1` and the service tests.

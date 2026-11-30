@@ -3,16 +3,18 @@
 Công cụ Windows viết bằng Rust: quyết định ứng dụng nào trên máy được ra internet, và quản lý lưu lượng vào/ra của máy
 bằng Windows Filtering Platform (WFP).
 
-> **Trạng thái: thử nghiệm (alpha).** Mã nguồn đã có và qua kiểm tra tự động (build, clippy, test logic), nhưng **chưa được
-> chạy kiểm chứng trên máy thật**. Công cụ cần quyền quản trị và có thể ảnh hưởng đến kết nối mạng. Hãy đọc
-> [docs/MANUAL_TEST_M2.md](docs/MANUAL_TEST_M2.md) và [docs/MANUAL_TEST_M3.md](docs/MANUAL_TEST_M3.md) trước khi thử.
+> **Trạng thái: thử nghiệm (alpha).** Chặn theo exe (cả chiều ra), luật tạm thời, phạm vi (giao thức + cổng, địa chỉ đơn),
+> xuất/nhập, panic, chế độ allow-list và giao diện đã được **chạy thử trên máy thật** bằng `scripts/e2e.ps1` và một lần chạy
+> giao diện thật với service thật (D11, D21). **Chưa kiểm chứng:** dải cổng, UDP, IPv6, luật chiều vào theo cổng, và
+> đồng hồ đếm ngược allow-list trên giao diện thật. Công cụ cần quyền quản trị và có thể ảnh hưởng đến kết nối mạng; đọc
+> [docs/MANUAL_TEST_M3.md](docs/MANUAL_TEST_M3.md) và [docs/MANUAL_TEST_ALLOWLIST.md](docs/MANUAL_TEST_ALLOWLIST.md) trước khi thử.
 
 ## Hiện làm được gì
 
 - Chặn **một file exe** theo chiều ra, vào hoặc cả hai (IPv4 và IPv6), vĩnh viễn hoặc tạm thời (N phút).
 - Mọi filter thuộc provider và sublayer riêng của netgate, nên gỡ bỏ không đụng đến luật của Windows Firewall hay phần mềm khác.
 - Nút **panic** xóa toàn bộ filter của netgate. Filter nằm trong phiên WFP *dynamic*: dừng service hoặc khởi động lại máy là filter biến mất.
-- CLI `netgate` (`status`, `list`, `add`, `remove`, `mode`, `confirm`, `panic`, `events`, `export`, `import`), giao diện egui (luật, nhật ký kết nối, ứng dụng đã thấy).
+- CLI `netgate` (`status`, `list`, `add`, `remove`, `mode`, `confirm`, `panic`, `events`, `export`, `import`) và giao diện egui (xem mục **Giao diện**).
 - Giao tiếp giữa CLI/giao diện và service qua named pipe cục bộ, chỉ SYSTEM và Administrators truy cập được. Không mở cổng TCP nào.
 
 ## Chưa làm / giới hạn thật
@@ -31,8 +33,8 @@ netgate import luat.json          # nhập luật từ file, chạy từ shell c
 ```
 
 Nhập là "được cả hoặc không gì cả": một luật sai thì cả file bị từ chối, luật trùng (cùng ứng dụng, chiều, hành động,
-phạm vi) được bỏ qua, luật đã hết hạn bị bỏ. File tối đa 1 MiB và 5000 luật; một lần nhập qua pipe chỉ chứa được vài trăm luật
-(giới hạn 64 KiB), file lớn hơn cần chia nhỏ. Chi tiết: quyết định D8 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+phạm vi) được bỏ qua, luật đã hết hạn bị bỏ. File tối đa 1 MiB và 5000 luật; một lần nhập đi qua pipe trong một yêu cầu tối
+đa 4 MiB (D17), nên đủ chỗ cho 5000 luật. Chi tiết: quyết định D8 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Phạm vi của luật chặn
 
@@ -46,8 +48,9 @@ netgate add --exe "C:\Path\App.exe" --addr 203.0.113.7           # chỉ địa 
 ```
 
 `--port` cần `--proto tcp|udp`; cổng 0 và dải ngược (A lớn hơn B) bị từ chối. Địa chỉ IPv4 chỉ áp dụng cho đường IPv4,
-địa chỉ IPv6 chỉ cho đường IPv6. `netgate list` hiển thị phạm vi của từng luật. Chưa kiểm chứng trên máy thật; xem
-quyết định D9 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+địa chỉ IPv6 chỉ cho đường IPv6. `netgate list` hiển thị phạm vi của từng luật. Đã chạy thử trên máy thật: TCP + cổng đích
+và địa chỉ đơn (`scripts/e2e.ps1`); chưa thử: dải cổng, UDP, IPv6. Với luật chiều **vào**, `--port` là cổng của phía đối
+diện, không phải cổng đang nghe của máy. Xem quyết định D9 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Chế độ allow-list (chặn mặc định)
 
@@ -68,6 +71,33 @@ dynamic); chế độ này không bao giờ tự bật khi service khởi độn
 Kết nối đầu tiên của một ứng dụng mới luôn thất bại (WFP không giữ kết nối để hỏi). Chi tiết: quyết định D10 trong
 [docs/DECISIONS.md](docs/DECISIONS.md).
 
+## Giao diện
+
+Chạy `netgate-ui.exe` **với quyền quản trị** (shortcut "netgate" trong Start menu do installer tạo đã tự xin quyền; không
+có quyền thì giao diện báo "access denied"). Giao diện có:
+
+- Bảng luật, tab nhật ký kết nối (lọc, tạm dừng, thời gian theo giờ máy), danh sách ứng dụng mới thấy.
+- Thêm luật chặn hoặc cho phép (Enter gửi form); nút **Xóa** cần bấm hai lần; **PANIC** hỏi xác nhận và nói rõ sẽ xóa bao
+  nhiêu luật (Enter xác nhận, Esc hủy).
+- Panel **Chế độ**: vào allow-list qua hộp thoại cảnh báo ("Tôi hiểu"), rồi nút **Giữ** với đếm ngược 60 giây; có nút quay
+  về block-list.
+- Từ một dòng nhật ký: nút **Chặn**, hoặc chuột phải vào ứng dụng (dùng trong form, sao chép đường dẫn, cho phép).
+- Mất kết nối: banner có hướng dẫn, các nút bị khóa, số liệu cũ bị xóa. Menu **Ngôn ngữ** (Tự động, English, Tiếng Việt).
+- Không có icon khay hệ thống (D4, D6).
+
+## Kiểm thử
+
+```powershell
+cargo test --workspace                          # logic, giao thức và test giao diện không cần cửa sổ
+.\scripts\e2e.ps1                               # E2E trên máy thật (PowerShell quản trị, sau cargo build --release)
+.\scripts\e2e.ps1 -IncludeAllowList             # thêm phần allow-list: có thể cắt mạng vài giây
+$env:NETGATE_UI_SNAPSHOTS = "$PWD\snaps"; cargo test -p netgate-ui render_tests -- --test-threads=1   # ảnh PNG các màn hình
+```
+
+`e2e.ps1` chỉ chặn một bản sao của curl, chỉ gọi tới 127.0.0.1, dùng thư mục cấu hình riêng và phiên WFP dynamic; báo cáo ở
+`target\e2e\report.txt`. Windows **không báo sự kiện cho lưu lượng loopback**: thử `netgate events` bằng kết nối tới địa chỉ LAN
+của máy. Test giao diện (`render_tests`) vẽ mọi màn hình với dữ liệu giả và kiểm tra không có nút nào tràn ra ngoài (D22).
+
 ## Dùng thử
 
 ```powershell
@@ -82,7 +112,7 @@ Quyết định: [docs/DECISIONS.md](docs/DECISIONS.md). Quy tắc làm việc: 
 
 | Thư mục | Nội dung |
 |---|---|
-| `crates/core` | mô hình luật, kiểm tra đường dẫn, cấu hình JSON ghi nguyên tử, giao thức IPC (không phụ thuộc Windows) |
+| `crates/core` | mô hình luật, kiểm tra đường dẫn, cấu hình JSON ghi nguyên tử, giao thức IPC, client pipe (API Windows chỉ dùng để kiểm tra phía server của pipe) |
 | `crates/wfp` | lớp `unsafe` mỏng trên WFP, mọi khối `unsafe` có chú thích `SAFETY` |
 | `crates/service` | service chạy quyền admin, giữ phiên WFP và named pipe |
 | `crates/cli` | lệnh `netgate` |
