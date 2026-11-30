@@ -44,7 +44,7 @@ if (Get-Process -Name 'netgate-service' -ErrorAction SilentlyContinue) {
     Log 'ABORT a netgate-service is already running; stop it first'; exit 3
 }
 
-function Ng([string[]]$a) {
+function Invoke-Ng([string[]]$a) {
     $o = & $ng @a 2>&1 | Out-String
     return [pscustomobject]@{ Code = $LASTEXITCODE; Out = $o.Trim() }
 }
@@ -98,12 +98,12 @@ try {
     $up = $false
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 500
-        $s = Ng @('status')
+        $s = Invoke-Ng @('status')
         if ($s.Code -eq 0) { $up = $true; break }
     }
-    Check 'service starts and answers on the pipe' $up ((Ng @('status')).Out)
+    Check 'service starts and answers on the pipe' $up ((Invoke-Ng @('status')).Out)
     if (-not $up) { throw 'service did not start' }
-    Info ("status: " + (Ng @('status')).Out)
+    Info ("status: " + (Invoke-Ng @('status')).Out)
 
     # --- the data folder must be restricted to SYSTEM and Administrators ---
     $acl = (& icacls (Join-Path $dataDir 'netgate') 2>&1 | Out-String)
@@ -111,26 +111,26 @@ try {
     Check 'data folder grants nothing to Users/Everyone/Authenticated Users' (-not ($acl -match 'Users|Everyone|Authenticated')) $acl
 
     # --- export / import ---
-    $r = Ng @('add', '--exe', $copy, '--out')
+    $r = Invoke-Ng @('add', '--exe', $copy, '--out')
     $exp = Join-Path $work 'rules.json'
     Remove-Item -LiteralPath $exp -ErrorAction SilentlyContinue
-    $e = Ng @('export', $exp)
+    $e = Invoke-Ng @('export', $exp)
     Check 'export writes a file' ($e.Code -eq 0 -and (Test-Path -LiteralPath $exp)) $e.Out
-    $p = Ng @('panic')
+    $p = Invoke-Ng @('panic')
     Check 'panic succeeds' ($p.Code -eq 0) $p.Out
     Start-Sleep -Milliseconds 500
     Check 'after panic the copy reaches the server' (Try-Curl $copy $url)
-    Check 'after panic the list is empty' (-not ((Ng @('list')).Out -match 'ngtest-curl'))
-    $i = Ng @('import', $exp)
+    Check 'after panic the list is empty' (-not ((Invoke-Ng @('list')).Out -match 'ngtest-curl'))
+    $i = Invoke-Ng @('import', $exp)
     Check 'import restores the rule' ($i.Code -eq 0) $i.Out
     Start-Sleep -Milliseconds 500
     Check 'imported rule blocks again' (-not (Try-Curl $copy $url))
-    [void](Ng @('panic'))
+    [void](Invoke-Ng @('panic'))
 
     # --- temporary rule: started right after the panic tests (panic deletes every rule), checked
     # at the very end, so its 60 s run while all the other tests execute ---
     $tmpAdded = $false
-    $r = Ng @('add', '--exe', $copy2, '--out', '--minutes', '1')
+    $r = Invoke-Ng @('add', '--exe', $copy2, '--out', '--minutes', '1')
     Check 'add 1-minute temporary rule' ($r.Code -eq 0) $r.Out
     $tmpAdded = ($r.Code -eq 0)
     Start-Sleep -Milliseconds 500
@@ -138,76 +138,76 @@ try {
     $tmpStart = [Diagnostics.Stopwatch]::StartNew()
 
     # --- plain block rule ---
-    $r = Ng @('add', '--exe', $copy, '--out')
+    $r = Invoke-Ng @('add', '--exe', $copy, '--out')
     Check 'add block rule (outbound)' ($r.Code -eq 0 -and $r.Out -match 'added') $r.Out
     $id = if ($r.Out -match 'rule (\d+) added') { $Matches[1] } else { '0' }
     Start-Sleep -Milliseconds 500
     Check 'blocked copy can NOT reach the server' (-not (Try-Curl $copy $url))
     Check 'other process (system curl) still reaches the server' (Try-Curl (Join-Path $env:SystemRoot 'System32\curl.exe') $url)
-    $l = Ng @('list')
+    $l = Invoke-Ng @('list')
     Check 'list shows the rule' ($l.Out -match [regex]::Escape('ngtest-curl.exe')) $l.Out
-    $ev = Ng @('events')
+    $ev = Invoke-Ng @('events')
     Info ("events after a blocked attempt: " + $ev.Out.Replace("`n", ' | '))
 
-    $r = Ng @('remove', $id)
+    $r = Invoke-Ng @('remove', $id)
     Check 'remove rule' ($r.Code -eq 0) $r.Out
     Start-Sleep -Milliseconds 500
     Check 'after remove the copy reaches the server again' (Try-Curl $copy $url)
 
     # --- scopes ---
-    $r = Ng @('add', '--exe', $copy, '--out', '--proto', 'tcp', '--port', "$port")
+    $r = Invoke-Ng @('add', '--exe', $copy, '--out', '--proto', 'tcp', '--port', "$port")
     Check 'add scoped rule (tcp + the right port)' ($r.Code -eq 0) $r.Out
     $id = if ($r.Out -match 'rule (\d+) added') { $Matches[1] } else { '0' }
     Start-Sleep -Milliseconds 500
     Check 'scoped rule blocks the matching port' (-not (Try-Curl $copy $url))
-    [void](Ng @('remove', $id))
+    [void](Invoke-Ng @('remove', $id))
     $other = $port + 1
-    $r = Ng @('add', '--exe', $copy, '--out', '--proto', 'tcp', '--port', "$other")
+    $r = Invoke-Ng @('add', '--exe', $copy, '--out', '--proto', 'tcp', '--port', "$other")
     Check 'add scoped rule (another port)' ($r.Code -eq 0) $r.Out
     $id = if ($r.Out -match 'rule (\d+) added') { $Matches[1] } else { '0' }
     Start-Sleep -Milliseconds 500
     Check 'scoped rule for another port does NOT block this port' (Try-Curl $copy $url)
-    [void](Ng @('remove', $id))
-    $r = Ng @('add', '--exe', $copy, '--out', '--addr', '127.0.0.1')
+    [void](Invoke-Ng @('remove', $id))
+    $r = Invoke-Ng @('add', '--exe', $copy, '--out', '--addr', '127.0.0.1')
     Check 'add scoped rule (address 127.0.0.1)' ($r.Code -eq 0) $r.Out
     $id = if ($r.Out -match 'rule (\d+) added') { $Matches[1] } else { '0' }
     Start-Sleep -Milliseconds 500
     Check 'address scope blocks 127.0.0.1' (-not (Try-Curl $copy $url))
-    [void](Ng @('remove', $id))
+    [void](Invoke-Ng @('remove', $id))
 
     # --- a stuck client must not block the service (it is dropped after ~5 s) ---
     $hung = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'netgate', [System.IO.Pipes.PipeDirection]::InOut)
     try {
         $hung.Connect(3000)   # connects and then sends nothing
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        $s = Ng @('status')   # waits (pipe busy) until the service drops the stuck client
+        $s = Invoke-Ng @('status')   # waits (pipe busy) until the service drops the stuck client
         Check 'stuck client does not block other clients for long' ($s.Code -eq 0 -and $sw.Elapsed.TotalSeconds -lt 15) ("code {0} after {1:N1} s: {2}" -f $s.Code, $sw.Elapsed.TotalSeconds, $s.Out)
     }
     catch { Check 'stuck client test could run' $false $_.Exception.Message }
     finally { $hung.Dispose() }
 
     # --- refusals ---
-    $m = Ng @('mode', 'allow_list')
+    $m = Invoke-Ng @('mode', 'allow_list')
     Check 'allow_list without --yes is refused locally (exit 2)' ($m.Code -eq 2) $m.Out
 
     # --- allow-list (opt-in: can cut the network for a few seconds) ---
     if ($IncludeAllowList) {
         Info 'ALLOW-LIST PHASE: the network may drop for a few seconds'
-        $a = Ng @('mode', 'allow_list', '--yes')
+        $a = Invoke-Ng @('mode', 'allow_list', '--yes')
         Check 'enter allow-list mode' ($a.Code -eq 0) $a.Out
         Start-Sleep -Milliseconds 800
         Check 'allow-list: loopback still works for the not-allowed copy (fixed permit)' (Try-Curl $copy $url)
-        $st = Ng @('status')
+        $st = Invoke-Ng @('status')
         Check 'status shows a pending confirmation' ($st.Out -match 'confirmation pending') $st.Out
-        $b = Ng @('mode', 'block_list')
+        $b = Invoke-Ng @('mode', 'block_list')
         Check 'leave allow-list (block_list)' ($b.Code -eq 0) $b.Out
         Start-Sleep -Milliseconds 500
         # Auto-revert: enter again and do NOT confirm; the service must revert within ~65 s.
-        $a = Ng @('mode', 'allow_list', '--yes')
+        $a = Invoke-Ng @('mode', 'allow_list', '--yes')
         Check 're-enter allow-list for the auto-revert test' ($a.Code -eq 0) $a.Out
         Info 'not confirming: waiting 66 s for the automatic revert...'
         Start-Sleep -Seconds 66
-        $st = Ng @('status')
+        $st = Invoke-Ng @('status')
         Check 'unconfirmed allow-list reverted to BlockList by itself' ($st.Out -match 'BlockList') $st.Out
     }
     else {
@@ -219,7 +219,7 @@ try {
         $left = 70 - [int]$tmpStart.Elapsed.TotalSeconds
         if ($left -gt 0) { Info "waiting $left s more for the temporary rule to expire..."; Start-Sleep -Seconds $left }
         Check 'temporary rule expired by itself and traffic flows again' (Try-Curl $copy2 $url)
-        Check 'expired rule is gone from the list' (-not ((Ng @('list')).Out -match 'ngtest-curl2'))
+        Check 'expired rule is gone from the list' (-not ((Invoke-Ng @('list')).Out -match 'ngtest-curl2'))
     }
 }
 catch {
@@ -228,7 +228,7 @@ catch {
 }
 finally {
     # Always leave the machine clean: panic, stop the service (its dynamic session drops every filter).
-    try { [void](Ng @('panic')) } catch { }
+    try { [void](Invoke-Ng @('panic')) } catch { }
     if ($svcProc -and -not $svcProc.HasExited) { Stop-Process -Id $svcProc.Id -Force -ErrorAction SilentlyContinue }
     Get-Process -Name 'netgate-service' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     if ($server) { Stop-Job $server -ErrorAction SilentlyContinue; Remove-Job $server -Force -ErrorAction SilentlyContinue }
