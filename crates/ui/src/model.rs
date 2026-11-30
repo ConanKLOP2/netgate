@@ -315,6 +315,17 @@ pub fn build_rule(
     })
 }
 
+/// Lower-cased exe paths that already have a rule (for marking log rows).
+pub fn ruled_exes(rules: &[Rule]) -> std::collections::HashSet<String> {
+    rules
+        .iter()
+        .filter_map(|r| match &r.app {
+            AppId::Exe(p) => Some(p.to_lowercase()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Seconds left until `deadline` (a local unix time); 0 once passed.
 pub fn secs_left(deadline: u64, now: u64) -> u64 {
     deadline.saturating_sub(now)
@@ -501,6 +512,15 @@ mod tests {
         assert_eq!(secs_left(100, 40), 60);
         assert_eq!(secs_left(100, 100), 0);
         assert_eq!(secs_left(100, 500), 0);
+    }
+
+    #[test]
+    fn ruled_exes_are_lowercase_exe_paths_only() {
+        let mut service = rule_for(r"C:\A.exe");
+        service.app = AppId::Service("svc".into());
+        let set = ruled_exes(&[rule_for(r"C:\Tools\Curl.EXE"), service]);
+        assert_eq!(set.len(), 1);
+        assert!(set.contains(r"c:\tools\curl.exe"));
     }
 
     #[test]
