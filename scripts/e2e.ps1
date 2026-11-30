@@ -105,6 +105,33 @@ try {
     if (-not $up) { throw 'service did not start' }
     Info ("status: " + (Ng @('status')).Out)
 
+    # --- export / import ---
+    $r = Ng @('add', '--exe', $copy, '--out')
+    $exp = Join-Path $work 'rules.json'
+    Remove-Item -LiteralPath $exp -ErrorAction SilentlyContinue
+    $e = Ng @('export', $exp)
+    Check 'export writes a file' ($e.Code -eq 0 -and (Test-Path -LiteralPath $exp)) $e.Out
+    $p = Ng @('panic')
+    Check 'panic succeeds' ($p.Code -eq 0) $p.Out
+    Start-Sleep -Milliseconds 500
+    Check 'after panic the copy reaches the server' (Try-Curl $copy $url)
+    Check 'after panic the list is empty' (-not ((Ng @('list')).Out -match 'ngtest-curl'))
+    $i = Ng @('import', $exp)
+    Check 'import restores the rule' ($i.Code -eq 0) $i.Out
+    Start-Sleep -Milliseconds 500
+    Check 'imported rule blocks again' (-not (Try-Curl $copy $url))
+    [void](Ng @('panic'))
+
+    # --- temporary rule: started right after the panic tests (panic deletes every rule), checked
+    # at the very end, so its 60 s run while all the other tests execute ---
+    $tmpAdded = $false
+    $r = Ng @('add', '--exe', $copy2, '--out', '--minutes', '1')
+    Check 'add 1-minute temporary rule' ($r.Code -eq 0) $r.Out
+    $tmpAdded = ($r.Code -eq 0)
+    Start-Sleep -Milliseconds 500
+    Check 'temporary rule blocks now' (-not (Try-Curl $copy2 $url))
+    $tmpStart = [Diagnostics.Stopwatch]::StartNew()
+
     # --- plain block rule ---
     $r = Ng @('add', '--exe', $copy, '--out')
     Check 'add block rule (outbound)' ($r.Code -eq 0 -and $r.Out -match 'added') $r.Out
@@ -143,36 +170,9 @@ try {
     Check 'address scope blocks 127.0.0.1' (-not (Try-Curl $copy $url))
     [void](Ng @('remove', $id))
 
-    # --- export / import ---
-    $r = Ng @('add', '--exe', $copy, '--out')
-    $exp = Join-Path $work 'rules.json'
-    Remove-Item -LiteralPath $exp -ErrorAction SilentlyContinue
-    $e = Ng @('export', $exp)
-    Check 'export writes a file' ($e.Code -eq 0 -and (Test-Path -LiteralPath $exp)) $e.Out
-    $p = Ng @('panic')
-    Check 'panic succeeds' ($p.Code -eq 0) $p.Out
-    Start-Sleep -Milliseconds 500
-    Check 'after panic the copy reaches the server' (Try-Curl $copy $url)
-    Check 'after panic the list is empty' (-not ((Ng @('list')).Out -match 'ngtest-curl'))
-    $i = Ng @('import', $exp)
-    Check 'import restores the rule' ($i.Code -eq 0) $i.Out
-    Start-Sleep -Milliseconds 500
-    Check 'imported rule blocks again' (-not (Try-Curl $copy $url))
-    [void](Ng @('panic'))
-
     # --- refusals ---
     $m = Ng @('mode', 'allow_list')
     Check 'allow_list without --yes is refused locally (exit 2)' ($m.Code -eq 2) $m.Out
-
-    # --- temporary rule: started here, checked at the very end so its 60 s overlap with the
-    # allow-list waits below (added after the last panic, which would delete it) ---
-    $tmpAdded = $false
-    $r = Ng @('add', '--exe', $copy2, '--out', '--minutes', '1')
-    Check 'add 1-minute temporary rule' ($r.Code -eq 0) $r.Out
-    $tmpAdded = ($r.Code -eq 0)
-    Start-Sleep -Milliseconds 500
-    Check 'temporary rule blocks now' (-not (Try-Curl $copy2 $url))
-    $tmpStart = [Diagnostics.Stopwatch]::StartNew()
 
     # --- allow-list (opt-in: can cut the network for a few seconds) ---
     if ($IncludeAllowList) {
