@@ -158,6 +158,10 @@ pub struct Controller<E: Enforcer> {
     revert_error: Option<String>,
     /// Rules that were stored but could not be enforced at the last start.
     not_enforced: usize,
+    /// The last PANIC did not finish: some listed rules may have lost their filters already.
+    panic_failed: bool,
+    /// Why allow-list mode could not be entered at start although it was asked for.
+    startup_issue: Option<String>,
 }
 
 /// What this version can actually enforce. Everything else is refused, never silently stored.
@@ -178,6 +182,8 @@ impl<E: Enforcer> Controller<E> {
             pending_until: None,
             revert_error: None,
             not_enforced: 0,
+            panic_failed: false,
+            startup_issue: None,
         }
     }
 
@@ -220,6 +226,7 @@ impl<E: Enforcer> Controller<E> {
         self.revert_error = None;
         let mut warnings = Vec::new();
         self.not_enforced = 0;
+        self.startup_issue = None;
         for r in &self.cfg.rules {
             if let Some(why) = unsupported(r) {
                 warnings.push(format!("rule {} skipped: {why}", r.id));
@@ -241,6 +248,9 @@ impl<E: Enforcer> Controller<E> {
                 self.cfg.mode = Mode::BlockList;
                 warnings.push(format!(
                     "could not enter allow-list mode at start, using block_list: {e}"
+                ));
+                self.startup_issue = Some(format!(
+                    "allow-list mode was asked for at start but could not be entered, running in block-list mode ({e})"
                 ));
             }
         }
@@ -471,12 +481,14 @@ impl<E: Enforcer> Controller<E> {
                 self.cfg.mode = Mode::BlockList;
                 self.pending_until = None;
                 self.revert_error = None;
+                self.panic_failed = false;
                 (
                     Response::ok(format!("panic: {n} filter(s) removed, all rules cleared")),
                     true,
                 )
             }
             Err(e) if was_allow && left.is_ok() => {
+                self.panic_failed = true;
                 self.cfg.mode = Mode::BlockList;
                 self.pending_until = None;
                 self.revert_error = None;
@@ -488,6 +500,7 @@ impl<E: Enforcer> Controller<E> {
                 )
             }
             Err(e) => {
+                self.panic_failed = true;
                 if was_allow {
                     // Still on and possibly confirmed: make the tick retry leaving every second
                     // (an already expired deadline), so a failed panic can never strand the mode.
@@ -506,6 +519,15 @@ impl<E: Enforcer> Controller<E> {
                 "{} stored rule(s) were not enforced at start",
                 self.not_enforced
             ));
+        }
+        if self.panic_failed {
+            parts.push(
+                "the last PANIC did not finish: some listed rules may no longer be enforced, run panic again"
+                    .to_string(),
+            );
+        }
+        if let Some(why) = &self.startup_issue {
+            parts.push(why.clone());
         }
         if self.pending_secs_left(now) == Some(0) {
             parts.push("allow-list mode is reverting to block-list".to_string());
@@ -554,6 +576,10 @@ impl<E: Enforcer> Controller<E> {
                 instance: self.instance,
                 warning: self.warning(now),
             },
+            // A rule that is already over would be reported as added and vanish at the next tick.
+            Request::Add { rule } if rule.is_expired(now) => {
+                Response::err("rule has already expired (its end time is in the past)")
+            }
             Request::Add { rule } => match self.add_rule(rule) {
                 Ok(id) => {
                     changed = true;
@@ -1612,5 +1638,56 @@ mod tests {
         let r = import_with(&mut c, vec![exe_rule(r"C:\a.exe"), shorter]);
         assert!(!is_err(&r), "{r:?}");
         assert_eq!(c.cfg.rules.len(), 2);
+    }
+
+    #[test]
+    fn add_of_an_already_expired_rule_is_refused() {
+        let mut c = ctl();
+        let mut r = exe_rule(r"C:\a.exe");
+        r.expires_at = Some(100);
+        let (resp, changed) = c.handle(Request::Add { rule: r.clone() }, 200);
+        assert!(is_err(&resp) && !changed);
+        assert!(c.cfg.rules.is_empty());
+        let (resp, changed) = c.handle(Request::Add { rule: r }, 50);
+        assert!(!is_err(&resp) && changed);
+    }
+
+    #[test]
+    fn a_failed_panic_is_a_warning_until_a_panic_succeeds() {
+        let mut c = ctl();
+        c.handle(
+            Request::Add {
+                rule: exe_rule(r"C:\a.exe"),
+            },
+            0,
+        );
+        c.enforcer.fail_panic = true;
+        let (resp, _) = c.handle(Request::Panic, 0);
+        assert!(is_err(&resp));
+        let (r, _) = c.handle(Request::List, 0);
+        assert!(matches!(
+            r,
+            Response::State { warning: Some(ref w), .. } if w.contains("PANIC")
+        ));
+        c.enforcer.fail_panic = false;
+        let (resp, _) = c.handle(Request::Panic, 0);
+        assert!(!is_err(&resp));
+        let (r, _) = c.handle(Request::List, 0);
+        assert!(matches!(r, Response::State { warning: None, .. }));
+    }
+
+    #[test]
+    fn allow_list_that_could_not_start_is_a_warning_for_the_ui() {
+        let fake = Fake {
+            fail_enter: true,
+            ..Fake::default()
+        };
+        let mut c = Controller::new(cfg_with_allow_mode(true), fake);
+        c.startup(0);
+        let (r, _) = c.handle(Request::List, 0);
+        assert!(matches!(
+            r,
+            Response::State { warning: Some(ref w), .. } if w.contains("allow-list mode was asked for at start")
+        ));
     }
 }

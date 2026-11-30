@@ -297,3 +297,10 @@ Reverse: revert the PR.
 - SECURITY.md: supported versions added and a note that private reporting must be enabled in the repository settings (it is OFF now; a repository admin has to switch it on). A local path of another project was removed from BRIEF.md and DESIGN.md.
 - Not verified: the new release workflow has never run (needs a tag); the audit job and the licence step run for the first time in CI.
 Reverse: revert the PR.
+
+### D29: fourth review round, part 2 (core and CLI)
+- `Add` of a rule whose end time is already past is refused ("rule has already expired") instead of answering "added" and removing it at the next tick.
+- `State.warning` also reports: the last PANIC did not finish (some listed rules may have lost their filters; cleared by a PANIC that succeeds) and an allow-list mode that was asked for at start but could not be entered (a stale allow rule whose exe is gone makes `enter_allow_list` fail safely; before, only the service console said so).
+- CLI: arguments are read lossily (`args_os`), so a non-Unicode argument no longer panics; words after a complete command (`netgate remove 3 4`, `netgate status x`) are an error.
+- Reviewed and left: the controller mutex under a slow import (the single pipe instance is the real bottleneck; the canonicalize stall is now bounded, D28).
+Reverse: revert the PR.
