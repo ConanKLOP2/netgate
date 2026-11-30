@@ -15,9 +15,32 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use worker::{Cmd, Msg, Worker};
 
-const GREEN: egui::Color32 = egui::Color32::from_rgb(40, 160, 60);
-const RED: egui::Color32 = egui::Color32::from_rgb(200, 60, 40);
-const GREY: egui::Color32 = egui::Color32::from_rgb(150, 150, 150);
+/// Background of filled buttons; the text on them is always white (readable on both themes).
+const RED_FILL: egui::Color32 = egui::Color32::from_rgb(176, 32, 32);
+const GREEN_FILL: egui::Color32 = egui::Color32::from_rgb(30, 120, 50);
+const GREY: egui::Color32 = egui::Color32::from_rgb(140, 140, 140);
+
+/// Text colours that keep their contrast on the dark and on the light theme.
+fn red(ui: &egui::Ui) -> egui::Color32 {
+    if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(255, 120, 100)
+    } else {
+        egui::Color32::from_rgb(170, 30, 20)
+    }
+}
+
+fn green(ui: &egui::Ui) -> egui::Color32 {
+    if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(110, 220, 130)
+    } else {
+        egui::Color32::from_rgb(20, 110, 40)
+    }
+}
+
+/// White label text for a filled button.
+fn on_fill(text: &str) -> egui::RichText {
+    egui::RichText::new(text).color(egui::Color32::WHITE)
+}
 /// How long a result message stays under the top bar.
 const NOTICE_SECS: u64 = 10;
 /// How long a first click on Remove stays armed.
@@ -256,8 +279,8 @@ impl App {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let (color, status) = match &self.link {
                     Link::Connecting => (GREY, self.t(Key::StatusConnecting).to_string()),
-                    Link::Up => (GREEN, self.t(Key::StatusConnected).to_string()),
-                    Link::Down(_) => (RED, self.t(Key::StatusDisconnected).to_string()),
+                    Link::Up => (green(ui), self.t(Key::StatusConnected).to_string()),
+                    Link::Down(_) => (red(ui), self.t(Key::StatusDisconnected).to_string()),
                 };
                 ui.label(egui::RichText::new("●").color(color).size(20.0));
                 ui.label(egui::RichText::new(status).strong());
@@ -290,7 +313,7 @@ impl App {
         }
         if let Some(n) = &self.notice {
             ui.add_space(4.0);
-            let color = if n.is_error() { RED } else { GREEN };
+            let color = if n.is_error() { red(ui) } else { green(ui) };
             ui.colored_label(color, n.text(self.lang));
         }
     }
@@ -360,7 +383,10 @@ impl App {
         }
         ui.add_space(4.0);
         if self.action == RuleAction::Allow && self.mode == Some(Mode::BlockList) {
-            ui.colored_label(RED, egui::RichText::new(self.t(Key::AllowInactive)).small());
+            ui.colored_label(
+                red(ui),
+                egui::RichText::new(self.t(Key::AllowInactive)).small(),
+            );
         }
         ui.label(egui::RichText::new(self.t(Key::AddNote)).small().weak());
     }
@@ -401,15 +427,15 @@ impl App {
                 ui.add_space(6.0);
                 match pending {
                     Some(0) => {
-                        ui.colored_label(RED, self.t(Key::RevertingBanner));
+                        ui.colored_label(red(ui), self.t(Key::RevertingBanner));
                     }
                     Some(left) => {
                         ui.colored_label(
-                            RED,
+                            red(ui),
                             tr_fmt(self.lang, Key::PendingBanner, &[&left.to_string()]),
                         );
-                        let keep = egui::Button::new(self.t(Key::KeepButton))
-                            .fill(GREEN)
+                        let keep = egui::Button::new(on_fill(self.t(Key::KeepButton)))
+                            .fill(GREEN_FILL)
                             .min_size(egui::vec2(ui.available_width(), 34.0));
                         if ui.add_enabled(idle, keep).clicked() {
                             self.send(Cmd::Confirm);
@@ -443,13 +469,13 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.set_max_width(420.0);
-                ui.colored_label(RED, self.t(Key::ConfirmWarning));
+                ui.colored_label(red(ui), self.t(Key::ConfirmWarning));
                 ui.add_space(8.0);
                 let understand = tr(self.lang, Key::ConfirmUnderstand);
                 ui.checkbox(&mut self.confirm_understood, understand);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let ok = egui::Button::new(self.t(Key::ConfirmEnable)).fill(RED);
+                    let ok = egui::Button::new(on_fill(self.t(Key::ConfirmEnable))).fill(RED_FILL);
                     if ui.add_enabled(self.confirm_understood, ok).clicked() {
                         enable = true;
                     }
@@ -486,10 +512,11 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.set_max_width(420.0);
-                ui.colored_label(RED, warn);
+                ui.colored_label(red(ui), warn);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let ok = ui.add(egui::Button::new(self.t(Key::PanicNow)).fill(RED));
+                    let ok =
+                        ui.add(egui::Button::new(on_fill(self.t(Key::PanicNow))).fill(RED_FILL));
                     if focus {
                         // Enter confirms right away: PANIC is an emergency button.
                         ok.request_focus();
@@ -526,55 +553,71 @@ impl App {
             let idle = self.idle();
             let mut remove = None;
             let mut arm = None;
-            egui::ScrollArea::both()
+            let row_h = ui.spacing().interact_size.y;
+            // Fixed columns; the app column takes the rest and truncates long paths (full path
+            // on hover), so Expires and Remove never leave the screen.
+            let [w_id, w_dir, w_act, w_exp, w_btn] = [46.0, 90.0, 90.0, 120.0, 100.0];
+            let gaps = ui.spacing().item_spacing.x * 6.0;
+            let w_app =
+                (ui.available_width() - (w_id + w_dir + w_act + w_exp + w_btn) - gaps - 20.0)
+                    .max(180.0);
+            ui.horizontal(|ui| {
+                for (w, k) in [
+                    (w_id, Key::ColId),
+                    (w_app, Key::ColApp),
+                    (w_dir, Key::ColDirection),
+                    (w_act, Key::ColAction),
+                    (w_exp, Key::ColExpires),
+                ] {
+                    ui.add_sized(
+                        [w, row_h],
+                        egui::Label::new(egui::RichText::new(tr(lang, k)).strong()),
+                    );
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical()
                 .id_salt("rules_scroll")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    egui::Grid::new("rules")
-                        .striped(true)
-                        .spacing([18.0, 8.0])
-                        .show(ui, |ui| {
-                            for h in [
-                                Key::ColId,
-                                Key::ColApp,
-                                Key::ColDirection,
-                                Key::ColAction,
-                                Key::ColExpires,
-                            ] {
-                                ui.strong(tr(lang, h));
+                .auto_shrink([false, false])
+                .show_rows(ui, row_h, self.rules.len(), |ui, range| {
+                    for r in &self.rules[range] {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([w_id, row_h], egui::Label::new(r.id.to_string()));
+                            let app = model::app_label(&r.app, lang);
+                            ui.add_sized([w_app, row_h], egui::Label::new(&app).truncate())
+                                .on_hover_text(&app);
+                            ui.add_sized(
+                                [w_dir, row_h],
+                                egui::Label::new(model::direction_label(r.direction, lang)),
+                            );
+                            ui.add_sized(
+                                [w_act, row_h],
+                                egui::Label::new(model::action_label(r.action, lang)),
+                            );
+                            ui.add_sized(
+                                [w_exp, row_h],
+                                egui::Label::new(model::format_remaining(r.expires_at, now, lang)),
+                            );
+                            let armed = self.pending_remove.is_some_and(|(id, at)| {
+                                id == r.id && at.elapsed().as_secs() < REMOVE_ARM_SECS
+                            });
+                            let mut b = egui::Button::new(if armed {
+                                on_fill(tr(lang, Key::RemoveConfirm))
+                            } else {
+                                egui::RichText::new(tr(lang, Key::Remove))
+                            });
+                            if armed {
+                                b = b.fill(RED_FILL);
                             }
-                            ui.label("");
-                            ui.end_row();
-                            for r in &self.rules {
-                                ui.label(r.id.to_string());
-                                ui.label(model::app_label(&r.app, lang));
-                                ui.label(model::direction_label(r.direction, lang));
-                                ui.label(model::action_label(r.action, lang));
-                                ui.label(model::format_remaining(r.expires_at, now, lang));
-                                let armed = self.pending_remove.is_some_and(|(id, at)| {
-                                    id == r.id && at.elapsed().as_secs() < REMOVE_ARM_SECS
-                                });
-                                let mut b = egui::Button::new(tr(
-                                    lang,
-                                    if armed {
-                                        Key::RemoveConfirm
-                                    } else {
-                                        Key::Remove
-                                    },
-                                ));
+                            if ui.add_enabled(idle, b).clicked() {
                                 if armed {
-                                    b = b.fill(RED);
+                                    remove = Some(r.id);
+                                } else {
+                                    arm = Some(r.id);
                                 }
-                                if ui.add_enabled(idle, b).clicked() {
-                                    if armed {
-                                        remove = Some(r.id);
-                                    } else {
-                                        arm = Some(r.id);
-                                    }
-                                }
-                                ui.end_row();
                             }
                         });
+                    }
                 });
             if let Some(id) = arm {
                 self.pending_remove = Some((id, std::time::Instant::now()));
@@ -612,34 +655,60 @@ impl App {
             let idle = self.idle();
             let ruled = model::ruled_exes(&self.rules);
             let mut action: Option<LogAction> = None;
-            egui::ScrollArea::both()
-                .id_salt("log_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    egui::Grid::new("log")
-                        .striped(true)
-                        .spacing([18.0, 6.0])
-                        .show(ui, |ui| {
-                            for h in [
-                                Key::ColTime,
-                                Key::ColKind,
-                                Key::ColApp,
-                                Key::ColProto,
-                                Key::ColRemote,
-                                Key::ColAction,
-                            ] {
-                                ui.strong(tr(lang, h));
-                            }
-                            ui.end_row();
-                            for r in self.log.filtered(&self.filter, lang) {
-                                ui.label(&r.time);
+            {
+                let rows: Vec<&model::LogRow> = self.log.filtered(&self.filter, lang).collect();
+                let row_h = ui.spacing().interact_size.y;
+                let [w_time, w_kind, w_proto, w_remote, w_act] = [70.0, 80.0, 70.0, 190.0, 100.0];
+                let gaps = ui.spacing().item_spacing.x * 6.0;
+                let w_app = (ui.available_width()
+                    - (w_time + w_kind + w_proto + w_remote + w_act)
+                    - gaps
+                    - 20.0)
+                    .max(160.0);
+                ui.horizontal(|ui| {
+                    for (w, k) in [
+                        (w_time, Key::ColTime),
+                        (w_kind, Key::ColKind),
+                        (w_app, Key::ColApp),
+                        (w_proto, Key::ColProto),
+                        (w_remote, Key::ColRemote),
+                        (w_act, Key::ColAction),
+                    ] {
+                        ui.add_sized(
+                            [w, row_h],
+                            egui::Label::new(egui::RichText::new(tr(lang, k)).strong()),
+                        );
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("log_scroll")
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_h, rows.len(), |ui, range| {
+                        for r in &rows[range] {
+                            ui.horizontal(|ui| {
+                                ui.add_sized([w_time, row_h], egui::Label::new(&r.time));
                                 let color = match r.kind {
-                                    EventKind::Drop => RED,
-                                    EventKind::Allow => GREEN,
+                                    EventKind::Drop => red(ui),
+                                    EventKind::Allow => green(ui),
                                 };
-                                ui.colored_label(color, tr(lang, model::kind_key(r.kind)));
+                                ui.add_sized(
+                                    [w_kind, row_h],
+                                    egui::Label::new(
+                                        egui::RichText::new(tr(lang, model::kind_key(r.kind)))
+                                            .color(color),
+                                    ),
+                                );
                                 let known = r.app != "?";
-                                ui.label(&r.app).context_menu(|ui| {
+                                // Sense::click so the right-click menu works on the label.
+                                ui.add_sized(
+                                    [w_app, row_h],
+                                    egui::Label::new(&r.app)
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(&r.app)
+                                .context_menu(|ui| {
                                     if !known {
                                         return;
                                     }
@@ -657,22 +726,31 @@ impl App {
                                         ui.close();
                                     }
                                 });
-                                ui.label(&r.proto);
-                                ui.label(&r.remote);
+                                ui.add_sized([w_proto, row_h], egui::Label::new(&r.proto));
+                                ui.add_sized(
+                                    [w_remote, row_h],
+                                    egui::Label::new(&r.remote).truncate(),
+                                )
+                                .on_hover_text(&r.remote);
                                 if !known {
-                                    ui.label("");
+                                    ui.add_space(w_act);
                                 } else if ruled.contains(&r.app.to_lowercase()) {
-                                    ui.weak(tr(lang, Key::LogHasRule));
+                                    ui.add_sized(
+                                        [w_act, row_h],
+                                        egui::Label::new(
+                                            egui::RichText::new(tr(lang, Key::LogHasRule)).weak(),
+                                        ),
+                                    );
                                 } else {
                                     let b = egui::Button::new(tr(lang, Key::BlockShort));
                                     if ui.add_enabled(idle, b).clicked() {
                                         action = Some(LogAction::Block(r.app.clone()));
                                     }
                                 }
-                                ui.end_row();
-                            }
-                        });
-                });
+                            });
+                        }
+                    });
+            }
             if let Some(a) = action {
                 self.apply_log_action(ui.ctx(), a);
             }
@@ -815,7 +893,7 @@ impl eframe::App for App {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.colored_label(
-                            RED,
+                            red(ui),
                             egui::RichText::new(tr(lang, Key::DownTitle)).strong(),
                         );
                         ui.label(detail);

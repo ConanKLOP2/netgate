@@ -226,3 +226,10 @@ Reverse: revert the PR.
 - Each log row has an Action cell: a Block button (outbound, permanent, same as the new-apps list) or "has a rule" when the exe already has one; rows without a known app have neither. Right-click on the app cell: use in the add-rule form, copy path, allow (outbound). Allow only takes effect in allow-list mode (the add form warns about it; the menu item does not).
 - Not verified on screen; only unit test for `ruled_exes` and a 6 s smoke start.
 Reverse: revert the PR.
+
+### D20: UI tables and colours
+- Rules and Log tables are virtualised (`ScrollArea::show_rows`, fixed row height) with fixed-width columns; the app and remote columns truncate (full text on hover), so Expires, Action and Remove stay on screen with long paths and thousands of rows. No new dependency (no `egui_extras`).
+- The log app cell uses `Sense::click`, otherwise the right-click menu added in D19 would not react to clicks.
+- Colours: text colours depend on the theme (`red(ui)`, `green(ui)`), filled buttons use darker fills with white text.
+- Not verified on screen (needs a running service for filled tables); unit tests and a 6 s smoke start only.
+Reverse: revert the PR.
