@@ -1,7 +1,7 @@
 use netgate_core::proto::{
     read_line_max, Controller, Enforcer, Request, Response, MAX_REPLY, MAX_REQUEST, PIPE_NAME,
 };
-use netgate_core::{Config, Direction, EventLog, Rule};
+use netgate_core::{Config, ConfigError, Direction, EventLog, Rule};
 use netgate_wfp::events::Subscription;
 use netgate_wfp::{Dir, Engine};
 use std::collections::HashMap;
@@ -253,27 +253,74 @@ fn config_path() -> Result<PathBuf, String> {
     Ok(dir.join("config.json"))
 }
 
+/// Moves a config file we will not use aside under a name that never overwrites an older one.
+fn quarantine(path: &std::path::Path, why: &str) {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let bad = path.with_extension(format!("json.bad.{stamp}"));
+    let kept = std::fs::rename(path, &bad).is_ok();
+    eprintln!(
+        "WARNING: config not used ({why}); starting with the default config{}",
+        if kept {
+            format!(", the old file was kept as {}", bad.display())
+        } else {
+            " (the old file could not be moved aside)".to_string()
+        }
+    );
+}
+
+/// Loads the config, never keeping the service down: running unprotected is worse than losing the
+/// rules. A file that cannot be trusted or parsed (foreign owner, corrupt, newer version) is kept
+/// aside as `config.json.bad.<time>`; a read error that may be temporary (an antivirus scan or a
+/// backup holding the file at boot) is retried and, if it persists, the file is left untouched
+/// (a copy is saved) and the service starts with the safe default (block-list, no rules).
+fn load_config(path: &std::path::Path) -> Config {
+    if path.exists() {
+        match crate::secure_dir::file_trusted(path) {
+            Ok(true) => {}
+            Ok(false) => {
+                quarantine(
+                    path,
+                    "it is a link or not owned by SYSTEM or Administrators",
+                );
+                return Config::default();
+            }
+            Err(e) => eprintln!("warning: could not check who owns the config ({e})"),
+        }
+    }
+    let mut last_io = None;
+    for attempt in 0..4 {
+        match Config::load(path) {
+            Ok(c) => return c,
+            Err(ConfigError::Io(e)) => {
+                last_io = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+            Err(e) => {
+                quarantine(path, &e.to_string());
+                return Config::default();
+            }
+        }
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let copy = path.with_extension(format!("json.unreadable.{stamp}"));
+    let _ = std::fs::copy(path, &copy);
+    eprintln!(
+        "WARNING: config could not be read ({}); starting with the default config, the file was left in place (copy: {})",
+        last_io.map_or_else(String::new, |e| e.to_string()),
+        copy.display()
+    );
+    Config::default()
+}
+
 pub fn run() -> Result<(), String> {
     let path = config_path()?;
-    // A config that cannot be read (corrupt, hand-edited wrongly, newer version) must not keep
-    // the service down: the machine would run unprotected. The bad file is kept as `.bad` and the
-    // service starts with the safe default (block-list, no rules).
-    let cfg = match Config::load(&path) {
-        Ok(c) => c,
-        Err(e) => {
-            let bad = path.with_extension("json.bad");
-            let kept = std::fs::rename(&path, &bad).is_ok();
-            eprintln!(
-                "WARNING: config could not be loaded ({e}); starting with the default config{}",
-                if kept {
-                    format!(", the old file was kept as {}", bad.display())
-                } else {
-                    " (the old file could not be moved aside)".to_string()
-                }
-            );
-            Config::default()
-        }
-    };
+    let cfg = load_config(&path);
     let engine = Engine::open_dynamic().map_err(|e| e.to_string())?;
     engine.ensure_provider().map_err(|e| e.to_string())?;
     let log = Arc::new(Mutex::new(EventLog::default()));

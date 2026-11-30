@@ -34,6 +34,17 @@ impl Drop for Subscription {
     }
 }
 
+/// The app path of an event comes from the process that made the connection (any local user can
+/// run a program from a very long path): keep the log and the `events` replies small.
+fn cap_path(mut s: String) -> String {
+    const MAX_CHARS: usize = 520;
+    if let Some((i, _)) = s.char_indices().nth(MAX_CHARS) {
+        s.truncate(i);
+        s.push('…');
+    }
+    s
+}
+
 fn filetime_to_unix(ft: windows::Win32::Foundation::FILETIME) -> u64 {
     let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
     (ticks / 10_000_000).saturating_sub(11_644_473_600)
@@ -87,7 +98,7 @@ unsafe fn convert(ev: &FWPM_NET_EVENT2) -> Option<NetEvent> {
         };
         let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
         let nt = String::from_utf16_lossy(&units[..end]);
-        Some(nt_to_drive_path(&nt).unwrap_or(nt))
+        Some(cap_path(nt_to_drive_path(&nt).unwrap_or(nt)))
     } else {
         None
     };

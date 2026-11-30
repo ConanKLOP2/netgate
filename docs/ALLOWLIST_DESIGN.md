@@ -1,6 +1,6 @@
 # Allow-list mode (block by default): design, implemented (see D10)
 
-Status: **implemented, unverified on a real machine** (decision D10 in DECISIONS.md, `MANUAL_TEST_ALLOWLIST.md`).
+Status: **implemented; entering, keeping, leaving and the automatic revert were run on a real machine by `scripts/e2e.ps1 -IncludeAllowList` (loopback-only checks); DHCP, DNS and IPv6 permits in real use are still unverified** (decision D10 in DECISIONS.md, `MANUAL_TEST_ALLOWLIST.md`).
 The user approved the proposals below (DNS port 53 for every app in v1, 60 second window, never on at boot by default).
 This is the one feature that can cut the machine off the network, so the safety
 mechanisms below are part of the feature, not extras. Nothing here has been run on a real machine.
@@ -40,7 +40,7 @@ Firewall block can still override our permits (already a documented limitation).
 4. **Panic** removes everything, including block-all, and sets block-list.
 5. **No lock-out of recovery:** loopback and DHCP/DNS permits are installed in the same transaction as block-all; if any of
    them fails to install, nothing is installed (one transaction, all or nothing).
-6. **The controller refuses to enable it with zero fixed permits installed** (tested with the fake enforcer).
+6. **The wfp layer (`Engine::enter_allow_list`) refuses to enable it when the fixed-permit list is empty** (the controller cannot see the permits; D10 deviation).
 
 ## Protocol and code changes (for the implementation PR)
 - `Request::SetMode { mode, confirm }` and `Request::ConfirmMode`; `Response` unchanged.
@@ -50,7 +50,7 @@ Firewall block can still override our permits (already a documented limitation).
   fixed-permit filters in one transaction and keeps their ids.
 - `unsupported()` accepts allow rules (still exe only), but an allow rule in block-list mode is stored and has no effect
   (documented in `list` output).
-- CLI `netgate mode allow_list --yes`, `netgate confirm`; the UI shows a countdown dialog "Keep this mode? (58 s)".
+- CLI `netgate mode allow_list --yes`, `netgate confirm`; the UI shows a Keep button with a countdown (D12).
 
 ## Open questions for the user
 1. OK with DNS permitted for every app (port 53) instead of only the DNS client service? (Proposal: yes for v1.)

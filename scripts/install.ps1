@@ -5,6 +5,16 @@
   Safe by default: nothing starts automatically unless -Autostart is given. Use -WhatIf to see every
   step without changing anything. Filters live in a dynamic WFP session, so stopping the service
   removes them; uninstall.ps1 undoes everything this script does.
+
+  Running it again upgrades in place: the autostart task and any netgate process that runs from the
+  install folder are stopped first, and the task is started again afterwards if it was running.
+
+  Folders: the install folder (default %ProgramFiles%\netgate) and %ProgramData%\netgate must be new
+  or owned by SYSTEM/Administrators and must not be links; their ACL is REPLACED (SYSTEM and
+  Administrators full control; Users read-only on the program folder, nothing on the data folder).
+.PARAMETER SourceDir
+  Folder with netgate.exe and netgate-service.exe (and netgate-ui.exe). Default: ..\target\release
+  (a build from source). From the release zip use:  .\scripts\install.ps1 -SourceDir .
 .EXAMPLE
   cargo build --release; .\scripts\install.ps1 -WhatIf
   .\scripts\install.ps1 -Autostart
@@ -18,10 +28,47 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $TaskName = 'netgate-service'
+$Marker = '.netgate-install'
+# SYSTEM, Administrators, TrustedInstaller
+$TrustedOwners = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
 
 function Test-Admin {
     $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# An existing folder is only used when a trusted account owns it and it is not a link: the owner of a
+# folder can always change its ACL again, and a junction would redirect the ACL change elsewhere.
+function Assert-TrustedFolder([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Path is a link; refusing to use it." }
+    $owner = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($TrustedOwners -notcontains $owner) {
+        throw "$Path exists but is owned by $owner (not SYSTEM/Administrators). Delete it as administrator and run again."
+    }
+}
+
+# Replace the whole DACL (not just add entries): protected, only the listed rules.
+function Set-StrictAcl([string]$Path, [bool]$UsersRead) {
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $none = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $full = [System.Security.AccessControl.FileSystemRights]::FullControl
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+        $id = New-Object System.Security.Principal.SecurityIdentifier($sid)
+        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($id, $full, $inherit, $none, $allow)))
+    }
+    if ($UsersRead) {
+        $id = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
+        $rx = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
+        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($id, $rx, $inherit, $none, $allow)))
+    }
+    (Get-Item -LiteralPath $Path -Force).SetAccessControl($sec)
+    # Children that already existed may carry their own explicit entries: make them inherit again.
+    & icacls "$Path\*" /reset /T /C /Q 2>&1 | Out-Null
 }
 
 if (-not (Test-Admin)) {
@@ -32,54 +79,119 @@ if (-not $SourceDir) {
     $here = Split-Path -Parent $MyInvocation.MyCommand.Path
     $SourceDir = Join-Path $here '..\target\release'
 }
+if (-not (Test-Path -LiteralPath $SourceDir)) {
+    throw "SourceDir not found: $SourceDir. From source run 'cargo build --release' first; from the release zip use -SourceDir ."
+}
 $SourceDir = (Resolve-Path -LiteralPath $SourceDir).Path
 $required = @('netgate.exe', 'netgate-service.exe')
 foreach ($f in $required) {
     if (-not (Test-Path -LiteralPath (Join-Path $SourceDir $f))) {
-        throw "Missing $f in $SourceDir. Run 'cargo build --release' first."
+        throw "Missing $f in $SourceDir. From source run 'cargo build --release' first; from the release zip use -SourceDir ."
     }
 }
 $optional = @('netgate-ui.exe') | Where-Object { Test-Path -LiteralPath (Join-Path $SourceDir $_) }
 
-# Refuse odd install locations: a fixed, absolute local path only.
+# A fixed, absolute local path whose last part is 'netgate' (uninstall.ps1 refuses anything else).
 if ($InstallDir -notmatch '^[A-Za-z]:\\') { throw "InstallDir must be a local absolute path: $InstallDir" }
 if ($InstallDir -match '\.\.') { throw "InstallDir must not contain '..': $InstallDir" }
+$InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+if ((Split-Path -Leaf $InstallDir) -ne 'netgate') { throw "The last folder of InstallDir must be named 'netgate': $InstallDir" }
+$dataDir = Join-Path $env:ProgramData 'netgate'
+$logFile = Join-Path $dataDir 'service.log'
+
+Assert-TrustedFolder $InstallDir
+Assert-TrustedFolder $dataDir
+
+# Upgrade: stop what runs from the install folder first, so no binary is locked half way through.
+$taskWasRunning = $false
+$task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+if ($task) {
+    $taskWasRunning = ($task.State -eq 'Running')
+    if ($PSCmdlet.ShouldProcess($TaskName, 'Stop scheduled task before upgrading')) {
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    }
+}
+foreach ($name in 'netgate-service', 'netgate-ui', 'netgate') {
+    Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and $_.Path.StartsWith($InstallDir + '\', [StringComparison]::OrdinalIgnoreCase)
+    } | ForEach-Object {
+        if ($PSCmdlet.ShouldProcess("$($_.Name) (pid $($_.Id))", 'Stop process before upgrading')) {
+            Stop-Process -Id $_.Id -Force
+            [void]$_.WaitForExit(10000)
+        }
+    }
+}
 
 if ($PSCmdlet.ShouldProcess($InstallDir, 'Create folder and copy binaries')) {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     foreach ($f in ($required + $optional)) {
+        $dest = Join-Path $InstallDir $f
+        # Delete first: Copy-Item -Force would keep the ACL of an existing file.
+        if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
         Copy-Item -LiteralPath (Join-Path $SourceDir $f) -Destination $InstallDir -Force
     }
+    Set-Content -LiteralPath (Join-Path $InstallDir $Marker) -Value 'installed by netgate install.ps1' -Encoding ascii
 }
 
 # Program folder: SYSTEM and Administrators full control, Users read and execute only.
-if ($PSCmdlet.ShouldProcess($InstallDir, 'Restrict ACL (SYSTEM/Administrators full, Users read)')) {
-    & icacls $InstallDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'icacls failed on the install folder' }
+if ($PSCmdlet.ShouldProcess($InstallDir, 'Replace ACL (SYSTEM/Administrators full, Users read)')) {
+    Set-StrictAcl $InstallDir $true
 }
 
 # Config folder: only SYSTEM and Administrators may read or write rules.
-$dataDir = Join-Path $env:ProgramData 'netgate'
 if ($PSCmdlet.ShouldProcess($dataDir, 'Create config folder with restricted ACL')) {
     New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
-    & icacls $dataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'icacls failed on the config folder' }
+    Set-StrictAcl $dataDir $false
+}
+
+# Start menu shortcut for the UI that always asks for elevation (the pipe only admits administrators).
+$lnk = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\netgate.lnk'
+if ($optional -contains 'netgate-ui.exe') {
+    if ($PSCmdlet.ShouldProcess($lnk, 'Create Start menu shortcut (run as administrator)')) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $lnk) | Out-Null
+        $ws = New-Object -ComObject WScript.Shell
+        $s = $ws.CreateShortcut($lnk)
+        $s.TargetPath = Join-Path $InstallDir 'netgate-ui.exe'
+        $s.WorkingDirectory = $InstallDir
+        $s.Description = 'netgate (needs administrator rights)'
+        $s.Save()
+        $bytes = [IO.File]::ReadAllBytes($lnk)
+        $bytes[0x15] = $bytes[0x15] -bor 0x20   # SLDF_RUNAS_USER: "Run as administrator"
+        [IO.File]::WriteAllBytes($lnk, $bytes)
+    }
 }
 
 if ($Autostart) {
     if ($PSCmdlet.ShouldProcess($TaskName, 'Register scheduled task: run service at boot as SYSTEM')) {
         $exe = Join-Path $InstallDir 'netgate-service.exe'
-        $action = New-ScheduledTaskAction -Execute $exe -Argument 'run'
+        # Through cmd so the service's warnings and errors land in service.log (nobody sees a console at boot).
+        $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" `
+            -Argument "/c `"`"$exe`" run >> `"$logFile`" 2>&1`"" -WorkingDirectory $InstallDir
         $trigger = New-ScheduledTaskTrigger -AtStartup
         $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        # Laptops: by default the task would not start on battery and would be killed when unplugged,
+        # which silently removes every filter (they live in the service's dynamic session).
         $settings = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
-            -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
+            -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable `
+            -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
         Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal `
             -Settings $settings -Force | Out-Null
-        Write-Host "Autostart registered (task '$TaskName'). It starts at the next boot; start it now with: Start-ScheduledTask $TaskName"
+        if ($taskWasRunning) { Start-ScheduledTask -TaskName $TaskName }
     }
+}
+
+if ($WhatIfPreference) {
+    Write-Host 'WhatIf: nothing was changed.'
+    return
+}
+if ($Autostart) {
+    Write-Host "Autostart registered (task '$TaskName'; log: $logFile)."
+    if ($taskWasRunning) { Write-Host 'The task was running before the upgrade and has been started again.' }
+    else { Write-Host "It starts at the next boot; start it now with: Start-ScheduledTask $TaskName" }
+    Write-Host "Check it with: Get-ScheduledTaskInfo $TaskName"
 }
 else {
     Write-Host 'Autostart NOT enabled (pass -Autostart to enable). Start by hand: netgate-service.exe run (elevated).'
 }
+Write-Host 'Every client (netgate.exe, netgate-ui.exe) needs an ELEVATED process: use an elevated shell, or the Start menu shortcut "netgate".'
 Write-Host "Installed to $InstallDir"
