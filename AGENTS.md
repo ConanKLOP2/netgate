@@ -20,6 +20,22 @@ See `docs/BRIEF.md` (goal, milestones), `docs/DESIGN.md`, `docs/DECISIONS.md` (l
 - Canonicalise user paths (no `..`, links, 8.3, UNC); never use a shell. IPC is a named pipe with a restrictive DACL, never TCP.
 - Every new behaviour is an option with a safe default.
 
+## Scripts and test helpers (lessons from real failures)
+- **PowerShell: an alias beats a function with the same name.** `R` is `Invoke-History`, `Lp` is `Out-Printer`, and
+  two-letter names such as `Ng` are the same trap. Name script helpers with 3+ characters and a verb or prefix (`Rep`,
+  `Log-Line`, `Invoke-Ng`). `scripts/check-scripts.ps1` (also run in CI) fails on short names, names that clash with an
+  alias or command, syntax errors, and a variable followed by a colon inside double quotes (write `"${var}:"`). Run it
+  after touching any `scripts\*.ps1`.
+- A script that was never run is unverified: run it (`-WhatIf` first, private folders, no scheduled task or real install
+  touched) before saying it works. `scripts/e2e.ps1` and `scripts/install-test.ps1` are the models.
+- Never drive a UI with the user's real mouse, keyboard or focus (`SetCursorPos`, `SendKeys`, `mouse_event`). Post window
+  messages and capture with `PrintWindow`, or better render headless (`render_tests`, D22). An elevated app needs an
+  elevated driver, and the user approves the UAC prompt; never approve it for them.
+- Text produced through shell heredocs or inline Python mangles backslashes (a backslash-a becomes a BEL character,
+  a backslash-x starts an escape, `$name` is eaten by bash). Write edit scripts to a file with the Write tool (or use the
+  Edit tool) instead of an inline heredoc, use raw strings for Windows paths in Rust tests (`r"C:\x.exe"`), and check
+  generated text for control characters.
+
 ## Git
 Branch + PR per group, no stacked PRs.
 - **Auto merge (the user's standing rule, 2026-11-28):** the lead session merges every PR it opens, including docs-only
