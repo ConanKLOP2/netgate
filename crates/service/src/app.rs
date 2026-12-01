@@ -361,10 +361,10 @@ pub fn run() -> Result<(), String> {
         let path = path.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
-            if let Ok(mut c) = ctl.lock() {
-                if c.tick(now()) {
-                    let _ = c.config_to_save().save(&path);
-                }
+            // A poisoned lock still holds a usable controller: keep reverting and expiring.
+            let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
+            if c.tick(now()) {
+                let _ = c.config_to_save().save(&path);
             }
         });
     }
@@ -513,11 +513,8 @@ fn dispatch(
     cfg_path: &std::path::Path,
     req: Request,
 ) -> Response {
-    let Ok(mut c) = ctl.lock() else {
-        return Response::Error {
-            message: "internal lock poisoned".into(),
-        };
-    };
+    // After a panic elsewhere the state is still the best we have, and `panic` must keep working.
+    let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
     let (resp, changed) = c.handle(req, now());
     if changed {
         if let Err(e) = c.config_to_save().save(cfg_path) {

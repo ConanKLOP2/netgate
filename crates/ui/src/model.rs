@@ -61,14 +61,17 @@ pub fn kind_key(k: EventKind) -> Key {
 
 pub fn event_to_row(e: &LoggedEvent, utc_offset_secs: i64) -> LogRow {
     let x = &e.event;
-    let ip = x.remote.map_or_else(|| "?".to_string(), |a| a.to_string());
+    let remote = x.remote.map_or_else(
+        || format!("?:{}", x.remote_port),
+        |a| std::net::SocketAddr::new(a, x.remote_port).to_string(),
+    );
     LogRow {
         seq: e.seq,
         time: format_time(x.time, utc_offset_secs),
         kind: x.kind,
         app: x.app.clone().unwrap_or_else(|| "?".into()),
         proto: proto_name(x.protocol),
-        remote: format!("{ip}:{}", x.remote_port),
+        remote,
     }
 }
 
