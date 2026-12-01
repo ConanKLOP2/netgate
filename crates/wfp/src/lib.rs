@@ -187,8 +187,10 @@ fn prepare_exe(path: &str) -> Result<(String, AppIdBlob), WfpError> {
     let canon = canonicalize_within(&clean, std::time::Duration::from_secs(5))?;
     let canon = canon.to_string_lossy();
     let canon = canon.strip_prefix("\\\\?\\").unwrap_or(&canon);
-    // NTFS folds case for all of Unicode, not just ASCII.
-    if canon.to_lowercase() != clean.to_lowercase() {
+    // ASCII only on purpose: Unicode lowercase would equate names Windows keeps apart
+    // (`K.exe` with U+212A and `k.exe`), letting a link through. A rare non-ASCII case mismatch is
+    // refused instead; the user types the real spelling.
+    if !canon.eq_ignore_ascii_case(&clean) {
         return Err(WfpError::Path(format!(
             "path resolves elsewhere ({canon}); use the real path"
         )));

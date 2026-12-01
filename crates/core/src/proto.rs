@@ -444,6 +444,8 @@ impl<E: Enforcer> Controller<E> {
         self.cfg.mode = Mode::AllowList;
         self.pending_until = Some(now.saturating_add(ALLOW_LIST_CONFIRM_SECS));
         self.revert_error = None;
+        // The start-up problem is over: allow-list mode is on now.
+        self.startup_issue = None;
         (
             Response::ok(format!(
                 "allow-list mode ON. Run `netgate confirm` within {ALLOW_LIST_CONFIRM_SECS} seconds to keep it, otherwise it reverts to block_list"
@@ -1688,6 +1690,30 @@ mod tests {
         assert!(matches!(
             r,
             Response::State { warning: Some(ref w), .. } if w.contains("allow-list mode was asked for at start")
+        ));
+    }
+
+    #[test]
+    fn the_start_up_warning_goes_away_when_allow_list_is_entered_later() {
+        let fake = Fake {
+            fail_enter: true,
+            ..Fake::default()
+        };
+        let mut c = Controller::new(cfg_with_allow_mode(true), fake);
+        c.startup(0);
+        c.enforcer.fail_enter = false;
+        let (resp, _) = c.handle(
+            Request::SetMode {
+                mode: Mode::AllowList,
+                confirm: true,
+            },
+            1,
+        );
+        assert!(!is_err(&resp));
+        let (r, _) = c.handle(Request::List, 1);
+        assert!(!matches!(
+            r,
+            Response::State { warning: Some(ref w), .. } if w.contains("asked for at start")
         ));
     }
 }

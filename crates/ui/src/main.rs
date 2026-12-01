@@ -577,12 +577,18 @@ impl App {
 
     /// Closing the window while allow-list mode waits for confirmation asks first: the service
     /// would revert by itself, and the user could no longer press Keep here.
-    fn close_guard(&mut self, ctx: &egui::Context) {
+    fn intercept_close(&mut self, ctx: &egui::Context) -> bool {
         let requested = ctx.input(|i| i.viewport().close_requested());
         if requested && !self.close_confirmed && self.pending_left().is_some_and(|s| s > 0) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_open = true;
+            return true;
         }
+        false
+    }
+
+    fn close_guard(&mut self, ctx: &egui::Context) {
+        self.intercept_close(ctx);
         if !self.close_open {
             return;
         }
@@ -745,7 +751,19 @@ impl App {
                                 egui::WidgetInfo::labeled(
                                     egui::Role::Button,
                                     true,
-                                    format!("{} {} {}", tr(lang, Key::Remove), r.id, app),
+                                    format!(
+                                        "{} {} {}",
+                                        tr(
+                                            lang,
+                                            if armed {
+                                                Key::RemoveConfirm
+                                            } else {
+                                                Key::Remove
+                                            }
+                                        ),
+                                        r.id,
+                                        app
+                                    ),
                                 )
                             });
                             if resp.clicked() {
@@ -1001,6 +1019,14 @@ fn section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::
 }
 
 impl eframe::App for App {
+    // A minimised or hidden window only runs `logic`, so the close request must be caught here too.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.intercept_close(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
