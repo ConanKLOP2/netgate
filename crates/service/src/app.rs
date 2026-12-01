@@ -276,25 +276,33 @@ fn quarantine(path: &std::path::Path, why: &str) {
 /// backup holding the file at boot) is retried and, if it persists, the file is left untouched
 /// (a copy is saved) and the service starts with the safe default (block-list, no rules).
 fn load_config(path: &std::path::Path) -> Config {
-    if path.exists() {
-        match crate::secure_dir::file_trusted(path) {
-            Ok(true) => {}
-            Ok(false) => {
-                quarantine(
-                    path,
-                    "it is a link or not owned by SYSTEM or Administrators",
-                );
-                return Config::default();
-            }
-            Err(e) => eprintln!("warning: could not check who owns the config ({e})"),
-        }
-    }
-    let mut last_io = None;
+    let mut last_io: Option<String> = None;
     for attempt in 0..4 {
+        // The owner check and the read belong together: a check that could not be made is not a
+        // pass, so the content is not used until the check has succeeded.
+        if path.exists() {
+            match crate::secure_dir::file_trusted(path) {
+                Ok(true) => {}
+                Ok(false) => {
+                    quarantine(
+                        path,
+                        "it is a link or not owned by SYSTEM or Administrators",
+                    );
+                    return Config::default();
+                }
+                Err(e) => {
+                    last_io = Some(format!("could not check who owns the config: {e}"));
+                    if attempt < 3 {
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    continue;
+                }
+            }
+        }
         match Config::load(path) {
             Ok(c) => return c,
             Err(ConfigError::Io(e)) => {
-                last_io = Some(e);
+                last_io = Some(e.to_string());
                 if attempt < 3 {
                     std::thread::sleep(Duration::from_millis(500));
                 }
@@ -312,7 +320,7 @@ fn load_config(path: &std::path::Path) -> Config {
     let _ = std::fs::copy(path, &copy);
     eprintln!(
         "WARNING: config could not be read ({}); starting with the default config, the file was left in place (copy: {})",
-        last_io.map_or_else(String::new, |e| e.to_string()),
+        last_io.unwrap_or_default(),
         copy.display()
     );
     Config::default()
@@ -462,8 +470,13 @@ fn serve(ctl: &Mutex<Controller<WfpEnforcer>>, cfg_path: &std::path::Path) -> Re
                 // `File::flush` is a no-op. Wait until the client closes its end instead, which it
                 // does right after reading its reply. Unlike FlushFileBuffers this wait can be
                 // cancelled by the watchdog when the client never reads or never closes.
+                // Bounded in time as well: a client that keeps sending would otherwise keep every
+                // read completing at once, and the watchdog's cancel would never catch one.
                 let mut sink = [0u8; 256];
-                while matches!(file.read(&mut sink), Ok(n) if n > 0) {}
+                let start = Instant::now();
+                while start.elapsed() < WRITE_DEADLINE
+                    && matches!(file.read(&mut sink), Ok(n) if n > 0)
+                {}
             }
         }
         conn.lock().unwrap_or_else(|e| e.into_inner()).finished = true;
