@@ -78,6 +78,7 @@ pub fn validate_exe_path(input: &str) -> Result<String, PathError> {
             "" => return Err(PathError::NotAbsoluteDrivePath),
             "." | ".." => return Err(PathError::ParentComponent),
             c if is_short_name(c) => return Err(PathError::ShortName),
+            c if is_dos_device(c) => return Err(PathError::DeviceNamespace),
             c if c.ends_with('.') || c.ends_with(' ') => {
                 return Err(PathError::ForbiddenChar(c.chars().last().unwrap_or(' ')))
             }
@@ -99,6 +100,17 @@ pub fn validate_exe_path(input: &str) -> Result<String, PathError> {
 /// digits, then an optional extension of at most 3 characters. A folder that merely contains a
 /// `~` (`App~Name`) is a legitimate long name. Real short names that sneak past this shape are
 /// still caught by the canonical-path comparison done where the path is resolved.
+/// `NUL.exe`, `COM1.exe`, ...: Win32 resolves these names to devices, whatever the extension.
+fn is_dos_device(c: &str) -> bool {
+    let stem = c.split('.').next().unwrap_or("").to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.len() == 4
+        && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
 fn is_short_name(c: &str) -> bool {
     let Some(i) = c.find('~') else {
         return false;
@@ -114,6 +126,27 @@ fn is_short_name(c: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dos_device_names_are_refused_but_lookalikes_are_not() {
+        for p in [
+            r"C:\x\NUL.exe",
+            r"C:\x\con.exe",
+            r"C:\x\Com1.exe",
+            r"C:\x\lpt9.exe",
+            r"C:\x\aux.tmp.exe",
+        ] {
+            assert_eq!(validate_exe_path(p), Err(PathError::DeviceNamespace), "{p}");
+        }
+        for p in [
+            r"C:\x\com10.exe",
+            r"C:\x\com0.exe",
+            r"C:\x\nullable.exe",
+            r"C:\x\console.exe",
+        ] {
+            assert!(validate_exe_path(p).is_ok(), "{p}");
+        }
+    }
 
     #[test]
     fn accepts_and_normalises() {

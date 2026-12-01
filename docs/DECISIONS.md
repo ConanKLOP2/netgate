@@ -312,3 +312,14 @@ Reverse: revert the PR.
 - Tests: page logic, row names and the close question; each mutation-checked by hand (page of exactly 500 not counted, name removed, dialog never shown: each made exactly one test fail).
 - Not verified on a real window: the close request flow (needs a real close click while a countdown runs).
 Reverse: revert the PR.
+
+## D31 - Review round 5 (small fixes)
+
+Three read-only reviewers (core, wfp, service/ui/cli) found no serious bug; the points below were checked in the code and fixed.
+- The controller lock is taken poison-tolerant in the tick thread and in `dispatch`: a panic in one tick must not make `panic` and the allow-list auto-revert unreachable.
+- DOS device names (`NUL.exe`, `COM1.exe`, `aux.x.exe`) are refused as exe paths.
+- `remote_addr` `::ffff:a.b.c.d` is stored as the IPv4 address it names (as a V6 condition it matched nothing).
+- The log shows IPv6 remotes as `[addr]:port`.
+- The path-resolves-elsewhere check folds Unicode case, as NTFS does.
+- Looked at and left alone: save failure after an applied change still reports an error (the message says "applied"); stale allow rule makes allow-list entry fail (fails closed, user removes the rule); the "new apps" panel stops learning at 500 apps; one invalid rule quarantines the whole config (D17); events flags for port/protocol.
+Reverse: revert the PR.

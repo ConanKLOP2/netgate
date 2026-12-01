@@ -187,7 +187,8 @@ fn prepare_exe(path: &str) -> Result<(String, AppIdBlob), WfpError> {
     let canon = canonicalize_within(&clean, std::time::Duration::from_secs(5))?;
     let canon = canon.to_string_lossy();
     let canon = canon.strip_prefix("\\\\?\\").unwrap_or(&canon);
-    if !canon.eq_ignore_ascii_case(&clean) {
+    // NTFS folds case for all of Unicode, not just ASCII.
+    if canon.to_lowercase() != clean.to_lowercase() {
         return Err(WfpError::Path(format!(
             "path resolves elsewhere ({canon}); use the real path"
         )));

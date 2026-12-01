@@ -155,6 +155,12 @@ impl Rule {
             AppId::Service(n) if !valid_name(n) => return Err(RuleError::BadName("service")),
             _ => {}
         }
+        // `::ffff:1.2.3.4` is the IPv4 address 1.2.3.4; as a V6 condition it would match nothing.
+        if let Some(IpAddr::V6(a)) = self.scope.remote_addr {
+            if let Some(v4) = a.to_ipv4_mapped() {
+                self.scope.remote_addr = Some(IpAddr::V4(v4));
+            }
+        }
         if let Some((lo, hi)) = self.scope.remote_port {
             if lo == 0 || lo > hi {
                 return Err(RuleError::PortRange);
@@ -261,6 +267,23 @@ mod tests {
             scope_conditions(&tcp_only, Family::V6),
             Some(vec![ScopeCondition::Protocol(6)])
         );
+    }
+
+    #[test]
+    fn a_mapped_ipv6_address_becomes_the_ipv4_it_names() {
+        let mut r = Rule {
+            id: 0,
+            app: AppId::Exe(r"C:\a.exe".into()),
+            direction: Direction::Both,
+            action: RuleAction::Block,
+            scope: Scope {
+                remote_addr: Some("::ffff:1.2.3.4".parse().unwrap()),
+                ..Scope::default()
+            },
+            expires_at: None,
+        };
+        r.validate().unwrap();
+        assert_eq!(r.scope.remote_addr, Some("1.2.3.4".parse().unwrap()));
     }
 
     #[test]
