@@ -334,3 +334,12 @@ Codex reviewed the four round 4/5 commits; the first (installer/CI) had no findi
 - The close question is also raised from `App::logic`, which is the only code that runs for a minimised window; the window is restored so the question is visible. Not tried on a real window.
 Not mutation-checked: the new start-up warning test was not run against the old code.
 Reverse: revert the PR.
+
+## D33 - Remaining small review points
+
+- The "new apps" panel evicts the app seen longest ago when full (500), unless the new event is older than all of them; a long session keeps learning.
+- Net events: protocol and ports are taken only when WFP says they were set (else 0).
+- `netgate list` prints `exe C:\a.exe` and `expires never` / `unix <secs>` instead of Debug text; `mode allow_list --yes x` says "unexpected argument: x".
+- The D32 start-up warning test was mutation-checked (clearing removed: test fails).
+- Still deliberately unchanged: a save failure after an applied change reports an error that says "applied"; a stale allow rule makes entering allow-list fail (fails closed; the rule list and filter ids are zipped one to one, skipping a rule would need a larger change); one invalid rule quarantines the whole config (D17); `Config.rules` has no serde default (a truncated file is quarantined, D17).
+Reverse: revert the PR.

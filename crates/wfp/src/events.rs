@@ -129,10 +129,23 @@ unsafe fn convert(ev: &FWPM_NET_EVENT2) -> Option<NetEvent> {
         time: filetime_to_unix(h.timeStamp),
         kind,
         app,
-        protocol: h.ipProtocol,
+        // The fields are meaningful only when WFP says they were set; 0 otherwise.
+        protocol: if h.flags & FWPM_NET_EVENT_FLAG_IP_PROTOCOL_SET != 0 {
+            h.ipProtocol
+        } else {
+            0
+        },
         remote,
-        remote_port: h.remotePort,
-        local_port: h.localPort,
+        remote_port: if h.flags & FWPM_NET_EVENT_FLAG_REMOTE_PORT_SET != 0 {
+            h.remotePort
+        } else {
+            0
+        },
+        local_port: if h.flags & FWPM_NET_EVENT_FLAG_LOCAL_PORT_SET != 0 {
+            h.localPort
+        } else {
+            0
+        },
         filter_id,
     })
 }
