@@ -348,6 +348,12 @@ impl<E: Enforcer> Controller<E> {
         let mut added: Vec<u64> = Vec::new();
         let mut skipped = 0usize;
         for (i, mut rule) in rules.into_iter().enumerate() {
+            // Add refuses a rule that is already over; an import must not slip one in (it would
+            // hold a live filter, even a permit, until the next tick).
+            if rule.is_expired(now) {
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
             // Normalise first so the duplicate check sees the same path Add would store.
             // An invalid rule falls through to add_rule, which reports the reason.
             let lasts = rule.expires_at.unwrap_or(u64::MAX);
@@ -508,7 +514,10 @@ impl<E: Enforcer> Controller<E> {
                     // (an already expired deadline), so a failed panic can never strand the mode.
                     self.pending_until = Some(0);
                 }
-                (Response::err(format!("panic failed: {e}")), false)
+                // `pending_until` changed what `config_to_save` writes (block-list instead of
+                // allow-list), so the file must be saved: a restart before the revert succeeds must
+                // not bring allow-list mode back as if it were confirmed.
+                (Response::err(format!("panic failed: {e}")), was_allow)
             }
         }
     }
@@ -557,6 +566,11 @@ impl<E: Enforcer> Controller<E> {
                 ", WARNING: {} stored rule(s) were NOT enforced at start (see the service console); remove and add them again",
                 self.not_enforced
             ));
+        }
+        if self.panic_failed {
+            s.push_str(
+                ", WARNING: the last PANIC did not finish: some listed rules may no longer be enforced, run panic again",
+            );
         }
         if let Some(e) = &self.revert_error {
             s.push_str(&format!(
@@ -1065,7 +1079,8 @@ mod tests {
         c.enforcer.fail_panic = true;
         c.enforcer.fail_leave = true;
         let (r, ch) = c.handle(Request::Panic, 1);
-        assert!(!ch && is_err(&r));
+        // `ch`: the file must be saved as block_list while the revert is retried.
+        assert!(ch && is_err(&r));
         assert_eq!(c.cfg.mode, Mode::AllowList);
         assert!(c.pending_secs_left(1).is_some());
     }
@@ -1102,7 +1117,8 @@ mod tests {
         let (r, _) = c.handle(Request::Panic, 63);
         assert!(is_err(&r));
         assert_eq!(c.cfg.mode, Mode::BlockList);
-        assert!(!status_text(&mut c, 64).contains("WARNING"));
+        // The stale "could not leave allow-list" warning is gone; the failed panic is reported.
+        assert!(!status_text(&mut c, 64).contains("could not leave"));
     }
 
     #[test]
@@ -1715,5 +1731,45 @@ mod tests {
             r,
             Response::State { warning: Some(ref w), .. } if w.contains("asked for at start")
         ));
+    }
+
+    #[test]
+    fn import_skips_a_rule_that_is_already_over() {
+        let mut c = ctl();
+        let mut gone = exe_rule(r"C:\gone.exe");
+        gone.expires_at = Some(100);
+        let live = exe_rule(r"C:\live.exe");
+        let (resp, _) = c.handle(
+            Request::Import {
+                rules: vec![gone, live],
+            },
+            200,
+        );
+        assert!(!is_err(&resp), "{resp:?}");
+        let apps: Vec<_> = c.cfg.rules.iter().map(|r| r.app.clone()).collect();
+        assert_eq!(apps.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_panic_in_allow_list_asks_for_a_save_and_status_warns() {
+        let mut c = ctl();
+        c.handle(
+            Request::SetMode {
+                mode: Mode::AllowList,
+                confirm: true,
+            },
+            0,
+        );
+        c.handle(Request::ConfirmMode, 1);
+        c.enforcer.fail_leave = true;
+        c.enforcer.fail_panic = true;
+        let (resp, changed) = c.handle(Request::Panic, 2);
+        assert!(is_err(&resp));
+        assert!(
+            changed,
+            "the file must be saved with block_list while it reverts"
+        );
+        assert_eq!(c.config_to_save().mode, Mode::BlockList);
+        assert!(status_text(&mut c, 2).contains("PANIC did not finish"));
     }
 }

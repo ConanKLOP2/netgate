@@ -343,3 +343,14 @@ Reverse: revert the PR.
 - The D32 start-up warning test was mutation-checked (clearing removed: test fails).
 - Still deliberately unchanged: a save failure after an applied change reports an error that says "applied"; a stale allow rule makes entering allow-list fail (fails closed; the rule list and filter ids are zipped one to one, skipping a rule would need a larger change); one invalid rule quarantines the whole config (D17); `Config.rules` has no serde default (a truncated file is quarantined, D17).
 Reverse: revert the PR.
+
+## D34 - Codex area review of proto.rs and app.rs
+
+Five findings, checked in the code and fixed:
+- `Import` skips a rule that is already over (as `Add` refuses it): it would hold a live filter, even a permit, until the next tick.
+- A failed PANIC in allow-list mode now asks for a save: `pending_until` changes what `config_to_save` writes (block_list), and without the save a restart before the revert succeeded brought allow-list mode back as if confirmed.
+- `Status` also reports a failed PANIC (`List` already did).
+- The pipe's "wait until the client closes" loop stops after the write deadline: a client that keeps sending made every read complete at once, so the watchdog's cancel never caught one. Needs an admin client, so a hygiene fix.
+- The config owner check is part of the read retry: a check that could not be made is not a pass; after four tries the file is left in place (copy saved) and the safe default is used. Not mutation-checked (needs a failing owner query).
+Mutation-checked: the import skip and the save-on-failed-panic (each made its tests fail).
+Reverse: revert the PR.
