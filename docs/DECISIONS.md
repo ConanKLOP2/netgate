@@ -323,3 +323,14 @@ Three read-only reviewers (core, wfp, service/ui/cli) found no serious bug; the 
 - The path-resolves-elsewhere check folds Unicode case, as NTFS does.
 - Looked at and left alone: save failure after an applied change still reports an error (the message says "applied"); stale allow rule makes allow-list entry fail (fails closed, user removes the rule); the "new apps" panel stops learning at 500 apps; one invalid rule quarantines the whole config (D17); events flags for port/protocol.
 Reverse: revert the PR.
+
+## D32 - Codex review of rounds 4 and 5
+
+Codex reviewed the four round 4/5 commits; the first (installer/CI) had no findings. The rest were checked and fixed:
+- D31's Unicode case fold is reverted to ASCII: `to_lowercase` makes `K.exe` (U+212A) equal `k.exe`, which Windows keeps apart, so a link could pass the "resolves elsewhere" check. A rare non-ASCII case mismatch is refused instead.
+- The start-up allow-list warning is cleared when allow-list mode is entered later.
+- The CLI refuses non-Unicode arguments (exit 2) instead of using a lossy copy that could name another file.
+- The Remove button's accessible name says "Sure?" while armed.
+- The close question is also raised from `App::logic`, which is the only code that runs for a minimised window; the window is restored so the question is visible. Not tried on a real window.
+Not mutation-checked: the new start-up warning test was not run against the old code.
+Reverse: revert the PR.

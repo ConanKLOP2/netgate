@@ -323,12 +323,18 @@ fn import(args: &[String]) -> Request {
 }
 
 fn main() {
-    // `args()` panics on a non-Unicode argument; take it lossily (a path that is not valid Unicode
-    // is refused by the path validation anyway).
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
+    // `args()` panics on a non-Unicode argument, and a lossy copy would name a different file
+    // (U+FFFD): refuse it.
+    let mut args: Vec<String> = Vec::new();
+    for a in std::env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => args.push(s),
+            Err(bad) => {
+                eprintln!("error: argument is not valid Unicode: {bad:?}");
+                std::process::exit(2);
+            }
+        }
+    }
     if args.first().map(String::as_str) == Some("export") {
         return export(&args[1..]);
     }
