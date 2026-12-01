@@ -164,7 +164,19 @@ impl SeenApps {
         };
         let key = path.to_lowercase();
         if !self.apps.contains_key(&key) && self.apps.len() >= MAX_SEEN_APPS {
-            return;
+            // Full: make room by dropping the app seen longest ago, unless this event is older
+            // than all of them. A long session keeps learning new apps.
+            let oldest = self
+                .apps
+                .iter()
+                .min_by_key(|(_, a)| a.last_time)
+                .map(|(k, a)| (k.clone(), a.last_time));
+            match oldest {
+                Some((k, t)) if t <= e.event.time => {
+                    self.apps.remove(&k);
+                }
+                _ => return,
+            }
         }
         let a = self.apps.entry(key).or_insert_with(|| SeenApp {
             path: path.to_string(),
@@ -474,6 +486,35 @@ mod tests {
             ));
         }
         assert_eq!(s.without_rule(&[]).len(), MAX_SEEN_APPS);
+    }
+
+    #[test]
+    fn a_full_list_forgets_the_oldest_app_and_keeps_learning() {
+        let mut s = SeenApps::default();
+        for i in 0..MAX_SEEN_APPS {
+            s.record(&ev(
+                i as u64,
+                Some(&format!("app-{i}.exe")),
+                EventKind::Drop,
+                100 + i as u64,
+            ));
+        }
+        s.record(&ev(9_999, Some("app-new.exe"), EventKind::Drop, 10_000));
+        let paths: Vec<String> = s.without_rule(&[]).into_iter().map(|a| a.path).collect();
+        assert_eq!(paths.len(), MAX_SEEN_APPS);
+        assert!(paths.iter().any(|p| p == "app-new.exe"));
+        assert!(
+            !paths.iter().any(|p| p == "app-0.exe"),
+            "the oldest is gone"
+        );
+        // An event older than everything kept is not worth a slot.
+        s.record(&ev(10_000, Some("app-ancient.exe"), EventKind::Drop, 1));
+        let n = s
+            .without_rule(&[])
+            .iter()
+            .filter(|a| a.path == "app-ancient.exe")
+            .count();
+        assert_eq!(n, 0);
     }
 
     #[test]

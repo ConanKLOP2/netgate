@@ -89,14 +89,20 @@ fn rule_line(r: &Rule, mode: Mode) -> String {
     } else {
         ""
     };
+    let app = match &r.app {
+        AppId::Exe(p) => format!("exe {p}"),
+        AppId::Package(n) => format!("package {n}"),
+        AppId::Service(n) => format!("service {n}"),
+    };
+    let expires = r
+        .expires_at
+        .map_or("never".to_string(), |t| format!("unix {t}"));
     format!(
-        "{:>4}  {action} {:?} {:?}{}{}  expires {:?}{inactive}",
+        "{:>4}  {action} {:?} {app}{}{}  expires {expires}{inactive}",
         r.id,
         r.direction,
-        r.app,
         if sc.is_empty() { "" } else { "  scope: " },
         sc,
-        r.expires_at
     )
 }
 
@@ -142,6 +148,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
                     confirm: true,
                 }),
                 None => Err(ALLOW_LIST_WARNING.into()),
+                Some("--yes") => Err(format!("unexpected argument: {}", args[3])),
                 Some(other) => Err(format!(
                     "unknown option {other}\n(allow_list takes only --yes)"
                 )),
@@ -465,6 +472,11 @@ mod tests {
         r.action = RuleAction::Block;
         assert!(!rule_line(&r, Mode::BlockList).contains("inactive"));
         assert!(rule_line(&r, Mode::BlockList).contains("block"));
+        let line = rule_line(&r, Mode::BlockList);
+        assert!(
+            line.contains(r"exe C:\a.exe") && line.contains("expires never"),
+            "{line}"
+        );
     }
 
     #[test]
