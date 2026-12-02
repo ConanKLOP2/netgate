@@ -93,11 +93,14 @@ try {
     New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
     $oldPD = $env:ProgramData
     $env:ProgramData = $dataDir
+    # A service that already answers is a real one (its rules are not ours to test or to panic).
+    if ((Invoke-Ng @('status')).Code -eq 0) { throw 'a netgate service is already running on this machine; stop it first (the E2E needs the pipe to itself).' }
     try { $svcProc = Start-Process -FilePath $svc -ArgumentList 'run' -WindowStyle Hidden -PassThru }
     finally { $env:ProgramData = $oldPD }
     $up = $false
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 500
+        if ($svcProc.HasExited) { break }
         $s = Invoke-Ng @('status')
         if ($s.Code -eq 0) { $up = $true; break }
     }
@@ -230,12 +233,15 @@ catch {
 }
 finally {
     # Always leave the machine clean: panic, stop the service (its dynamic session drops every filter).
-    try { [void](Invoke-Ng @('panic')) } catch { }
-    if ($svcProc -and -not $svcProc.HasExited) { Stop-Process -Id $svcProc.Id -Force -ErrorAction SilentlyContinue }
-    Get-Process -Name 'netgate-service' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    # Only our own service: never panic or kill one that was running before the test.
+    if ($svcProc -and -not $svcProc.HasExited) {
+        try { [void](Invoke-Ng @('panic')) } catch { }
+        Stop-Process -Id $svcProc.Id -Force -ErrorAction SilentlyContinue
+    }
     if ($server) { Stop-Job $server -ErrorAction SilentlyContinue; Remove-Job $server -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Milliseconds 500
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     Log "CLEANUP done (service stopped, test folder removed)"
     Log ("E2E RESULT: PASS {0}  FAIL {1}" -f $script:pass, $script:fail)
 }
+if ($script:fail -gt 0) { exit 1 }

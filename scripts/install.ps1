@@ -49,6 +49,17 @@ function Assert-TrustedFolder([string]$Path) {
     }
 }
 
+# The autostart task of THIS install only: its action must name the install folder. A task of that name
+# that points somewhere else (another install, another tool) is not ours to stop, restart or replace.
+function Get-OurTask([string]$Dir) {
+    $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if (-not $t) { return $null }
+    foreach ($a in $t.Actions) {
+        if (("$($a.Execute) $($a.Arguments)").IndexOf($Dir, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $t }
+    }
+    return $null
+}
+
 # Replace the whole DACL (not just add entries): protected, only the listed rules.
 function Set-StrictAcl([string]$Path, [bool]$UsersRead) {
     $sec = New-Object System.Security.AccessControl.DirectorySecurity
@@ -95,7 +106,15 @@ $optional = @('netgate-ui.exe') | Where-Object { Test-Path -LiteralPath (Join-Pa
 if ($InstallDir -notmatch '^[A-Za-z]:\\') { throw "InstallDir must be a local absolute path: $InstallDir" }
 if ($InstallDir -match '\.\.') { throw "InstallDir must not contain '..': $InstallDir" }
 $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+# cmd.exe (the task action runs through it) would expand %NAME% in the path and run something else.
+if ($InstallDir -match '[%^&!]') { throw "InstallDir must not contain % ^ & ! : $InstallDir" }
 if ((Split-Path -Leaf $InstallDir) -ne 'netgate') { throw "The last folder of InstallDir must be named 'netgate': $InstallDir" }
+# The old binaries are deleted before the new ones are copied: the same folder would delete the source.
+$srcFull = $SourceDir.TrimEnd('') + ''
+$dstFull = $InstallDir + ''
+if ($srcFull.StartsWith($dstFull, [StringComparison]::OrdinalIgnoreCase) -or $dstFull.StartsWith($srcFull, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "SourceDir and InstallDir must be different folders that do not contain each other: $SourceDir, $InstallDir"
+}
 $dataDir = Join-Path $env:ProgramData 'netgate'
 $logFile = Join-Path $dataDir 'service.log'
 
@@ -104,7 +123,7 @@ Assert-TrustedFolder $dataDir
 
 # Upgrade: stop what runs from the install folder first, so no binary is locked half way through.
 $taskWasRunning = $false
-$task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+$task = Get-OurTask $InstallDir
 if ($task) {
     $taskWasRunning = ($task.State -eq 'Running')
     if ($PSCmdlet.ShouldProcess($TaskName, 'Stop scheduled task before upgrading')) {
@@ -124,6 +143,9 @@ foreach ($name in 'netgate-service', 'netgate-ui', 'netgate') {
 
 if ($PSCmdlet.ShouldProcess($InstallDir, 'Create folder and copy binaries')) {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    # Lock the folder first: the binaries are copied into an already protected folder (they inherit
+    # its ACL), so no user can swap one between the copy and the ACL change.
+    Set-StrictAcl $InstallDir $true
     foreach ($f in ($required + $optional)) {
         $dest = Join-Path $InstallDir $f
         # Delete first: Copy-Item -Force would keep the ACL of an existing file.
