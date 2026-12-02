@@ -6,7 +6,7 @@ bằng Windows Filtering Platform (WFP).
 > **Trạng thái: thử nghiệm (alpha).** Chặn theo exe (cả chiều ra), luật tạm thời, phạm vi (giao thức + cổng, địa chỉ đơn),
 > xuất/nhập, panic, chế độ allow-list và giao diện đã được **chạy thử trên máy thật** bằng `scripts/e2e.ps1` và một lần chạy
 > giao diện thật với service thật (D11, D21). **Chưa kiểm chứng:** dải cổng, UDP, IPv6, luật chiều vào theo cổng, và
-> đồng hồ đếm ngược allow-list trên giao diện thật. Công cụ cần quyền quản trị và có thể ảnh hưởng đến kết nối mạng; đọc
+> đồng hồ đếm ngược allow-list trên giao diện thật, hỏi trước khi đóng cửa sổ và hành vi khi thu nhỏ cửa sổ (chỉ có test không cần cửa sổ). Công cụ cần quyền quản trị và có thể ảnh hưởng đến kết nối mạng; đọc
 > [docs/MANUAL_TEST_M3.md](docs/MANUAL_TEST_M3.md) và [docs/MANUAL_TEST_ALLOWLIST.md](docs/MANUAL_TEST_ALLOWLIST.md) trước khi thử.
 
 ## Hiện làm được gì
@@ -82,6 +82,9 @@ có quyền thì giao diện báo "access denied"). Giao diện có:
 - Panel **Chế độ**: vào allow-list qua hộp thoại cảnh báo ("Tôi hiểu"), rồi nút **Giữ** với đếm ngược 60 giây; có nút quay
   về block-list.
 - Từ một dòng nhật ký: nút **Chặn**, hoặc chuột phải vào ứng dụng (dùng trong form, sao chép đường dẫn, cho phép).
+- Đóng cửa sổ khi allow-list đang chờ xác nhận sẽ hỏi lại ("Giữ cửa sổ" / "Vẫn đóng"): service vẫn tự quay về block-list.
+- Cảnh báo màu đỏ khi có luật không được áp dụng lúc khởi động, khi PANIC làm dở, khi allow-list không vào được lúc khởi động.
+- Sau mỗi lệnh, các nút chờ trạng thái mới từ service (tối đa 3 giây) để một cú bấm đúp không thêm luật hai lần.
 - Mất kết nối: banner có hướng dẫn, các nút bị khóa, số liệu cũ bị xóa. Menu **Ngôn ngữ** (Tự động, English, Tiếng Việt).
 - Không có icon khay hệ thống (D4, D6).
 
