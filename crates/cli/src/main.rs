@@ -1,7 +1,8 @@
 //! `netgate` command line client. Talks to the elevated service over the local named pipe.
 //!
 //! netgate status | list | panic | events [after-seq]
-//! netgate add --exe <path> [--allow] [--out|--in|--both] [--minutes N] [--proto tcp|udp] [--port N|A-B] [--addr IP]
+//! netgate add (--exe <path> | --service <name> | --package <family>) [--allow] [--out|--in|--both] [--minutes N]
+//!             [--proto tcp|udp|icmp] [--port N|A-B] [--addr A]... [--local-port N|A-B] [--local-addr A]...
 //! netgate remove <id>
 //! netgate mode block_list | allow_list --yes   (allow_list can cut the network off, see README)
 //! netgate confirm                              (keep allow-list mode within 60 s)
@@ -11,15 +12,16 @@
 use netgate_core::client::call;
 use netgate_core::proto::{Request, Response, MAX_REQUEST};
 use netgate_core::transfer::{export_rules, import_rules, MAX_BYTES};
-use netgate_core::{AppId, Config, Direction, Mode, Protocol, Rule, RuleAction, Scope};
+use netgate_core::{AddrSpec, AppId, Config, Direction, Mode, Protocol, Rule, RuleAction, Scope};
 use std::io::Read;
-use std::net::IpAddr;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage:
   netgate status | list | panic | events [after-seq]
-  netgate add --exe <path> [--allow] [--out|--in|--both] [--minutes N] [--proto tcp|udp] [--port N|A-B] [--addr IP]
+  netgate add (--exe <path> | --service <name> | --package <family>) [--allow] [--out|--in|--both] [--minutes N]
+              [--proto tcp|udp|icmp] [--port N|A-B] [--addr A]... [--local-port N|A-B] [--local-addr A]...
+              (A = IP, CIDR block 10.0.0.0/8, or range 1.1.1.1-1.1.1.9; --addr and --local-addr may repeat)
   netgate remove <id>
   netgate mode block_list
   netgate mode allow_list --yes   (blocks everything except allowed apps; see README)
@@ -56,6 +58,11 @@ fn parse_port(v: &str) -> Result<(u16, u16), String> {
     Ok((lo, hi))
 }
 
+/// `--addr` value: IP, CIDR block or range (the core wording for errors).
+fn parse_addr(flag: &str, v: &str) -> Result<AddrSpec, String> {
+    v.parse().map_err(|e| format!("{flag}: {e}"))
+}
+
 /// Short text for the scope in `list` output; empty for the default scope.
 fn scope_text(s: &Scope) -> String {
     let mut parts = Vec::new();
@@ -63,16 +70,22 @@ fn scope_text(s: &Scope) -> String {
         Protocol::Any => {}
         Protocol::Tcp => parts.push("tcp".to_string()),
         Protocol::Udp => parts.push("udp".to_string()),
+        Protocol::Icmp => parts.push("icmp".to_string()),
     }
-    if let Some((lo, hi)) = s.remote_port {
-        parts.push(if lo == hi {
-            format!("port {lo}")
-        } else {
-            format!("port {lo}-{hi}")
-        });
+    for (label, ports) in [("port", s.remote_port), ("local-port", s.local_port)] {
+        if let Some((lo, hi)) = ports {
+            parts.push(if lo == hi {
+                format!("{label} {lo}")
+            } else {
+                format!("{label} {lo}-{hi}")
+            });
+        }
     }
-    if let Some(a) = s.remote_addr {
-        parts.push(format!("addr {a}"));
+    for (label, list) in [("addr", &s.remote_addr), ("local-addr", &s.local_addr)] {
+        if !list.is_empty() {
+            let items: Vec<String> = list.iter().map(ToString::to_string).collect();
+            parts.push(format!("{label} {}", items.join(",")));
+        }
     }
     parts.join(" ")
 }
@@ -156,14 +169,27 @@ fn parse(args: &[String]) -> Result<Request, String> {
             _ => Err("mode must be block_list or allow_list".into()),
         },
         Some("add") => {
-            let (mut exe, mut dir, mut minutes) = (None, Direction::Outbound, None::<u64>);
+            let (mut app, mut dir, mut minutes) = (None::<AppId>, Direction::Outbound, None::<u64>);
             let mut action = RuleAction::Block;
             let (mut saw_allow, mut saw_block) = (false, false);
             let mut scope = Scope::default();
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
-                    "--exe" => exe = Some(it.next().ok_or("--exe needs a path")?.clone()),
+                    "--exe" | "--service" | "--package" => {
+                        if app.is_some() {
+                            return Err("give one of --exe, --service or --package, once".into());
+                        }
+                        let v = it
+                            .next()
+                            .ok_or_else(|| format!("{a} needs a value"))?
+                            .clone();
+                        app = Some(match a.as_str() {
+                            "--exe" => AppId::Exe(v),
+                            "--service" => AppId::Service(v),
+                            _ => AppId::Package(v),
+                        });
+                    }
                     "--allow" => {
                         saw_allow = true;
                         action = RuleAction::Allow;
@@ -183,26 +209,41 @@ fn parse(args: &[String]) -> Result<Request, String> {
                         scope.protocol = match it.next().map(String::as_str) {
                             Some("tcp") => Protocol::Tcp,
                             Some("udp") => Protocol::Udp,
-                            _ => return Err("--proto must be tcp or udp".into()),
+                            Some("icmp") => Protocol::Icmp,
+                            _ => return Err("--proto must be tcp, udp or icmp".into()),
                         };
                     }
                     "--port" => {
                         let v = it.next().ok_or("--port needs N or A-B")?;
                         scope.remote_port = Some(parse_port(v)?);
                     }
+                    "--local-port" => {
+                        let v = it.next().ok_or("--local-port needs N or A-B")?;
+                        scope.local_port = Some(parse_port(v)?);
+                    }
                     "--addr" => {
-                        let v = it.next().ok_or("--addr needs an IP address")?;
-                        let ip: IpAddr = v.parse().map_err(|_| {
-                            format!("--addr must be an IPv4 or IPv6 address, got {v}")
-                        })?;
-                        scope.remote_addr = Some(ip);
+                        let v = it.next().ok_or("--addr needs an IP, block or range")?;
+                        scope.remote_addr.push(parse_addr("--addr", v)?);
+                    }
+                    "--local-addr" => {
+                        let v = it
+                            .next()
+                            .ok_or("--local-addr needs an IP, block or range")?;
+                        scope.local_addr.push(parse_addr("--local-addr", v)?);
                     }
                     other => return Err(format!("unknown option {other}")),
                 }
             }
-            if scope.remote_port.is_some() && scope.protocol == Protocol::Any {
-                return Err(netgate_core::RuleError::PortWithoutProtocol.to_string());
-            }
+            // The core wording for a port without a protocol, a port on icmp, a bad range.
+            let mut probe = Rule {
+                id: 0,
+                app: AppId::Service("probe".into()),
+                direction: dir,
+                action,
+                scope: scope.clone(),
+                expires_at: None,
+            };
+            probe.validate().map_err(|e| e.to_string())?;
             if saw_allow && saw_block {
                 return Err("--allow and --block cannot be used together".into());
             }
@@ -213,7 +254,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
             Ok(Request::Add {
                 rule: Rule {
                     id: 0,
-                    app: AppId::Exe(exe.ok_or("add needs --exe <path>")?),
+                    app: app
+                        .ok_or("add needs --exe <path>, --service <name> or --package <family>")?,
                     direction: dir,
                     action,
                     scope,
@@ -519,10 +561,50 @@ mod tests {
         let s = scope_of(&v).unwrap();
         assert_eq!(s.protocol, Protocol::Udp);
         assert_eq!(s.remote_port, Some((5000, 5010)));
-        assert_eq!(s.remote_addr, Some("2001:db8::1".parse().unwrap()));
+        assert_eq!(s.remote_addr, vec!["2001:db8::1".parse().unwrap()]);
+        // --addr and --local-addr repeat; blocks and ranges are accepted.
         let mut v = base.to_vec();
-        v.extend(["--addr", "10.0.0.1"]);
-        assert!(scope_of(&v).unwrap().remote_addr.is_some());
+        v.extend([
+            "--addr",
+            "10.0.0.1",
+            "--addr",
+            "10.1.0.0/16",
+            "--addr",
+            "1.1.1.1-1.1.1.9",
+            "--local-addr",
+            "192.168.0.0/16",
+            "--proto",
+            "tcp",
+            "--local-port",
+            "8000-8100",
+        ]);
+        let s = scope_of(&v).unwrap();
+        assert_eq!(s.remote_addr.len(), 3);
+        assert_eq!(s.local_addr.len(), 1);
+        assert_eq!(s.local_port, Some((8000, 8100)));
+        let mut v = base.to_vec();
+        v.extend(["--proto", "icmp"]);
+        assert_eq!(scope_of(&v).unwrap().protocol, Protocol::Icmp);
+    }
+
+    #[test]
+    fn add_service_and_package() {
+        let app = |v: &[&str]| match parse(&a(v)).unwrap() {
+            Request::Add { rule } => rule.app,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            app(&["add", "--service", "Dnscache"]),
+            AppId::Service("Dnscache".into())
+        );
+        assert_eq!(
+            app(&["add", "--package", "Microsoft.WindowsStore_8wekyb3d8bbwe"]),
+            AppId::Package("Microsoft.WindowsStore_8wekyb3d8bbwe".into())
+        );
+        // exactly one app, given once
+        assert!(parse(&a(&["add", "--service", "x", "--exe", r"C:.exe"])).is_err());
+        assert!(parse(&a(&["add", "--service", "x", "--service", "y"])).is_err());
+        assert!(parse(&a(&["add", "--allow"])).is_err());
     }
 
     #[test]
@@ -530,12 +612,14 @@ mod tests {
         let base = ["add", "--exe", r"C:\a.exe"];
         for extra in [
             vec!["--port", "80"],
-            vec!["--proto", "icmp"],
+            vec!["--proto", "icmp", "--port", "80"],
             vec!["--proto"],
             vec!["--proto", "tcp", "--port", "0"],
             vec!["--proto", "tcp", "--port", "9-5"],
-            vec!["--addr", "10.0.0.0/8"],
+            vec!["--addr", "10.0.0.0/33"],
             vec!["--addr", "example.com"],
+            vec!["--addr", "1.1.1.9-1.1.1.1"],
+            vec!["--local-port", "80"],
         ] {
             let mut v = base.to_vec();
             v.extend(extra.clone());
@@ -555,9 +639,14 @@ mod tests {
         let s = Scope {
             protocol: Protocol::Tcp,
             remote_port: Some((80, 80)),
-            remote_addr: Some("1.2.3.4".parse().unwrap()),
+            remote_addr: vec!["1.2.3.4".parse().unwrap(), "10.0.0.0/8".parse().unwrap()],
+            local_port: Some((8000, 8100)),
+            ..Scope::default()
         };
-        assert_eq!(scope_text(&s), "tcp port 80 addr 1.2.3.4");
+        assert_eq!(
+            scope_text(&s),
+            "tcp port 80 local-port 8000-8100 addr 1.2.3.4,10.0.0.0/8"
+        );
     }
 
     #[test]
@@ -565,7 +654,7 @@ mod tests {
         let r = parse(&[
             "add".into(),
             "--exe".into(),
-            r"C:.exe".into(),
+            r"C:\a.exe".into(),
             "--allow".into(),
             "--block".into(),
         ]);

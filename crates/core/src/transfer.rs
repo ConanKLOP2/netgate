@@ -351,6 +351,35 @@ mod tests {
     }
 
     #[test]
+    fn blocks_ranges_lists_local_side_and_icmp_round_trip() {
+        let mut r = rule(r"C:\x\a.exe");
+        r.scope = Scope {
+            protocol: crate::rule::Protocol::Tcp,
+            remote_port: Some((80, 90)),
+            remote_addr: vec![
+                "10.0.0.0/8".parse().unwrap(),
+                "1.1.1.1-1.1.1.9".parse().unwrap(),
+                "2001:db8::/32".parse().unwrap(),
+            ],
+            local_port: Some((8000, 8000)),
+            local_addr: vec!["192.168.1.0/24".parse().unwrap()],
+        };
+        let mut icmp = rule(r"C:\x\b.exe");
+        icmp.scope.protocol = crate::rule::Protocol::Icmp;
+        let cfg = Config {
+            rules: vec![r.clone(), icmp.clone()],
+            ..Config::default()
+        };
+        let back = import_rules(&export_rules(&cfg).unwrap(), 0).unwrap();
+        assert_eq!(back[0].scope, r.scope);
+        assert_eq!(back[1].scope, icmp.scope);
+        // A different list is a different rule, not a duplicate.
+        let mut other = r.clone();
+        other.scope.remote_addr.pop();
+        assert_ne!(rule_key(&r), rule_key(&other));
+    }
+
+    #[test]
     fn rule_key_does_not_fold_the_kelvin_sign_onto_k() {
         let k = rule(r"C:\k.exe");
         let kelvin = rule("C:\\\u{212A}.exe");
@@ -410,7 +439,8 @@ mod tests {
         r.scope = Scope {
             protocol: crate::rule::Protocol::Udp,
             remote_port: Some((5000, 5010)),
-            remote_addr: Some("2001:db8::1".parse().unwrap()),
+            remote_addr: vec!["2001:db8::1".parse().unwrap()],
+            ..Scope::default()
         };
         let cfg = Config {
             rules: vec![r.clone()],

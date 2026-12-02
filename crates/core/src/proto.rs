@@ -3,7 +3,7 @@
 
 use crate::config::{Config, Mode};
 use crate::events::{EventLog, LoggedEvent};
-use crate::rule::{AppId, Rule, RuleAction};
+use crate::rule::{Rule, RuleAction};
 use crate::transfer::{rule_key, MAX_RULES as MAX_IMPORT_RULES};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -165,10 +165,9 @@ pub struct Controller<E: Enforcer> {
 }
 
 /// What this version can actually enforce. Everything else is refused, never silently stored.
-fn unsupported(rule: &Rule) -> Option<&'static str> {
-    if !matches!(rule.app, AppId::Exe(_)) {
-        return Some("only exe rules are enforced for now");
-    }
+/// Exe, service and package rules are all enforced since round 7; the hook stays for the next
+/// kind of rule that is modelled before it is enforced.
+fn unsupported(_rule: &Rule) -> Option<&'static str> {
     None
 }
 
@@ -678,7 +677,7 @@ impl<E: Enforcer> Controller<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rule::{Direction, Protocol, Scope};
+    use crate::rule::{AppId, Direction, Protocol, Scope};
     use std::collections::BTreeSet;
     use std::io::Cursor;
 
@@ -801,7 +800,8 @@ mod tests {
         r.scope = Scope {
             protocol: Protocol::Tcp,
             remote_port: Some((80, 90)),
-            remote_addr: Some("10.0.0.1".parse().unwrap()),
+            remote_addr: vec!["10.0.0.1".parse().unwrap()],
+            ..Scope::default()
         };
         let (resp, ch) = c.handle(Request::Add { rule: r.clone() }, 0);
         assert!(ch && matches!(resp, Response::Ok { .. }), "{resp:?}");
@@ -816,19 +816,29 @@ mod tests {
     }
 
     #[test]
-    fn refuses_what_it_cannot_enforce() {
+    fn service_and_package_rules_are_stored_and_enforced() {
         let mut c = ctl();
-        let svc = Rule {
-            app: AppId::Service("x".into()),
-            ..exe_rule("C:\\a.exe")
-        };
-        let mut svc_allow = svc.clone();
-        svc_allow.action = RuleAction::Allow;
-        for rule in [svc, svc_allow] {
+        for app in [
+            AppId::Service("Dnscache".into()),
+            AppId::Package("Microsoft.WindowsStore_8wekyb3d8bbwe".into()),
+        ] {
+            let rule = Rule {
+                app,
+                ..exe_rule(r"C:\a.exe")
+            };
             let (r, ch) = c.handle(Request::Add { rule }, 0);
-            assert!(!ch && matches!(r, Response::Error { .. }));
+            assert!(ch && matches!(r, Response::Ok { .. }), "{r:?}");
         }
-        assert!(c.cfg.rules.is_empty());
+        assert_eq!(c.cfg.rules.len(), 2);
+        assert_eq!(c.enforcer.live.len(), 2);
+        // A name Windows would never accept is still refused, with nothing stored.
+        let bad = Rule {
+            app: AppId::Service("a b".into()),
+            ..exe_rule(r"C:\a.exe")
+        };
+        let (r, ch) = c.handle(Request::Add { rule: bad }, 0);
+        assert!(!ch && matches!(r, Response::Error { .. }));
+        assert_eq!(c.cfg.rules.len(), 2);
     }
 
     // ---- allow-list mode ----
@@ -1419,9 +1429,9 @@ mod tests {
             },
             0,
         );
-        // A service rule cannot be enforced yet and is refused.
+        // A rule with an invalid name is refused (the whole import rolls back).
         let allow = Rule {
-            app: AppId::Service("z".into()),
+            app: AppId::Service("z z".into()),
             ..exe_rule("C:\\z.exe")
         };
         let (r, ch) = c.handle(

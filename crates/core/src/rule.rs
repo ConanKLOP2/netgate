@@ -1,9 +1,9 @@
 //! Rule model and validation.
 
+use crate::addr::{deserialize_addr_list, AddrError, AddrSpec, MAX_ADDRS};
 use crate::path::{validate_exe_path, PathError};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::net::IpAddr;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -30,6 +30,8 @@ pub enum Protocol {
     Any,
     Tcp,
     Udp,
+    /// ICMP (IPv4) and ICMPv6, whichever the layer is.
+    Icmp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,13 +42,22 @@ pub enum RuleAction {
 }
 
 /// Optional narrowing of a rule. Defaults match everything.
+///
+/// Address lists and the two sides are ANDed with each other; the entries of one list are ORed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 // A typo such as `remote_prt` must be an error: ignoring it would silently widen the rule.
 #[serde(deny_unknown_fields)]
 pub struct Scope {
     pub protocol: Protocol,
     pub remote_port: Option<(u16, u16)>,
-    pub remote_addr: Option<IpAddr>,
+    /// Remote addresses, blocks or ranges; empty = any. Files written before lists existed hold
+    /// `null` or one string here, both still read.
+    #[serde(default, deserialize_with = "deserialize_addr_list")]
+    pub remote_addr: Vec<AddrSpec>,
+    #[serde(default)]
+    pub local_port: Option<(u16, u16)>,
+    #[serde(default, deserialize_with = "deserialize_addr_list")]
+    pub local_addr: Vec<AddrSpec>,
 }
 
 impl Default for Scope {
@@ -54,7 +65,9 @@ impl Default for Scope {
         Self {
             protocol: Protocol::Any,
             remote_port: None,
-            remote_addr: None,
+            remote_addr: Vec::new(),
+            local_port: None,
+            local_addr: Vec::new(),
         }
     }
 }
@@ -69,36 +82,54 @@ pub enum Family {
 /// One extra filter condition derived from a [`Scope`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeCondition {
-    /// IP protocol number (6 = TCP, 17 = UDP).
+    /// IP protocol number (6 = TCP, 17 = UDP, 1 = ICMP, 58 = ICMPv6).
     Protocol(u8),
     /// Remote port, inclusive range (`lo == hi` is a single port).
     RemotePort(u16, u16),
-    /// Remote address; its family always matches the layer it was produced for.
-    RemoteAddr(IpAddr),
+    LocalPort(u16, u16),
+    /// Remote address matcher; its family always matches the layer it was produced for. Several of
+    /// these in one filter are alternatives (WFP ORs conditions on the same field).
+    RemoteAddr(AddrSpec),
+    LocalAddr(AddrSpec),
 }
 
 /// Conditions the scope adds to a filter on a layer of `family`, or `None` when the scope can
-/// never match on that layer (a remote address of the other family): the caller then adds no
-/// filter on that layer at all. A scope without an address applies to both families.
+/// never match on that layer (a non-empty address list without an entry of that family): the
+/// caller then adds no filter on that layer at all. A scope without addresses applies to both.
 pub fn scope_conditions(scope: &Scope, family: Family) -> Option<Vec<ScopeCondition>> {
     let mut out = Vec::new();
-    match scope.protocol {
-        Protocol::Any => {}
-        Protocol::Tcp => out.push(ScopeCondition::Protocol(6)),
-        Protocol::Udp => out.push(ScopeCondition::Protocol(17)),
+    match (scope.protocol, family) {
+        (Protocol::Any, _) => {}
+        (Protocol::Tcp, _) => out.push(ScopeCondition::Protocol(6)),
+        (Protocol::Udp, _) => out.push(ScopeCondition::Protocol(17)),
+        (Protocol::Icmp, Family::V4) => out.push(ScopeCondition::Protocol(1)),
+        (Protocol::Icmp, Family::V6) => out.push(ScopeCondition::Protocol(58)),
     }
     if let Some((lo, hi)) = scope.remote_port {
         out.push(ScopeCondition::RemotePort(lo, hi));
     }
-    if let Some(addr) = scope.remote_addr {
-        let same = matches!(
-            (addr, family),
-            (IpAddr::V4(_), Family::V4) | (IpAddr::V6(_), Family::V6)
-        );
-        if !same {
+    if let Some((lo, hi)) = scope.local_port {
+        out.push(ScopeCondition::LocalPort(lo, hi));
+    }
+    for (list, make) in [
+        (
+            &scope.remote_addr,
+            ScopeCondition::RemoteAddr as fn(AddrSpec) -> ScopeCondition,
+        ),
+        (
+            &scope.local_addr,
+            ScopeCondition::LocalAddr as fn(AddrSpec) -> ScopeCondition,
+        ),
+    ] {
+        if list.is_empty() {
+            continue;
+        }
+        let want_v4 = family == Family::V4;
+        let same: Vec<_> = list.iter().filter(|a| a.is_v4() == want_v4).collect();
+        if same.is_empty() {
             return None;
         }
-        out.push(ScopeCondition::RemoteAddr(addr));
+        out.extend(same.into_iter().map(|a| make(*a)));
     }
     Some(out)
 }
@@ -124,6 +155,10 @@ pub enum RuleError {
     BadName(&'static str),
     PortRange,
     PortWithoutProtocol,
+    /// Ports mean nothing for ICMP.
+    PortWithIcmp,
+    TooManyAddrs,
+    Addr(AddrError),
 }
 
 impl fmt::Display for RuleError {
@@ -133,6 +168,9 @@ impl fmt::Display for RuleError {
             Self::BadName(w) => write!(f, "invalid {w} name"),
             Self::PortRange => write!(f, "port range is empty or starts at 0"),
             Self::PortWithoutProtocol => write!(f, "a port needs protocol tcp or udp"),
+            Self::PortWithIcmp => write!(f, "icmp has no ports"),
+            Self::Addr(e) => write!(f, "{e}"),
+            Self::TooManyAddrs => write!(f, "at most {MAX_ADDRS} addresses per list"),
         }
     }
 }
@@ -155,18 +193,35 @@ impl Rule {
             AppId::Service(n) if !valid_name(n) => return Err(RuleError::BadName("service")),
             _ => {}
         }
-        // `::ffff:1.2.3.4` is the IPv4 address 1.2.3.4; as a V6 condition it would match nothing.
-        if let Some(IpAddr::V6(a)) = self.scope.remote_addr {
-            if let Some(v4) = a.to_ipv4_mapped() {
-                self.scope.remote_addr = Some(IpAddr::V4(v4));
+        for list in [&self.scope.remote_addr, &self.scope.local_addr] {
+            if list.len() > MAX_ADDRS {
+                return Err(RuleError::TooManyAddrs);
             }
         }
-        if let Some((lo, hi)) = self.scope.remote_port {
+        // Canonical form of every entry (a mapped IPv6 address becomes the IPv4 it names), then no
+        // repeats (a rule must not grow filters for the same address twice); order is kept.
+        for list in [&mut self.scope.remote_addr, &mut self.scope.local_addr] {
+            for a in list.iter_mut() {
+                *a = a.to_string().parse().map_err(RuleError::Addr)?;
+            }
+            let mut seen = Vec::with_capacity(list.len());
+            list.retain(|a| {
+                let new = !seen.contains(a);
+                seen.push(*a);
+                new
+            });
+        }
+        for (lo, hi) in [self.scope.remote_port, self.scope.local_port]
+            .into_iter()
+            .flatten()
+        {
             if lo == 0 || lo > hi {
                 return Err(RuleError::PortRange);
             }
-            if self.scope.protocol == Protocol::Any {
-                return Err(RuleError::PortWithoutProtocol);
+            match self.scope.protocol {
+                Protocol::Any => return Err(RuleError::PortWithoutProtocol),
+                Protocol::Icmp => return Err(RuleError::PortWithIcmp),
+                Protocol::Tcp | Protocol::Udp => {}
             }
         }
         Ok(())
@@ -185,6 +240,7 @@ impl Rule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
 
     fn rule(app: AppId) -> Rule {
         Rule {
@@ -239,7 +295,7 @@ mod tests {
         let tcp = Scope {
             protocol: Protocol::Tcp,
             remote_port: Some((443, 443)),
-            remote_addr: None,
+            ..Scope::default()
         };
         let want = vec![
             ScopeCondition::Protocol(6),
@@ -250,7 +306,7 @@ mod tests {
         let udp = Scope {
             protocol: Protocol::Udp,
             remote_port: Some((5000, 5010)),
-            remote_addr: None,
+            ..Scope::default()
         };
         assert_eq!(
             scope_conditions(&udp, Family::V4),
@@ -269,6 +325,14 @@ mod tests {
         );
     }
 
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn spec(s: &str) -> AddrSpec {
+        s.parse().unwrap()
+    }
+
     #[test]
     fn a_mapped_ipv6_address_becomes_the_ipv4_it_names() {
         let mut r = Rule {
@@ -277,21 +341,22 @@ mod tests {
             direction: Direction::Both,
             action: RuleAction::Block,
             scope: Scope {
-                remote_addr: Some("::ffff:1.2.3.4".parse().unwrap()),
+                // Built by hand, not parsed: validate must still normalise it.
+                remote_addr: vec![AddrSpec::Single(ip("::ffff:1.2.3.4"))],
                 ..Scope::default()
             },
             expires_at: None,
         };
         r.validate().unwrap();
-        assert_eq!(r.scope.remote_addr, Some("1.2.3.4".parse().unwrap()));
+        assert_eq!(r.scope.remote_addr, vec![spec("1.2.3.4")]);
     }
 
     #[test]
     fn address_applies_only_to_its_own_family() {
-        let v4: IpAddr = "10.1.2.3".parse().unwrap();
-        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let v4 = spec("10.1.2.3");
+        let v6 = spec("2001:db8::1");
         let s4 = Scope {
-            remote_addr: Some(v4),
+            remote_addr: vec![v4],
             ..Scope::default()
         };
         assert_eq!(
@@ -302,7 +367,8 @@ mod tests {
         let s6 = Scope {
             protocol: Protocol::Udp,
             remote_port: Some((53, 53)),
-            remote_addr: Some(v6),
+            remote_addr: vec![v6],
+            ..Scope::default()
         };
         assert_eq!(scope_conditions(&s6, Family::V4), None);
         assert_eq!(
@@ -312,6 +378,101 @@ mod tests {
                 ScopeCondition::RemotePort(53, 53),
                 ScopeCondition::RemoteAddr(v6)
             ])
+        );
+    }
+
+    #[test]
+    fn a_mixed_list_gives_each_layer_its_own_entries() {
+        let s = Scope {
+            remote_addr: vec![
+                spec("10.0.0.0/8"),
+                spec("2001:db8::/32"),
+                spec("1.1.1.1-1.1.1.9"),
+            ],
+            ..Scope::default()
+        };
+        assert_eq!(
+            scope_conditions(&s, Family::V4),
+            Some(vec![
+                ScopeCondition::RemoteAddr(spec("10.0.0.0/8")),
+                ScopeCondition::RemoteAddr(spec("1.1.1.1-1.1.1.9")),
+            ])
+        );
+        assert_eq!(
+            scope_conditions(&s, Family::V6),
+            Some(vec![ScopeCondition::RemoteAddr(spec("2001:db8::/32"))])
+        );
+    }
+
+    #[test]
+    fn local_side_and_icmp() {
+        let s = Scope {
+            protocol: Protocol::Tcp,
+            local_port: Some((8000, 8100)),
+            local_addr: vec![spec("192.168.0.0/16")],
+            ..Scope::default()
+        };
+        assert_eq!(
+            scope_conditions(&s, Family::V4),
+            Some(vec![
+                ScopeCondition::Protocol(6),
+                ScopeCondition::LocalPort(8000, 8100),
+                ScopeCondition::LocalAddr(spec("192.168.0.0/16")),
+            ])
+        );
+        assert_eq!(scope_conditions(&s, Family::V6), None);
+        let icmp = Scope {
+            protocol: Protocol::Icmp,
+            ..Scope::default()
+        };
+        assert_eq!(
+            scope_conditions(&icmp, Family::V4),
+            Some(vec![ScopeCondition::Protocol(1)])
+        );
+        assert_eq!(
+            scope_conditions(&icmp, Family::V6),
+            Some(vec![ScopeCondition::Protocol(58)])
+        );
+    }
+
+    #[test]
+    fn validate_checks_the_new_scope_fields() {
+        let mut r = rule(AppId::Service("x".into()));
+        r.scope.protocol = Protocol::Icmp;
+        r.scope.remote_port = Some((80, 80));
+        assert_eq!(r.validate(), Err(RuleError::PortWithIcmp));
+        r.scope.remote_port = None;
+        r.scope.local_port = Some((0, 5));
+        assert_eq!(r.validate(), Err(RuleError::PortRange));
+        r.scope.protocol = Protocol::Any;
+        r.scope.local_port = Some((5, 9));
+        assert_eq!(r.validate(), Err(RuleError::PortWithoutProtocol));
+        r.scope.local_port = None;
+        r.scope.remote_addr = vec![spec("1.2.3.4"); MAX_ADDRS + 1];
+        // Repeats collapse first, but the cap is on what was sent.
+        assert_eq!(r.validate(), Err(RuleError::TooManyAddrs));
+        r.scope.remote_addr = vec![spec("1.2.3.4"), spec("1.2.3.4"), spec("5.6.7.8")];
+        r.validate().unwrap();
+        assert_eq!(r.scope.remote_addr.len(), 2, "repeats are dropped");
+    }
+
+    #[test]
+    fn old_files_with_null_or_one_address_still_load() {
+        let one = r#"{"protocol":"tcp","remote_port":[80,80],"remote_addr":"1.2.3.4"}"#;
+        let s: Scope = serde_json::from_str(one).unwrap();
+        assert_eq!(s.remote_addr, vec![spec("1.2.3.4")]);
+        let null = r#"{"protocol":"any","remote_port":null,"remote_addr":null}"#;
+        assert!(serde_json::from_str::<Scope>(null)
+            .unwrap()
+            .remote_addr
+            .is_empty());
+        let list = r#"{"protocol":"any","remote_port":null,"remote_addr":["10.0.0.0/8","::1"],"local_port":null}"#;
+        assert_eq!(
+            serde_json::from_str::<Scope>(list)
+                .unwrap()
+                .remote_addr
+                .len(),
+            2
         );
     }
 
