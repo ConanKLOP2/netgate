@@ -354,3 +354,13 @@ Five findings, checked in the code and fixed:
 - The config owner check is part of the read retry: a check that could not be made is not a pass; after four tries the file is left in place (copy saved) and the safe default is used. Not mutation-checked (needs a failing owner query).
 Mutation-checked: the import skip and the save-on-failed-panic (each made its tests fail).
 Reverse: revert the PR.
+
+## D35 - Codex area review of wfp/src/lib.rs and ui/src/main.rs
+
+`wfp/src/lib.rs`: no finding. `ui/src/main.rs`: four findings, checked in the code and fixed:
+- A minimised window runs only `App::logic`, so the worker channel was never drained and the idle flag never set there. `logic` now sets the flag and drains.
+- After `Done` the buttons came back before the refreshed state arrived, so a second click could repeat an Add (Add does not de-duplicate) or a Confirm. They stay off until the next state (at most `SETTLE_SECS` = 3 s).
+- Row and list buttons (log Block/Allow, new-apps Block, rule Remove) are off while the link is down: their data is stale then, and the rule list is empty, so an Add could duplicate a rule the service has.
+- Closing right after sending the allow-list enable command (countdown not known yet) is asked about; the dialog then says 60 s.
+Mutation-checked: removing the settle rule and the "enabling" clause each made one test fail. Not tried on a real window: the minimised path.
+Reverse: revert the PR.
