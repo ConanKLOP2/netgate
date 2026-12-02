@@ -132,7 +132,17 @@ impl Config {
         let json = serde_json::to_string_pretty(self).map_err(ConfigError::Parse)?;
         let tmp = path.with_extension("json.tmp");
         let write = || -> std::io::Result<()> {
-            let mut f = fs::File::create(&tmp)?;
+            // A stale or planted file (even a link) is deleted itself, never written through:
+            // `create` would follow a link and truncate its target as SYSTEM.
+            match fs::remove_file(&tmp) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
             f.write_all(json.as_bytes())?;
             f.sync_all()?;
             fs::rename(&tmp, path)
@@ -203,6 +213,19 @@ mod tests {
         c.add(r(AppId::Exe("C:\\a.exe".into()))).unwrap();
         c.save(&p).unwrap();
         assert!(!p.with_extension("json.tmp").exists());
+        assert_eq!(Config::load(&p).unwrap(), c);
+    }
+
+    #[test]
+    fn save_replaces_a_stale_temp_file_instead_of_reusing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("netgate.json");
+        let tmp = p.with_extension("json.tmp");
+        fs::write(&tmp, "planted").unwrap();
+        let mut c = Config::default();
+        c.add(r(AppId::Exe("C:\\a.exe".into()))).unwrap();
+        c.save(&p).unwrap();
+        assert!(!tmp.exists());
         assert_eq!(Config::load(&p).unwrap(), c);
     }
 

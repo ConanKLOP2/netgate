@@ -281,7 +281,15 @@ fn load_config(path: &std::path::Path) -> Config {
         // The owner check and the read belong together: a check that could not be made is not a
         // pass, so the content is not used until the check has succeeded.
         if path.exists() {
-            match crate::secure_dir::file_trusted(path) {
+            // Owner and link check first, then the file's own ACL is reset to SYSTEM and
+            // Administrators (a leftover explicit entry could let a standard user edit it).
+            let trust = crate::secure_dir::file_trusted(path).and_then(|t| {
+                if t {
+                    crate::secure_dir::lock_file(path)?;
+                }
+                Ok(t)
+            });
+            match trust {
                 Ok(true) => {}
                 Ok(false) => {
                     quarantine(

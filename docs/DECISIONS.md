@@ -364,3 +364,16 @@ Reverse: revert the PR.
 - Closing right after sending the allow-list enable command (countdown not known yet) is asked about; the dialog then says 60 s.
 Mutation-checked: removing the settle rule and the "enabling" clause each made one test fail. Not tried on a real window: the minimised path.
 Reverse: revert the PR.
+
+## D36 - Codex area review of core io, service, ui worker, scripts (round 6)
+
+Codex reviewed four areas; every finding was re-checked in the code by a second agent trying to refute it. Fixed:
+- `rule_key` used Unicode `to_lowercase`: a Kelvin-sign path collided with `k` and the import skipped or rejected it. ASCII only now (same reason as D32).
+- `export_rules` wrote a temporary and a permanent rule of one key, which `import_rules` refuses as a duplicate; it now writes the longest-lasting one only, and fails (`TooLarge`/`TooManyRules`) when the file could not be imported again. The CLI prints the error.
+- `Config::save` reused a fixed `config.json.tmp` with `File::create` (follows links). It deletes a stale one first and opens with `create_new`. `ui.json` saves use a unique temp name per save.
+- An administrator-owned `config.json` that kept an explicit ACL entry passed the owner check. The service now resets the file's DACL to SYSTEM + Administrators (`lock_file`) after the check.
+- `netgate list` now prints the service `warning` (stderr).
+- `install.ps1`: the folder is locked before the binaries are copied; refuses SourceDir and InstallDir that contain each other, and `% ^ & !` in InstallDir (cmd expands them in the task action); only touches the `netgate-service` task when its action names this InstallDir (so `install-test.ps1` cannot stop a real one); `uninstall.ps1` likewise. `install-test.ps1` and `e2e.ps1` exit 1 on a failed check; `e2e.ps1` refuses to run next to a real service and only panics/stops its own.
+Deliberately unchanged: `instance` has one-second resolution (a restart within the same second as the first poll is not realistic); ancestors of a custom InstallDir are not walked (default `%ProgramFiles%` is trusted; a custom one is the administrator's choice); no read timeout in `client::call` (a hung service cannot be panicked anyway); no cap on rules added one by one (admin-only pipe, WFP limits first).
+Tests: Kelvin key, longest-rule export round trip, export size/count refusal, stale temp file replaced. Not run: `lock_file` and the script changes on a real elevated machine.
+Reverse: revert the PR.

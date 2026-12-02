@@ -177,6 +177,12 @@ fn apply(dir: &Path, sd: PSECURITY_DESCRIPTOR) -> Result<Outcome, String> {
             "is not owned by SYSTEM or Administrators".into(),
         ));
     }
+    set_protected_dacl(&path, sd, dir)?;
+    Ok(Outcome::Ready)
+}
+
+/// Replaces the DACL of `path` (NUL terminated) with the one in `sd`, protected from inheritance.
+fn set_protected_dacl(path: &[u16], sd: PSECURITY_DESCRIPTOR, shown: &Path) -> Result<(), String> {
     let mut present = false.into();
     let mut defaulted = false.into();
     let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -185,7 +191,8 @@ fn apply(dir: &Path, sd: PSECURITY_DESCRIPTOR) -> Result<Outcome, String> {
     unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) }
         .map_err(|e| format!("dacl: {e}"))?;
     // SAFETY: `path` is NUL terminated; `dacl` is valid as above. A protected DACL replaces the
-    // inherited one and propagates to the children (including an existing config.json).
+    // inherited one and propagates to the inheriting children (a child that carries explicit
+    // entries or its own protected DACL is NOT changed: `lock_file` handles the config file).
     let rc = unsafe {
         SetNamedSecurityInfoW(
             PCWSTR(path.as_ptr()),
@@ -200,9 +207,34 @@ fn apply(dir: &Path, sd: PSECURITY_DESCRIPTOR) -> Result<Outcome, String> {
     if rc != ERROR_SUCCESS {
         return Err(format!(
             "cannot restrict access to {}: error {}",
-            dir.display(),
+            shown.display(),
             rc.0
         ));
     }
-    Ok(Outcome::Ready)
+    Ok(())
+}
+
+/// Protected DACL for a single file: SYSTEM and Administrators only.
+const FILE_SDDL: &str = "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)";
+
+/// Replaces the DACL of an existing file (the config) with SYSTEM and Administrators only. The
+/// folder's ACL does not reach a file that carries an explicit entry (for example one restored from
+/// a backup with `Users:Modify`), and an administrator-owned file passes the owner check.
+pub fn lock_file(file: &Path) -> Result<(), String> {
+    let sddl = wide(FILE_SDDL);
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `sddl` is NUL terminated and outlives the call; `sd` is a valid out pointer.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .map_err(|e| format!("security descriptor: {e}"))?;
+    let result = set_protected_dacl(&wide(file), sd, file);
+    // SAFETY: `sd` was allocated by the API above and is freed exactly once.
+    let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
+    result
 }

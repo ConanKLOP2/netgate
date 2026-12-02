@@ -32,7 +32,14 @@ if ($haveDir -and -not (Test-Path -LiteralPath (Join-Path $InstallDir $Marker)))
     throw "Refusing to remove ${InstallDir}: it has no $Marker file, so install.ps1 did not create it."
 }
 
-$task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+# Only the task whose action names THIS install folder (another one of that name is not ours).
+$task = $null
+$t = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+if ($t) {
+    foreach ($a in $t.Actions) {
+        if (("$($a.Execute) $($a.Arguments)").IndexOf($InstallDir, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $task = $t }
+    }
+}
 if ($task) {
     if ($PSCmdlet.ShouldProcess($TaskName, 'Stop and unregister scheduled task')) {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue

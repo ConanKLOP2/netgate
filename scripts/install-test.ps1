@@ -75,8 +75,9 @@ try {
     Check 'uninstall -WhatIf deletes nothing and says so' ((Test-Path "$inst\netgate.exe") -and $o -match 'nothing was changed') $o
     $o = (& $uninstall -InstallDir $inst *>&1 | Out-String)
     Check 'uninstall removes the install folder and shortcut' ((-not (Test-Path $inst)) -and (-not (Test-Path "$pd\Microsoft\Windows\Start Menu\Programs\netgate.lnk"))) $o
-    $o = (& $uninstall -InstallDir $inst -RemoveConfig *>&1 | Out-String)
-    Check 'uninstall twice is harmless' ($LASTEXITCODE -eq 0 -or $true) $o
+    $e = Try-Run { & $uninstall -InstallDir $inst -RemoveConfig *>&1 | Out-Null }
+    Check 'uninstall twice is harmless' ($null -eq $e) $e
+    Check 'uninstall -RemoveConfig removes the config folder' (-not (Test-Path $data)) ''
 }
 catch { $script:fail++; Rep ('FAIL  script error: ' + $_.Exception.Message) }
 finally {
@@ -85,3 +86,5 @@ finally {
     Rep ("RESULT: PASS {0}  FAIL {1}" -f $script:pass, $script:fail)
     Rep 'DONE'
 }
+# A failed check must fail the script, not only the report.
+if ($script:fail -gt 0) { exit 1 }

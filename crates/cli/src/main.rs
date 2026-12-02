@@ -263,9 +263,10 @@ fn export(args: &[String]) {
         rules,
         ..Config::default()
     };
-    let text = export_rules(&cfg)
-        + "
-";
+    let text = match export_rules(&cfg) {
+        Ok(t) => t + "\n",
+        Err(e) => die(format!("cannot export: {e}")),
+    };
     match file {
         None => print!("{text}"),
         Some(f) => {
@@ -358,10 +359,19 @@ fn main() {
     };
     match call(&req) {
         Ok(Response::Ok { message }) => println!("{message}"),
-        Ok(Response::State { mode, rules, .. }) => {
+        Ok(Response::State {
+            mode,
+            rules,
+            warning,
+            ..
+        }) => {
             println!("mode: {mode:?}");
             for r in rules {
                 println!("{}", rule_line(&r, mode));
+            }
+            // The service says when the listed rules are not all enforced (start-up trouble).
+            if let Some(w) = warning {
+                eprintln!("WARNING: {w}");
             }
         }
         Ok(Response::Events { events }) => {

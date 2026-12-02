@@ -55,16 +55,34 @@ struct Envelope {
 }
 
 /// Identity of a rule for duplicate detection: app, direction, action and scope (not id or expiry).
-/// Lower-cased because Windows paths and names are case-insensitive; being too eager only skips a rule.
+/// Lower-cased because Windows paths and names are case-insensitive. ASCII only, like the check in
+/// the wfp layer (D32): Unicode lower-casing would fold U+212A (Kelvin sign) onto `k`, and a rule
+/// for a different file would then be skipped or rejected as a duplicate and never block it.
 pub fn rule_key(r: &Rule) -> String {
-    format!("{:?}|{:?}|{:?}|{:?}", r.app, r.direction, r.action, r.scope).to_lowercase()
+    format!("{:?}|{:?}|{:?}|{:?}", r.app, r.direction, r.action, r.scope).to_ascii_lowercase()
 }
 
 /// Pretty JSON of the rules only. Ids, mode and `next_id` are left out; expiry is exported as is.
-pub fn export_rules(cfg: &Config) -> String {
-    let rules = cfg
+/// The controller may hold a temporary and a permanent rule for the same app (D24), but a file with
+/// two rules of one key is refused by `import_rules`: only the one that lasts longest is written.
+/// Fails when the text would be larger than `import_rules` accepts (a backup that cannot be
+/// restored is not a backup).
+pub fn export_rules(cfg: &Config) -> Result<String, TransferError> {
+    // Per key: index of the first rule that reaches the longest expiry.
+    let mut best: HashMap<String, (usize, u64)> = HashMap::new();
+    for (i, r) in cfg.rules.iter().enumerate() {
+        let lasts = r.expires_at.unwrap_or(u64::MAX);
+        let e = best.entry(rule_key(r)).or_insert((i, lasts));
+        if lasts > e.1 {
+            *e = (i, lasts);
+        }
+    }
+    let rules: Vec<Value> = cfg
         .rules
         .iter()
+        .enumerate()
+        .filter(|(i, r)| best.get(&rule_key(r)).is_some_and(|b| b.0 == *i))
+        .map(|(_, r)| r)
         .filter_map(|r| serde_json::to_value(r).ok())
         .map(|mut v| {
             if let Some(o) = v.as_object_mut() {
@@ -73,13 +91,20 @@ pub fn export_rules(cfg: &Config) -> String {
             v
         })
         .collect();
+    if rules.len() > MAX_RULES {
+        return Err(TransferError::TooManyRules(rules.len()));
+    }
     let env = Envelope {
         format: FORMAT.into(),
         version: VERSION,
         rules,
     };
-    // Serialising plain values cannot fail; fall back to an empty string rather than panic.
-    serde_json::to_string_pretty(&env).unwrap_or_default()
+    let text =
+        serde_json::to_string_pretty(&env).map_err(|e| TransferError::Parse(e.to_string()))?;
+    if text.len() > MAX_BYTES {
+        return Err(TransferError::TooLarge);
+    }
+    Ok(text)
 }
 
 /// Parse and validate a rules file. Returned rules have id 0 and normalised paths; rules already
@@ -155,7 +180,7 @@ mod tests {
         t.expires_at = Some(5_000);
         t.direction = Direction::Both;
         cfg.add(t).unwrap();
-        let text = export_rules(&cfg);
+        let text = export_rules(&cfg).unwrap();
         assert!(!text.contains("next_id") && !text.contains("\"id\"") && !text.contains("mode"));
         assert!(text.contains("netgate-rules") && text.contains("5000"));
         let got = import_rules(&text, 0).unwrap();
@@ -167,7 +192,7 @@ mod tests {
 
     #[test]
     fn export_empty_and_import_empty() {
-        let text = export_rules(&Config::default());
+        let text = export_rules(&Config::default()).unwrap();
         assert_eq!(import_rules(&text, 0).unwrap(), vec![]);
         assert_eq!(import_rules(&file("[]"), 0).unwrap(), vec![]);
     }
@@ -326,6 +351,49 @@ mod tests {
     }
 
     #[test]
+    fn rule_key_does_not_fold_the_kelvin_sign_onto_k() {
+        let k = rule(r"C:\k.exe");
+        let kelvin = rule("C:\\\u{212A}.exe");
+        assert_ne!(rule_key(&k), rule_key(&kelvin));
+        assert_eq!(rule_key(&rule(r"C:\A.exe")), rule_key(&rule(r"C:\a.exe")));
+    }
+
+    #[test]
+    fn export_writes_only_the_longest_rule_of_a_key_and_reimports() {
+        let mut cfg = Config::default();
+        let mut temp = rule(r"C:\a.exe");
+        temp.expires_at = Some(9_000);
+        cfg.add(temp).unwrap();
+        cfg.add(rule(r"C:\a.exe")).unwrap(); // permanent, same key
+        cfg.add(rule(r"C:\b.exe")).unwrap();
+        let back = import_rules(&export_rules(&cfg).unwrap(), 0).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].expires_at, None, "the permanent one wins");
+    }
+
+    #[test]
+    fn export_refuses_what_import_would_refuse() {
+        let mut cfg = Config::default();
+        for i in 0..=MAX_RULES {
+            cfg.rules.push(Rule {
+                id: i as u64 + 1,
+                ..rule(&format!(r"C:\x\{i}.exe"))
+            });
+        }
+        assert!(matches!(
+            export_rules(&cfg),
+            Err(TransferError::TooManyRules(_))
+        ));
+        cfg.rules.truncate(MAX_RULES);
+        // Long paths: under the rule cap, over the size cap.
+        let dir = "d".repeat(200);
+        for (i, r) in cfg.rules.iter_mut().enumerate() {
+            r.app = AppId::Exe(format!(r"C:\{dir}\{i}.exe"));
+        }
+        assert!(matches!(export_rules(&cfg), Err(TransferError::TooLarge)));
+    }
+
+    #[test]
     fn rule_key_ignores_id_and_expiry() {
         let mut a = rule("C:\\a.exe");
         let mut b = rule("C:\\A.exe");
@@ -348,7 +416,7 @@ mod tests {
             rules: vec![r.clone()],
             ..Config::default()
         };
-        let back = import_rules(&export_rules(&cfg), 0).unwrap();
+        let back = import_rules(&export_rules(&cfg).unwrap(), 0).unwrap();
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].scope, r.scope);
     }
