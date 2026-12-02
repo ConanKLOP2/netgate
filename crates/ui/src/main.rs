@@ -66,6 +66,8 @@ fn on_fill(text: &str) -> egui::RichText {
 const NOTICE_SECS: u64 = 10;
 /// How long a first click on Remove stays armed.
 const REMOVE_ARM_SECS: u64 = 4;
+/// How long the buttons wait for the refreshed state after a command before they come back anyway.
+const SETTLE_SECS: u64 = 3;
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -140,6 +142,12 @@ struct App {
     notice_at: u64,
     /// Commands sent to the worker and not answered yet; buttons wait while this is not 0.
     in_flight: std::cell::Cell<u32>,
+    /// A command finished (`Done`) but the refreshed state has not arrived yet: the buttons stay
+    /// off until it does (or `SETTLE_SECS` pass), so a second click cannot repeat the action.
+    awaiting_state: Option<std::time::Instant>,
+    /// An allow-list enable command was sent and the state that shows its countdown may not have
+    /// arrived yet (the close question must not be skipped in that gap).
+    enabling: std::cell::Cell<bool>,
     /// Condition reported by the service that stays visible while it lasts.
     warning: Option<String>,
     /// The last command was an Add (the form is cleared only if the service accepted it).
@@ -212,6 +220,8 @@ impl App {
             notice: None,
             notice_at: 0,
             in_flight: std::cell::Cell::new(0),
+            awaiting_state: None,
+            enabling: std::cell::Cell::new(false),
             adding: false,
             close_open: false,
             close_confirmed: false,
@@ -236,6 +246,15 @@ impl App {
     }
 
     fn send(&self, cmd: Cmd) {
+        if matches!(
+            cmd,
+            Cmd::SetMode {
+                mode: Mode::AllowList,
+                ..
+            }
+        ) {
+            self.enabling.set(true);
+        }
         self.in_flight.set(self.in_flight.get().saturating_add(1));
         // The worker only goes away when the app closes.
         let _ = self.worker.tx.send(cmd);
@@ -252,6 +271,14 @@ impl App {
 
     fn idle(&self) -> bool {
         self.in_flight.get() == 0
+            && self
+                .awaiting_state
+                .is_none_or(|t| t.elapsed().as_secs() >= SETTLE_SECS)
+    }
+
+    /// Row and list buttons: nothing in flight and a live link (their data is stale otherwise).
+    fn can_act(&self) -> bool {
+        self.idle() && self.link_up()
     }
 
     fn set_language(&mut self, setting: LangSetting) {
@@ -268,6 +295,8 @@ impl App {
             match m {
                 Msg::Link(Ok(())) => self.link = Link::Up,
                 Msg::Link(Err(e)) => {
+                    self.awaiting_state = None;
+                    self.enabling.set(false);
                     self.link = Link::Down(e);
                     // Never show stale state as if it were live.
                     self.mode = None;
@@ -284,6 +313,7 @@ impl App {
                     self.mode = Some(mode);
                     self.rules = rules;
                     self.warning = warning;
+                    self.awaiting_state = None;
                     // Count down locally between polls; the service stays the authority.
                     self.pending = pending_secs.map(|s| (std::time::Instant::now(), s));
                 }
@@ -300,6 +330,11 @@ impl App {
                 }
                 Msg::Done(r) => {
                     self.in_flight.set(self.in_flight.get().saturating_sub(1));
+                    if r.is_ok() {
+                        self.awaiting_state = Some(std::time::Instant::now());
+                    } else {
+                        self.enabling.set(false);
+                    }
                     if std::mem::take(&mut self.adding) && r.is_ok() {
                         self.exe.clear();
                         self.minutes.clear();
@@ -449,7 +484,7 @@ impl App {
         };
         let button =
             egui::Button::new(self.t(label)).min_size(egui::vec2(ui.available_width(), 34.0));
-        let idle = self.idle();
+        let idle = self.can_act();
         if ui.add_enabled(idle, button).clicked() || (enter && idle) {
             self.submit_rule();
         }
@@ -481,7 +516,7 @@ impl App {
             ui.weak(self.t(Key::StatusConnecting));
             return;
         };
-        let idle = self.idle();
+        let idle = self.can_act();
         let pending = self
             .pending
             .map(|(at, s)| s.saturating_sub(at.elapsed().as_secs()));
@@ -579,12 +614,18 @@ impl App {
     /// would revert by itself, and the user could no longer press Keep here.
     fn intercept_close(&mut self, ctx: &egui::Context) -> bool {
         let requested = ctx.input(|i| i.viewport().close_requested());
-        if requested && !self.close_confirmed && self.pending_left().is_some_and(|s| s > 0) {
+        if requested && !self.close_confirmed && self.allow_list_may_be_counting() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_open = true;
             return true;
         }
         false
+    }
+
+    /// The allow-list countdown runs, or an enable command was sent and its state is not back yet.
+    fn allow_list_may_be_counting(&self) -> bool {
+        self.pending_left().is_some_and(|s| s > 0)
+            || (self.enabling.get() && !self.idle() && self.link_up())
     }
 
     fn close_guard(&mut self, ctx: &egui::Context) {
@@ -598,7 +639,10 @@ impl App {
         let warn = tr_fmt(
             self.lang,
             Key::CloseWarn,
-            &[&self.pending_left().unwrap_or(0).to_string()],
+            &[&self
+                .pending_left()
+                .unwrap_or(netgate_core::proto::ALLOW_LIST_CONFIRM_SECS)
+                .to_string()],
         );
         egui::Window::new(self.t(Key::CloseTitle))
             .open(&mut open)
@@ -681,7 +725,7 @@ impl App {
                 return;
             }
             let lang = self.lang;
-            let idle = self.idle();
+            let idle = self.can_act();
             let mut remove = None;
             let mut arm = None;
             let row_h = ui.spacing().interact_size.y;
@@ -809,7 +853,7 @@ impl App {
             }
             ui.weak(tr(lang, Key::LogRowHint));
             ui.add_space(4.0);
-            let idle = self.idle();
+            let idle = self.can_act();
             let ruled = model::ruled_exes(&self.rules);
             let mut action: Option<LogAction> = None;
             {
@@ -960,7 +1004,7 @@ impl App {
             ui.label(tr(lang, Key::NewAppsEmpty));
             return;
         }
-        let idle = self.idle();
+        let idle = self.can_act();
         let mut block = None;
         for (i, a) in apps.iter().enumerate() {
             if i > 0 {
@@ -1021,6 +1065,9 @@ fn section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::
 impl eframe::App for App {
     // A minimised or hidden window only runs `logic`, so the close request must be caught here too.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // A minimised window runs only this: keep the worker's flag right and its channel empty.
+        self.set_idle(ctx.input(|i| i.viewport().minimized.unwrap_or(false)));
+        self.drain();
         if self.intercept_close(ctx) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1039,7 +1086,10 @@ impl App {
         self.drain();
         // Keep the remaining-minutes text fresh even without worker messages; tick every second
         // while the allow-list confirmation countdown is shown.
-        let every = if self.pending.is_some() || self.pending_remove.is_some() {
+        let every = if self.pending.is_some()
+            || self.pending_remove.is_some()
+            || self.awaiting_state.is_some()
+        {
             1
         } else {
             5
@@ -1333,6 +1383,43 @@ mod render_tests {
         h.run_steps(3);
         // A log Block button is named with the app it would block.
         assert!(h.query_all_by_label_contains("Block C:").count() > 0);
+    }
+
+    #[test]
+    fn buttons_stay_off_until_the_state_after_a_command_arrives() {
+        let mut a = connected(Lang::En);
+        assert!(a.can_act());
+        a.awaiting_state = Some(std::time::Instant::now());
+        assert!(!a.idle() && !a.can_act(), "Done seen, state not yet");
+        a.awaiting_state =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(SETTLE_SECS + 1));
+        assert!(
+            a.idle(),
+            "a state that never comes must not lock the buttons"
+        );
+        a.awaiting_state = None;
+        a.link = Link::Down("gone".into());
+        assert!(
+            a.idle() && !a.can_act(),
+            "no row actions while disconnected"
+        );
+    }
+
+    #[test]
+    fn closing_right_after_enabling_allow_list_is_still_asked() {
+        let a = connected(Lang::En);
+        assert!(!a.allow_list_may_be_counting());
+        a.send(Cmd::SetMode {
+            mode: Mode::AllowList,
+            confirm: true,
+        });
+        assert!(
+            a.allow_list_may_be_counting(),
+            "command sent, countdown unknown"
+        );
+        a.in_flight.set(0);
+        a.enabling.set(false);
+        assert!(!a.allow_list_may_be_counting());
     }
 
     #[test]
