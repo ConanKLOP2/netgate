@@ -21,7 +21,7 @@ bằng Windows Filtering Platform (WFP).
 
 - Chế độ **allow-list** (chặn mặc định) mới được lập trình, **chưa chạy thử trên máy thật** (xem mục bên dưới).
 - Hộp hỏi "ứng dụng mới muốn ra mạng" chưa chặn trước được kết nối (WFP chỉ báo sự kiện sau khi đã quyết định).
-- Luật theo gói UWP hoặc service chưa được áp dụng. Phạm vi chỉ gồm giao thức, cổng đích và địa chỉ đích đơn lẻ; chưa có cổng/địa chỉ cục bộ, dải CIDR, danh sách địa chỉ, ICMP.
+- Luật theo **service** (`--service`) và **gói UWP** (`--package`) đã được lập trình và kiểm tra phần tạo điều kiện lọc (SID dịch vụ khớp `sc.exe showsid`), nhưng **chưa chạy thử với WFP thật** (cần máy thật có quyền admin).
 - Luật theo **đường dẫn exe có thể bị vượt qua** bằng cách đổi tên hoặc thay file exe. Đây là hạn chế của cách làm này.
 - Bản build chưa ký số: Windows SmartScreen sẽ cảnh báo.
 
@@ -45,9 +45,14 @@ netgate add --exe "C:\Path\App.exe" --proto tcp                  # chỉ TCP
 netgate add --exe "C:\Path\App.exe" --proto tcp --port 443       # chỉ cổng đích 443
 netgate add --exe "C:\Path\App.exe" --proto udp --port 5000-5010 # dải cổng đích (gồm hai đầu)
 netgate add --exe "C:\Path\App.exe" --addr 203.0.113.7           # chỉ địa chỉ đích này (IPv4 hoặc IPv6)
+netgate add --exe "C:\Path\App.exe" --addr 10.0.0.0/8 --addr 1.1.1.1-1.1.1.9   # khối CIDR, dải, nhiều mục (lặp --addr)
+netgate add --exe "C:\Path\App.exe" --proto tcp --local-port 8000-8100 --local-addr 192.168.0.0/16
+netgate add --exe "C:\Path\App.exe" --proto icmp                # ICMP (IPv4) và ICMPv6
+netgate add --service Dnscache                                   # một Windows service (theo tên)
+netgate add --package Microsoft.WindowsStore_8wekyb3d8bbwe       # một gói UWP (theo tên họ gói)
 ```
 
-`--port` cần `--proto tcp|udp`; cổng 0 và dải ngược (A lớn hơn B) bị từ chối. Địa chỉ IPv4 chỉ áp dụng cho đường IPv4,
+`--port` và `--local-port` cần `--proto tcp|udp` (ICMP không có cổng); các mục `--addr` là *hoặc* với nhau, các điều kiện khác là *và*; tối đa 64 mục mỗi danh sách; cổng 0 và dải ngược (A lớn hơn B) bị từ chối. Địa chỉ IPv4 chỉ áp dụng cho đường IPv4,
 địa chỉ IPv6 chỉ cho đường IPv6. `netgate list` hiển thị phạm vi của từng luật. Đã chạy thử trên máy thật: TCP + cổng đích
 và địa chỉ đơn (`scripts/e2e.ps1`); chưa thử: dải cổng, UDP, IPv6. Với luật chiều **vào**, `--port` là cổng của phía đối
 diện, không phải cổng đang nghe của máy. Xem quyết định D9 trong [docs/DECISIONS.md](docs/DECISIONS.md).

@@ -10,13 +10,16 @@
 #![cfg(windows)]
 
 pub mod events;
+mod target;
 use netgate_core::{
-    fixed_permits, scope_conditions, validate_exe_path, Family, FixedPermit, PermitLayer, Scope,
-    ScopeCondition,
+    fixed_permits, scope_conditions, validate_exe_path, AddrSpec, Family, FixedPermit, PermitLayer,
+    Scope, ScopeCondition,
 };
 use std::fmt;
 use std::mem::zeroed;
 use std::net::IpAddr;
+pub use target::Target;
+use target::{prepare, AppIdBlob, Prepared};
 use windows::core::{GUID, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
@@ -146,17 +149,6 @@ pub struct AllowListIds {
     pub set: Vec<u64>,
     /// One id list per allow rule, in the order the rules were passed in.
     pub rules: Vec<Vec<u64>>,
-}
-
-/// A WFP application id blob (from `FwpmGetAppIdFromFileName0`), freed on drop. Conditions hold the
-/// raw pointer, so a value must outlive every `FwpmFilterAdd0` that uses it.
-struct AppIdBlob(*mut FWP_BYTE_BLOB);
-
-impl Drop for AppIdBlob {
-    fn drop(&mut self) {
-        // SAFETY: the pointer was allocated by WFP, is never null here and is freed exactly once.
-        unsafe { FwpmFreeMemory0(std::ptr::from_mut(&mut self.0).cast()) };
-    }
 }
 
 /// `std::fs::canonicalize` on a helper thread with a time limit: a drive letter mapped to a share
@@ -336,11 +328,16 @@ impl Engine {
     /// rejects links, junctions and 8.3 names). Use with [`Engine::open_dynamic`] for experiments.
     /// The filters carry the explicit weight [`WEIGHT_BLOCK_RULE`].
     pub fn block_exe(&self, path: &str, dir: Dir, scope: &Scope) -> Result<Vec<u64>, WfpError> {
-        let (clean, app) = prepare_exe(path)?;
+        self.block(&Target::Exe(path.to_string()), dir, scope)
+    }
+
+    /// Block an exe, a service or a package; see [`Engine::block_exe`] for the rules.
+    pub fn block(&self, target: &Target, dir: Dir, scope: &Scope) -> Result<Vec<u64>, WfpError> {
+        let (clean, app) = prepare(target)?;
         // After a panic our sublayer and provider are gone; recreate them (cheap, idempotent).
         self.ensure_provider()?;
         let txn = Txn::begin(self)?;
-        let ids = self.add_exe_filters(
+        let ids = self.add_app_filters(
             "block",
             &clean,
             &app,
@@ -357,10 +354,15 @@ impl Engine {
     /// [`Engine::enter_allow_list`]. Same path checks and scope handling as [`Engine::block_exe`];
     /// the filters carry the explicit weight [`WEIGHT_ALLOW_RULE`].
     pub fn allow_exe(&self, path: &str, dir: Dir, scope: &Scope) -> Result<Vec<u64>, WfpError> {
-        let (clean, app) = prepare_exe(path)?;
+        self.allow(&Target::Exe(path.to_string()), dir, scope)
+    }
+
+    /// Permit an exe, a service or a package; see [`Engine::allow_exe`].
+    pub fn allow(&self, target: &Target, dir: Dir, scope: &Scope) -> Result<Vec<u64>, WfpError> {
+        let (clean, app) = prepare(target)?;
         self.ensure_provider()?;
         let txn = Txn::begin(self)?;
-        let ids = self.add_exe_filters(
+        let ids = self.add_app_filters(
             "allow",
             &clean,
             &app,
@@ -381,7 +383,7 @@ impl Engine {
     /// Makes sure our provider and sublayer exist first (after a panic they were deleted).
     pub fn enter_allow_list(
         &self,
-        allow_rules: &[(String, Dir, Scope)],
+        allow_rules: &[(Target, Dir, Scope)],
     ) -> Result<AllowListIds, WfpError> {
         let permits = fixed_permits();
         if permits.is_empty() {
@@ -392,8 +394,8 @@ impl Engine {
         // Resolve every app id BEFORE the transaction; each blob is freed when `apps` drops, which
         // is after the commit (or abort) below.
         let mut apps = Vec::with_capacity(allow_rules.len());
-        for (path, dir, scope) in allow_rules {
-            let (clean, app) = prepare_exe(path)?;
+        for (target, dir, scope) in allow_rules {
+            let (clean, app) = prepare(target)?;
             apps.push((clean, app, *dir, scope));
         }
         let txn = Txn::begin(self)?;
@@ -414,7 +416,7 @@ impl Engine {
         }
         let mut rules = Vec::with_capacity(apps.len());
         for (clean, app, dir, scope) in &apps {
-            rules.push(self.add_exe_filters(
+            rules.push(self.add_app_filters(
                 "allow",
                 clean,
                 app,
@@ -488,14 +490,15 @@ impl Engine {
         )
     }
 
-    /// Add the filters of one exe rule (one per layer allowed by `dir` and `scope`) with the given
-    /// action and weight. Runs inside the caller's transaction: on error the caller aborts it.
+    /// Add the filters of one application rule (one per layer allowed by `dir` and `scope`) with
+    /// the given action and weight. Runs inside the caller's transaction: on error the caller
+    /// aborts it.
     #[allow(clippy::too_many_arguments)] // one private helper shared by block and allow paths
-    fn add_exe_filters(
+    fn add_app_filters(
         &self,
         kind: &str,
         clean: &str,
-        app: &AppIdBlob,
+        app: &Prepared,
         dir: Dir,
         scope: &Scope,
         action: FWP_ACTION_TYPE,
@@ -520,61 +523,26 @@ impl Engine {
         let mut ids = Vec::new();
         for (layer, extra) in layers {
             // Everything a condition points at lives in these locals (or in `app`) until the end
-            // of this iteration, i.e. past FwpmFilterAdd0 (inside `add_filter`). They are declared
-            // before `conds`, never moved after a pointer to them is taken, and `conds` is fully
-            // built (capacity reserved, no push after) before its pointer is taken, so nothing
-            // reallocates.
-            let mut range = FWP_RANGE0::default();
-            let mut addr6 = FWP_BYTE_ARRAY16::default();
+            // of this iteration, i.e. past FwpmFilterAdd0 (inside `add_filter`). The storage
+            // vectors are reserved for the most any scope condition can need (two ends of a
+            // range) before the first push, so a push never reallocates and a pointer taken to
+            // an element stays valid. They are declared before `conds`, which is fully built
+            // (capacity reserved, no push after) before its pointer is taken.
+            let room = extra.len() * 2 + 1;
+            let mut ranges: Vec<FWP_RANGE0> = Vec::with_capacity(room);
+            let mut addr6: Vec<FWP_BYTE_ARRAY16> = Vec::with_capacity(room);
+            let mut mask4: Vec<FWP_V4_ADDR_AND_MASK> = Vec::with_capacity(room);
+            let mut mask6: Vec<FWP_V6_ADDR_AND_MASK> = Vec::with_capacity(room);
             let mut conds: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(extra.len() + 1);
-            let mut app_cond = FWPM_FILTER_CONDITION0 {
-                fieldKey: FWPM_CONDITION_ALE_APP_ID,
-                matchType: FWP_MATCH_EQUAL,
-                ..Default::default()
-            };
-            app_cond.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
-            app_cond.conditionValue.Anonymous.byteBlob = app.0;
-            conds.push(app_cond);
+            conds.push(app.condition());
             for c in &extra {
-                let mut cond = FWPM_FILTER_CONDITION0 {
-                    matchType: FWP_MATCH_EQUAL,
-                    ..Default::default()
-                };
-                match *c {
-                    ScopeCondition::Protocol(p) => {
-                        cond.fieldKey = FWPM_CONDITION_IP_PROTOCOL;
-                        cond.conditionValue.r#type = FWP_UINT8;
-                        cond.conditionValue.Anonymous.uint8 = p;
-                    }
-                    ScopeCondition::RemotePort(lo, hi) if lo == hi => {
-                        cond.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
-                        cond.conditionValue.r#type = FWP_UINT16;
-                        cond.conditionValue.Anonymous.uint16 = lo;
-                    }
-                    ScopeCondition::RemotePort(lo, hi) => {
-                        range.valueLow.r#type = FWP_UINT16;
-                        range.valueLow.Anonymous.uint16 = lo;
-                        range.valueHigh.r#type = FWP_UINT16;
-                        range.valueHigh.Anonymous.uint16 = hi;
-                        cond.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
-                        cond.matchType = FWP_MATCH_RANGE;
-                        cond.conditionValue.r#type = FWP_RANGE_TYPE;
-                        cond.conditionValue.Anonymous.rangeValue = &mut range;
-                    }
-                    ScopeCondition::RemoteAddr(IpAddr::V4(a)) => {
-                        cond.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
-                        cond.conditionValue.r#type = FWP_UINT32;
-                        // WFP wants IPv4 addresses as a host byte order integer.
-                        cond.conditionValue.Anonymous.uint32 = u32::from(a);
-                    }
-                    ScopeCondition::RemoteAddr(IpAddr::V6(a)) => {
-                        addr6.byteArray16 = a.octets();
-                        cond.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
-                        cond.conditionValue.r#type = FWP_BYTE_ARRAY16_TYPE;
-                        cond.conditionValue.Anonymous.byteArray16 = &mut addr6;
-                    }
-                }
-                conds.push(cond);
+                conds.push(scope_condition(
+                    c,
+                    &mut ranges,
+                    &mut addr6,
+                    &mut mask4,
+                    &mut mask6,
+                ));
             }
             ids.push(self.add_filter(&name, layer, &mut conds, action, weight)?);
         }
@@ -744,6 +712,177 @@ impl Engine {
             FwpmProviderDeleteByKey0(self.handle, &PROVIDER_KEY);
         }
         Ok(removed)
+    }
+}
+
+/// A 16 byte WFP address value.
+fn v6_value(a: std::net::Ipv6Addr) -> FWP_BYTE_ARRAY16 {
+    FWP_BYTE_ARRAY16 {
+        byteArray16: a.octets(),
+    }
+}
+
+/// A port condition: one value, or an inclusive range stored in `ranges`.
+fn port_condition(
+    cond: &mut FWPM_FILTER_CONDITION0,
+    key: GUID,
+    lo: u16,
+    hi: u16,
+    ranges: &mut Vec<FWP_RANGE0>,
+) {
+    cond.fieldKey = key;
+    if lo == hi {
+        cond.conditionValue.r#type = FWP_UINT16;
+        cond.conditionValue.Anonymous.uint16 = lo;
+    } else {
+        let mut r = FWP_RANGE0::default();
+        r.valueLow.r#type = FWP_UINT16;
+        r.valueLow.Anonymous.uint16 = lo;
+        r.valueHigh.r#type = FWP_UINT16;
+        r.valueHigh.Anonymous.uint16 = hi;
+        ranges.push(r);
+        cond.matchType = FWP_MATCH_RANGE;
+        cond.conditionValue.r#type = FWP_RANGE_TYPE;
+        cond.conditionValue.Anonymous.rangeValue = ranges
+            .last_mut()
+            .map_or(std::ptr::null_mut(), std::ptr::from_mut);
+    }
+}
+
+/// One scope condition as a WFP condition. Values that WFP reads through a pointer are pushed
+/// into the caller's storage vectors, which were reserved large enough that they never
+/// reallocate; the pointer to the element just pushed therefore stays valid for the filter add.
+fn scope_condition(
+    c: &ScopeCondition,
+    ranges: &mut Vec<FWP_RANGE0>,
+    addr6: &mut Vec<FWP_BYTE_ARRAY16>,
+    mask4: &mut Vec<FWP_V4_ADDR_AND_MASK>,
+    mask6: &mut Vec<FWP_V6_ADDR_AND_MASK>,
+) -> FWPM_FILTER_CONDITION0 {
+    let mut cond = FWPM_FILTER_CONDITION0 {
+        matchType: FWP_MATCH_EQUAL,
+        ..Default::default()
+    };
+    match *c {
+        ScopeCondition::Protocol(p) => {
+            cond.fieldKey = FWPM_CONDITION_IP_PROTOCOL;
+            cond.conditionValue.r#type = FWP_UINT8;
+            cond.conditionValue.Anonymous.uint8 = p;
+        }
+        ScopeCondition::RemotePort(lo, hi) => {
+            port_condition(&mut cond, FWPM_CONDITION_IP_REMOTE_PORT, lo, hi, ranges)
+        }
+        ScopeCondition::LocalPort(lo, hi) => {
+            port_condition(&mut cond, FWPM_CONDITION_IP_LOCAL_PORT, lo, hi, ranges)
+        }
+        ScopeCondition::RemoteAddr(a) => addr_condition(
+            &mut cond,
+            FWPM_CONDITION_IP_REMOTE_ADDRESS,
+            a,
+            ranges,
+            addr6,
+            mask4,
+            mask6,
+        ),
+        ScopeCondition::LocalAddr(a) => addr_condition(
+            &mut cond,
+            FWPM_CONDITION_IP_LOCAL_ADDRESS,
+            a,
+            ranges,
+            addr6,
+            mask4,
+            mask6,
+        ),
+    }
+    cond
+}
+
+fn addr_condition(
+    cond: &mut FWPM_FILTER_CONDITION0,
+    key: GUID,
+    a: AddrSpec,
+    ranges: &mut Vec<FWP_RANGE0>,
+    addr6: &mut Vec<FWP_BYTE_ARRAY16>,
+    mask4: &mut Vec<FWP_V4_ADDR_AND_MASK>,
+    mask6: &mut Vec<FWP_V6_ADDR_AND_MASK>,
+) {
+    cond.fieldKey = key;
+    match a {
+        // WFP wants IPv4 addresses as a host byte order integer.
+        AddrSpec::Single(IpAddr::V4(a)) => {
+            cond.conditionValue.r#type = FWP_UINT32;
+            cond.conditionValue.Anonymous.uint32 = u32::from(a);
+        }
+        AddrSpec::Single(IpAddr::V6(a)) => {
+            addr6.push(v6_value(a));
+            cond.conditionValue.r#type = FWP_BYTE_ARRAY16_TYPE;
+            cond.conditionValue.Anonymous.byteArray16 = addr6
+                .last_mut()
+                .map_or(std::ptr::null_mut(), std::ptr::from_mut);
+        }
+        AddrSpec::Cidr(IpAddr::V4(n), prefix) => {
+            mask4.push(FWP_V4_ADDR_AND_MASK {
+                addr: u32::from(n),
+                mask: if prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - u32::from(prefix))
+                },
+            });
+            cond.conditionValue.r#type = FWP_V4_ADDR_MASK;
+            cond.conditionValue.Anonymous.v4AddrMask = mask4
+                .last_mut()
+                .map_or(std::ptr::null_mut(), std::ptr::from_mut);
+        }
+        AddrSpec::Cidr(IpAddr::V6(n), prefix) => {
+            mask6.push(FWP_V6_ADDR_AND_MASK {
+                addr: n.octets(),
+                prefixLength: prefix,
+            });
+            cond.conditionValue.r#type = FWP_V6_ADDR_MASK;
+            cond.conditionValue.Anonymous.v6AddrMask = mask6
+                .last_mut()
+                .map_or(std::ptr::null_mut(), std::ptr::from_mut);
+        }
+        AddrSpec::Range(IpAddr::V4(lo), IpAddr::V4(hi)) => {
+            let mut r = FWP_RANGE0::default();
+            r.valueLow.r#type = FWP_UINT32;
+            r.valueLow.Anonymous.uint32 = u32::from(lo);
+            r.valueHigh.r#type = FWP_UINT32;
+            r.valueHigh.Anonymous.uint32 = u32::from(hi);
+            ranges.push(r);
+            cond.matchType = FWP_MATCH_RANGE;
+            cond.conditionValue.r#type = FWP_RANGE_TYPE;
+            cond.conditionValue.Anonymous.rangeValue = ranges
+                .last_mut()
+                .map_or(std::ptr::null_mut(), std::ptr::from_mut);
+        }
+        AddrSpec::Range(IpAddr::V6(lo), IpAddr::V6(hi)) => {
+            addr6.push(v6_value(lo));
+            let lo_ptr = addr6
+                .last_mut()
+                .map_or(std::ptr::null_mut(), std::ptr::from_mut);
+            addr6.push(v6_value(hi));
+            let hi_ptr = addr6
+                .last_mut()
+                .map_or(std::ptr::null_mut(), std::ptr::from_mut);
+            let mut r = FWP_RANGE0::default();
+            r.valueLow.r#type = FWP_BYTE_ARRAY16_TYPE;
+            r.valueLow.Anonymous.byteArray16 = lo_ptr;
+            r.valueHigh.r#type = FWP_BYTE_ARRAY16_TYPE;
+            r.valueHigh.Anonymous.byteArray16 = hi_ptr;
+            ranges.push(r);
+            cond.matchType = FWP_MATCH_RANGE;
+            cond.conditionValue.r#type = FWP_RANGE_TYPE;
+            cond.conditionValue.Anonymous.rangeValue = ranges
+                .last_mut()
+                .map_or(std::ptr::null_mut(), std::ptr::from_mut);
+        }
+        // Unreachable: `Rule::validate` re-parses every entry, which refuses mixed families.
+        AddrSpec::Range(..) => {
+            cond.conditionValue.r#type = FWP_UINT32;
+            cond.conditionValue.Anonymous.uint32 = 0;
+        }
     }
 }
 

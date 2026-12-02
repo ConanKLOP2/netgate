@@ -1,5 +1,6 @@
 //! Rule model, validation and atomic config. No Windows dependency, fully unit-testable.
 
+pub mod addr;
 pub mod client;
 pub mod config;
 pub mod events;
@@ -9,6 +10,7 @@ pub mod proto;
 pub mod rule;
 pub mod transfer;
 
+pub use addr::{AddrError, AddrSpec};
 pub use config::{Config, ConfigError, Mode};
 pub use events::{EventKind, EventLog, LoggedEvent, NetEvent};
 pub use path::{validate_exe_path, PathError};

@@ -377,3 +377,14 @@ Codex reviewed four areas; every finding was re-checked in the code by a second 
 Deliberately unchanged: `instance` has one-second resolution (a restart within the same second as the first poll is not realistic); ancestors of a custom InstallDir are not walked (default `%ProgramFiles%` is trusted; a custom one is the administrator's choice); no read timeout in `client::call` (a hung service cannot be panicked anyway); no cap on rules added one by one (admin-only pipe, WFP limits first).
 Tests: Kelvin key, longest-rule export round trip, export size/count refusal, stale temp file replaced. Not run: `lock_file` and the script changes on a real elevated machine.
 Reverse: revert the PR.
+
+## D37 - Round 7, step 1: service and package rules, full scope
+
+Asked for by the user ("làm hết", after a review of simplewall, Fort Firewall, Portmaster, OpenSnitch): the 11 proposals are done in order, one PR per group. This is group 1 (proposals 1 and 2).
+- `AppId::Service` and `AppId::Package` are enforced now (`unsupported()` is kept as an always-empty hook). The wfp layer has `Target` (exe/service/package) and builds the condition per kind: exe `ALE_APP_ID`; service `ALE_USER_ID` with a self-relative security descriptor whose DACL grants `FWP_ACTRL_MATCH_FILTER` (SDDL right `CC`) to the service SID; package `ALE_PACKAGE_ID` with the SID from `DeriveAppContainerSidFromAppContainerName`. The facts about which condition a service or package needs come from reading simplewall's `wfp.c` (GPL-3.0; ideas only, no code copied). The service SID is derived in code (SHA-1 of the upper-cased name, UTF-16LE) and the test compares it with `sc.exe showsid Dnscache`.
+- `Scope` now has `remote_addr: Vec<AddrSpec>` (one address, CIDR block `10.0.0.0/8`, range `a-b`; text form in JSON and CLI), `local_addr`, `local_port` and `Protocol::Icmp` (1 on IPv4 layers, 58 on IPv6). Entries of a list are alternatives (WFP ORs conditions on one field), everything else is ANDed; at most 64 entries; repeats collapse; a mapped IPv6 address becomes the IPv4 it names; a block's host bits are cleared. Old files (`null` or one string in `remote_addr`) still load.
+- A layer whose family has no entry of a non-empty list gets no filter (as before for a single address).
+- Ports with ICMP are refused. Filter storage for pointer-valued conditions is reserved before the first push so a pointer never dangles (comment in `add_app_filters`).
+Not verified: real WFP behaviour of the new conditions (service, package, CIDR, ranges, local side, ICMP). It needs an elevated run on a real machine with the user's confirmation (AGENTS.md); `scripts/e2e.ps1` gets these cases in the last group.
+Reverse: revert the PR; old config files stay readable.
+

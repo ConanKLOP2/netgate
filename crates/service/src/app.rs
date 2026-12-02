@@ -3,7 +3,7 @@ use netgate_core::proto::{
 };
 use netgate_core::{Config, ConfigError, Direction, EventLog, Rule};
 use netgate_wfp::events::Subscription;
-use netgate_wfp::{Dir, Engine};
+use netgate_wfp::{Dir, Engine, Target};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
@@ -72,16 +72,18 @@ struct WfpEnforcer {
     allow_rule_ids: Vec<u64>,
 }
 
-fn exe_args(rule: &Rule) -> Result<(&str, Dir), String> {
-    let netgate_core::AppId::Exe(path) = &rule.app else {
-        return Err("only exe rules".into());
+fn app_args(rule: &Rule) -> Result<(Target, Dir), String> {
+    let target = match &rule.app {
+        netgate_core::AppId::Exe(p) => Target::Exe(p.clone()),
+        netgate_core::AppId::Service(n) => Target::Service(n.clone()),
+        netgate_core::AppId::Package(n) => Target::Package(n.clone()),
     };
     let dir = match rule.direction {
         Direction::Outbound => Dir::Outbound,
         Direction::Inbound => Dir::Inbound,
         Direction::Both => Dir::Both,
     };
-    Ok((path, dir))
+    Ok((target, dir))
 }
 
 impl WfpEnforcer {
@@ -110,20 +112,20 @@ impl WfpEnforcer {
 
 impl Enforcer for WfpEnforcer {
     fn block(&mut self, rule: &Rule) -> Result<(), String> {
-        let (path, dir) = exe_args(rule)?;
+        let (target, dir) = app_args(rule)?;
         let ids = self
             .engine
-            .block_exe(path, dir, &rule.scope)
+            .block(&target, dir, &rule.scope)
             .map_err(|e| e.to_string())?;
         self.ids.insert(rule.id, ids);
         Ok(())
     }
 
     fn allow(&mut self, rule: &Rule) -> Result<(), String> {
-        let (path, dir) = exe_args(rule)?;
+        let (target, dir) = app_args(rule)?;
         let ids = self
             .engine
-            .allow_exe(path, dir, &rule.scope)
+            .allow(&target, dir, &rule.scope)
             .map_err(|e| e.to_string())?;
         self.record_allow(rule.id, ids);
         Ok(())
@@ -169,8 +171,8 @@ impl Enforcer for WfpEnforcer {
         let mut specs = Vec::new();
         let mut rules = Vec::new();
         for r in allow_rules {
-            let (path, dir) = exe_args(r)?;
-            specs.push((path.to_string(), dir, r.scope.clone()));
+            let (target, dir) = app_args(r)?;
+            specs.push((target, dir, r.scope.clone()));
             rules.push(r.id);
         }
         // One transaction inside: on error nothing was installed and nothing is recorded.
