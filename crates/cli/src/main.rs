@@ -3,6 +3,9 @@
 //! netgate status | list | panic | events [after-seq]
 //! netgate add (--exe <path> | --service <name> | --package <family>) [--allow] [--out|--in|--both] [--minutes N]
 //!             [--proto tcp|udp|icmp] [--port N|A-B] [--addr A]... [--local-port N|A-B] [--local-addr A]...
+//!             [--group NAME] [--days mon-fri,sun] [--hours 08:00-17:00] [--utc-offset +07:00]
+//! netgate group list | on <name> | off <name>   (switch the rules of a group on or off)
+//! netgate group remove <name> --yes             (deletes every rule of the group)
 //! netgate remove <id>
 //! netgate pin <id> [sha256]    (trust what the rule's file contains now)
 //! netgate mode block_list | allow_list --yes   (allow_list can cut the network off, see README)
@@ -18,9 +21,11 @@ use netgate_core::discovery::SeenProgram;
 use netgate_core::proto::{Request, Response, MAX_REQUEST};
 use netgate_core::transfer::{export_rules, import_rules, MAX_BYTES};
 use netgate_core::{
-    is_deceptive, safe_path, AddrSpec, AppId, Config, Direction, Mode, PinKind, PinProblem,
-    Protocol, Rule, RuleAction, Scope, PIN_LEN,
+    is_deceptive, safe_path, valid_group, AddrSpec, AppId, Config, Direction, Mode, PinKind,
+    PinProblem, Protocol, Rule, RuleAction, RuleError, Schedule, ScheduleError, Scope, ALL_DAYS,
+    PIN_LEN,
 };
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,6 +36,14 @@ const USAGE: &str = "usage:
               [--proto tcp|udp|icmp] [--port N|A-B] [--addr A]... [--local-port N|A-B] [--local-addr A]...
               (A = IP, CIDR block 10.0.0.0/8, or range 1.1.1.1-1.1.1.9; --addr and --local-addr may repeat)
               [--pin]  (--exe only: an allow rule then grants nothing once the file's content changes)
+              [--group NAME]  (rules of a group are switched on and off together)
+              [--days mon-fri,sun] [--hours 08:00-17:00] [--utc-offset +07:00]
+              (the rule has effect only in that weekly window; --days alone = all day, --hours alone =
+               every day; the offset defaults to this machine's current one and stays fixed with the
+               rule, so daylight saving is not followed)
+  netgate group list
+  netgate group on <name> | off <name>
+  netgate group remove <name> --yes   (deletes every rule of the group)
   netgate remove <id>
   netgate pin <id> [sha256]       (trust what the rule's file contains now)
   netgate mode block_list
@@ -104,8 +117,182 @@ fn scope_text(s: &Scope) -> String {
     parts.join(" ")
 }
 
-/// One line of `list` output. An allow rule is marked inactive while the mode is block_list.
-fn rule_line(r: &Rule, mode: Mode) -> String {
+/// `--utc-offset` value: `+HH:MM` or `-HH:MM`, in minutes ahead of UTC.
+fn parse_offset(v: &str) -> Result<i16, String> {
+    let bad = || format!("--utc-offset must look like +07:00 or -05:30, got {v}");
+    let (sign, rest) = match (v.strip_prefix('+'), v.strip_prefix('-')) {
+        (Some(rest), _) => (1, rest),
+        (_, Some(rest)) => (-1, rest),
+        _ => return Err(bad()),
+    };
+    let (h, m) = rest.split_once(':').ok_or_else(bad)?;
+    let num = |s: &str, shortest: usize| {
+        if s.len() < shortest || s.len() > 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        s.parse::<i16>().map_err(|_| bad())
+    };
+    let (h, m) = (num(h, 1)?, num(m, 2)?);
+    if m > 59 {
+        return Err(bad());
+    }
+    // Two digits each: at most 99 * 60 + 59, which fits. The range itself is checked by the core.
+    Ok(sign * (h * 60 + m))
+}
+
+/// Minutes ahead of UTC from the biases of Windows (UTC = local time + bias). `id` is the return
+/// value of `GetTimeZoneInformation` and says which extra bias applies now; `None` when it failed.
+fn offset_from_bias(id: u32, bias: i32, standard: i32, daylight: i32) -> Option<i16> {
+    let extra = match id {
+        // TIME_ZONE_ID_UNKNOWN: a zone without daylight saving, only the base bias applies.
+        0 => 0,
+        // TIME_ZONE_ID_STANDARD
+        1 => standard,
+        // TIME_ZONE_ID_DAYLIGHT
+        2 => daylight,
+        // TIME_ZONE_ID_INVALID: the buffer cannot be trusted.
+        _ => return None,
+    };
+    let ahead = bias.checked_add(extra)?.checked_neg()?;
+    i16::try_from(ahead).ok()
+}
+
+/// The offset from UTC this machine has right now, daylight saving included.
+#[cfg(windows)]
+fn local_utc_offset() -> Option<i16> {
+    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    let mut tz = TIME_ZONE_INFORMATION::default();
+    // SAFETY: `tz` is a valid, writable TIME_ZONE_INFORMATION that outlives the call.
+    let id = unsafe { GetTimeZoneInformation(&mut tz) };
+    offset_from_bias(id, tz.Bias, tz.StandardBias, tz.DaylightBias)
+}
+
+#[cfg(not(windows))]
+fn local_utc_offset() -> Option<i16> {
+    None
+}
+
+/// The schedule named by `--days`, `--hours` and `--utc-offset`; `None` when none was given.
+fn schedule_from(
+    days: Option<&str>,
+    hours: Option<&str>,
+    offset: Option<&str>,
+) -> Result<Option<Schedule>, String> {
+    if days.is_none() && hours.is_none() {
+        return match offset {
+            Some(_) => Err("--utc-offset needs --days or --hours".into()),
+            None => Ok(None),
+        };
+    }
+    let core = |e: ScheduleError| RuleError::Schedule(e).to_string();
+    let days = match days {
+        Some(d) => Schedule::parse_days(d).map_err(core)?,
+        None => ALL_DAYS,
+    };
+    let (start, end) = match hours {
+        Some(h) => Schedule::parse_hours(h).map_err(core)?,
+        None => (0, 24 * 60),
+    };
+    let utc_offset = match offset {
+        Some(o) => parse_offset(o)?,
+        // Never guess UTC: the window would silently be hours away from what was meant.
+        None => local_utc_offset()
+            .ok_or("cannot read the time zone of this machine, give --utc-offset")?,
+    };
+    let schedule = Schedule {
+        days,
+        start,
+        end,
+        utc_offset,
+    };
+    schedule.validate().map_err(core)?;
+    Ok(Some(schedule))
+}
+
+/// A group name given to `netgate group`.
+fn group_name(v: &str) -> Result<String, String> {
+    if valid_group(v) {
+        Ok(v.to_string())
+    } else {
+        Err(RuleError::BadName("group").to_string())
+    }
+}
+
+/// `netgate group ...`
+fn parse_group(args: &[String]) -> Result<Request, String> {
+    let name = |what: &str| {
+        args.get(2)
+            .ok_or_else(|| format!("group {what} needs a name"))
+            .and_then(|n| group_name(n))
+    };
+    match args.get(1).map(String::as_str) {
+        Some("list") => Ok(Request::List),
+        Some(what @ ("on" | "off")) => Ok(Request::GroupSet {
+            name: name(what)?,
+            enabled: what == "on",
+        }),
+        Some("remove") => {
+            let name = name("remove")?;
+            match args.get(3).map(String::as_str) {
+                Some("--yes") => Ok(Request::GroupRemove { name }),
+                None => Err(format!(
+                    "group remove DELETES every rule of group {name}.\nTo only switch them off: netgate group off {name}\nTo delete them: netgate group remove {name} --yes"
+                )),
+                Some(other) => Err(format!(
+                    "unknown option {other}\n(group remove takes only --yes)"
+                )),
+            }
+        }
+        _ => Err("group needs list, on <name>, off <name> or remove <name> --yes".into()),
+    }
+}
+
+/// The whole output of `netgate group list`. Names that differ only in ASCII case are one group.
+fn groups_text(rules: &[Rule], disabled: &[String]) -> String {
+    let mut groups: BTreeMap<String, (&str, usize)> = BTreeMap::new();
+    for name in rules.iter().filter_map(|r| r.group.as_deref()) {
+        groups
+            .entry(name.to_ascii_lowercase())
+            .or_insert((name, 0))
+            .1 += 1;
+    }
+    if groups.is_empty() {
+        return "no groups (put a rule in one with: netgate add ... --group <name>)".into();
+    }
+    let lines: Vec<String> = groups
+        .values()
+        .map(|(name, count)| {
+            let state = if is_disabled(disabled, name) {
+                "switched off"
+            } else {
+                "on"
+            };
+            format!("  {name}  {count} rule(s)  {state}")
+        })
+        .collect();
+    lines.join("\n")
+}
+
+fn is_disabled(disabled: &[String], group: &str) -> bool {
+    disabled.iter().any(|d| d.eq_ignore_ascii_case(group))
+}
+
+/// The mark of a rule the service reports as switched off now; empty for the others.
+fn off_text(r: &Rule, disabled: &[String], switched_off: &[u64]) -> &'static str {
+    if !switched_off.contains(&r.id) {
+        ""
+    } else if r.group.as_deref().is_some_and(|g| is_disabled(disabled, g)) {
+        "  (off now: its group is switched off)"
+    } else if r.schedule.is_some() {
+        "  (off now: outside its schedule)"
+    } else {
+        "  (off now)"
+    }
+}
+
+/// One line of `list` output. An allow rule is marked inactive while the mode is block_list, and a
+/// rule in `switched_off` is marked with the reason.
+fn rule_line(r: &Rule, mode: Mode, disabled: &[String], switched_off: &[u64]) -> String {
     let sc = scope_text(&r.scope);
     let action = match r.action {
         RuleAction::Allow => "allow",
@@ -127,8 +314,16 @@ fn rule_line(r: &Rule, mode: Mode) -> String {
     let pinned = r.pin.as_ref().map_or(String::new(), |p| {
         format!("  pinned {}", p.get(..12).unwrap_or(p))
     });
+    let group = r
+        .group
+        .as_ref()
+        .map_or(String::new(), |g| format!("  group {g}"));
+    let schedule = r
+        .schedule
+        .map_or(String::new(), |s| format!("  schedule {s}"));
+    let off = off_text(r, disabled, switched_off);
     format!(
-        "{:>4}  {action} {:?} {app}{}{}{pinned}  expires {expires}{inactive}",
+        "{:>4}  {action} {:?} {app}{}{}{pinned}{group}{schedule}  expires {expires}{off}{inactive}",
         r.id,
         r.direction,
         if sc.is_empty() { "" } else { "  scope: " },
@@ -226,6 +421,12 @@ fn parse(args: &[String]) -> Result<Request, String> {
         Some("status" | "list" | "panic" | "confirm") => 1,
         Some("remove" | "events") => 2,
         Some("pin") => 3,
+        Some("group") => match args.get(1).map(String::as_str) {
+            Some("list") => 2,
+            Some("on" | "off") => 3,
+            Some("remove") => 4,
+            _ => usize::MAX,
+        },
         Some("mode") if args.get(1).map(String::as_str) == Some("block_list") => 2,
         Some("apps") => match args.get(1).map(String::as_str) {
             None => 1,
@@ -268,6 +469,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
             })
         }
         Some("confirm") => Ok(Request::ConfirmMode),
+        Some("group") => parse_group(args),
         Some("apps") => {
             let path = |what: &str| {
                 args.get(2)
@@ -314,6 +516,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
             let mut pin = false;
             let (mut saw_allow, mut saw_block) = (false, false);
             let mut scope = Scope::default();
+            let mut group = None::<String>;
+            let (mut days, mut hours, mut offset) = (None::<&str>, None::<&str>, None::<&str>);
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -340,6 +544,34 @@ fn parse(args: &[String]) -> Result<Request, String> {
                         action = RuleAction::Block;
                     }
                     "--pin" => pin = true,
+                    "--group" => {
+                        // A following option is not a name: `--group --allow` is a forgotten name.
+                        let v = it
+                            .next()
+                            .filter(|v| !v.starts_with("--"))
+                            .ok_or("--group needs a name")?;
+                        if group.replace(v.clone()).is_some() {
+                            return Err("give --group once".into());
+                        }
+                    }
+                    "--days" => {
+                        let v = it.next().ok_or("--days needs names such as mon-fri,sun")?;
+                        if days.replace(v).is_some() {
+                            return Err("give --days once (list days as mon-fri,sun)".into());
+                        }
+                    }
+                    "--hours" => {
+                        let v = it.next().ok_or("--hours needs HH:MM-HH:MM")?;
+                        if hours.replace(v).is_some() {
+                            return Err("give --hours once".into());
+                        }
+                    }
+                    "--utc-offset" => {
+                        let v = it.next().ok_or("--utc-offset needs +HH:MM or -HH:MM")?;
+                        if offset.replace(v).is_some() {
+                            return Err("give --utc-offset once".into());
+                        }
+                    }
                     "--out" => dir = Direction::Outbound,
                     "--in" => dir = Direction::Inbound,
                     "--both" => dir = Direction::Both,
@@ -376,7 +608,9 @@ fn parse(args: &[String]) -> Result<Request, String> {
                     other => return Err(format!("unknown option {other}")),
                 }
             }
-            // The core wording for a port without a protocol, a port on icmp, a bad range.
+            let schedule = schedule_from(days, hours, offset)?;
+            // The core wording for a port without a protocol, a port on icmp, a bad range, a bad
+            // group name.
             let mut probe = Rule {
                 id: 0,
                 app: AppId::Service("probe".into()),
@@ -385,6 +619,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 scope: scope.clone(),
                 expires_at: None,
                 pin: None,
+                group: group.clone(),
+                schedule,
             };
             probe.validate().map_err(|e| e.to_string())?;
             if saw_allow && saw_block {
@@ -402,6 +638,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 scope,
                 expires_at,
                 pin: None,
+                group,
+                schedule,
             };
             if !pin {
                 Ok(Request::Add { rule })
@@ -554,13 +792,20 @@ fn main() {
             rules,
             warning,
             pin_problems,
+            disabled_groups,
+            switched_off,
             ..
         }) => {
-            println!("mode: {mode:?}");
-            for r in rules {
-                println!("{}", rule_line(&r, mode));
-                if let Some(l) = pin_problem_line(r.id, &pin_problems) {
-                    println!("{l}");
+            // `list` and `group list` send the same request.
+            if args.first().map(String::as_str) == Some("group") {
+                println!("{}", groups_text(&rules, &disabled_groups));
+            } else {
+                println!("mode: {mode:?}");
+                for r in rules {
+                    println!("{}", rule_line(&r, mode, &disabled_groups, &switched_off));
+                    if let Some(l) = pin_problem_line(r.id, &pin_problems) {
+                        println!("{l}");
+                    }
                 }
             }
             // The service says when the listed rules are not all enforced (start-up trouble).
@@ -775,8 +1020,10 @@ mod tests {
             scope: Scope::default(),
             expires_at: None,
             pin: Some("0123456789abcdef".repeat(4)),
+            group: None,
+            schedule: None,
         };
-        assert!(rule_line(&r, Mode::AllowList).contains("pinned 0123456789ab "));
+        assert!(rule_line(&r, Mode::AllowList, &[], &[]).contains("pinned 0123456789ab "));
         let p = [PinProblem {
             id: 7,
             kind: PinKind::Changed,
@@ -849,17 +1096,264 @@ mod tests {
             scope: Scope::default(),
             expires_at: None,
             pin: None,
+            group: None,
+            schedule: None,
         };
-        assert!(rule_line(&r, Mode::BlockList).contains("inactive"));
-        assert!(!rule_line(&r, Mode::AllowList).contains("inactive"));
-        assert!(rule_line(&r, Mode::AllowList).contains("allow"));
+        let line_in = |r: &Rule, mode| rule_line(r, mode, &[], &[]);
+        assert!(line_in(&r, Mode::BlockList).contains("inactive"));
+        assert!(!line_in(&r, Mode::AllowList).contains("inactive"));
+        assert!(line_in(&r, Mode::AllowList).contains("allow"));
         r.action = RuleAction::Block;
-        assert!(!rule_line(&r, Mode::BlockList).contains("inactive"));
-        assert!(rule_line(&r, Mode::BlockList).contains("block"));
-        let line = rule_line(&r, Mode::BlockList);
+        assert!(!line_in(&r, Mode::BlockList).contains("inactive"));
+        assert!(line_in(&r, Mode::BlockList).contains("block"));
+        let line = line_in(&r, Mode::BlockList);
+        assert!(
+            !line.contains("group") && !line.contains("schedule") && !line.contains("off now"),
+            "{line}"
+        );
         assert!(
             line.contains(r"exe C:\a.exe") && line.contains("expires never"),
             "{line}"
+        );
+    }
+
+    fn added(extra: &[&str]) -> Result<Rule, String> {
+        let mut v = vec!["add", "--exe", r"C:\a.exe"];
+        v.extend(extra);
+        match parse(&a(&v))? {
+            Request::Add { rule } | Request::AddPinned { rule } => Ok(rule),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn add_group_and_schedule() {
+        let r = added(&[]).unwrap();
+        assert_eq!((r.group, r.schedule), (None, None));
+        let r = added(&["--group", "games"]).unwrap();
+        assert_eq!((r.group.as_deref(), r.schedule), (Some("games"), None));
+        let r = added(&[
+            "--days",
+            "mon-fri,sun",
+            "--hours",
+            "08:00-17:00",
+            "--utc-offset",
+            "+07:00",
+            "--group",
+            "work",
+            "--pin",
+        ])
+        .unwrap();
+        assert_eq!(r.group.as_deref(), Some("work"));
+        assert_eq!(
+            r.schedule,
+            Some(Schedule {
+                days: 0b101_1111,
+                start: 8 * 60,
+                end: 17 * 60,
+                utc_offset: 7 * 60,
+            })
+        );
+        // --days alone is all day, --hours alone is every day.
+        let s = added(&["--days", "sat", "--utc-offset", "-05:30"])
+            .unwrap()
+            .schedule
+            .unwrap();
+        assert_eq!(
+            (s.days, s.start, s.end, s.utc_offset),
+            (1 << 5, 0, 1440, -330)
+        );
+        let s = added(&["--hours", "22:00-06:00", "--utc-offset", "+00:00"])
+            .unwrap()
+            .schedule
+            .unwrap();
+        assert_eq!(
+            (s.days, s.start, s.end, s.utc_offset),
+            (ALL_DAYS, 1320, 360, 0)
+        );
+    }
+
+    #[test]
+    fn the_offset_defaults_to_the_one_of_this_machine() {
+        let here = local_utc_offset().expect("Windows reports a time zone");
+        let s = added(&["--hours", "08:00-09:00"])
+            .unwrap()
+            .schedule
+            .unwrap();
+        assert_eq!(s.utc_offset, here);
+    }
+
+    #[test]
+    fn add_group_and_schedule_errors() {
+        for extra in [
+            &["--group"][..],
+            &["--group", "--allow"],
+            &["--group", "a b"],
+            &["--group", ""],
+            &["--group", "a", "--group", "b"],
+            &["--group", "a", "b"],
+            &["--days"],
+            &["--days", "monday"],
+            &["--days", "mon", "tue"],
+            &["--days", "mon", "--days", "tue"],
+            &["--hours"],
+            &["--hours", "8-9"],
+            &["--hours", "08:00-08:00"],
+            &["--hours", "08:00-09:00", "x"],
+            &["--hours", "08:00-09:00", "--hours", "10:00-11:00"],
+            &["--utc-offset", "+07:00"],
+            &["--group", "a", "--utc-offset", "+07:00"],
+            &["--days", "mon", "--utc-offset"],
+            &["--days", "mon", "--utc-offset", "07:00"],
+            &["--days", "mon", "--utc-offset", "+14:01"],
+            &["--days", "mon", "--utc-offset", "+07:00", "x"],
+            &[
+                "--days",
+                "mon",
+                "--utc-offset",
+                "+07:00",
+                "--utc-offset",
+                "+08:00",
+            ],
+        ] {
+            assert!(added(extra).is_err(), "{extra:?}");
+        }
+        assert_eq!(
+            added(&["--utc-offset", "+07:00"]).unwrap_err(),
+            "--utc-offset needs --days or --hours"
+        );
+    }
+
+    #[test]
+    fn offset_forms() {
+        assert_eq!(parse_offset("+07:00"), Ok(420));
+        assert_eq!(parse_offset("+7:00"), Ok(420));
+        assert_eq!(parse_offset("-05:30"), Ok(-330));
+        assert_eq!(parse_offset("-00:30"), Ok(-30));
+        for bad in [
+            "", "+", "7", "07:00", "+0700", "+07", "+07:0", "+07:60", "+-7:00", "++7:00",
+            "+007:00", "+07:000", " +07:00", "Z",
+        ] {
+            assert!(parse_offset(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn offsets_from_windows_biases() {
+        // Vietnam: no daylight saving.
+        assert_eq!(offset_from_bias(0, -420, 0, -60), Some(420));
+        // US Eastern in winter and in summer.
+        assert_eq!(offset_from_bias(1, 300, 0, -60), Some(-300));
+        assert_eq!(offset_from_bias(2, 300, 0, -60), Some(-240));
+        assert_eq!(offset_from_bias(u32::MAX, -420, 0, 0), None);
+        assert_eq!(offset_from_bias(2, i32::MAX, 0, 1), None);
+        assert_eq!(offset_from_bias(0, i32::MIN, 0, 0), None);
+        assert_eq!(offset_from_bias(0, 100_000, 0, 0), None);
+    }
+
+    #[test]
+    fn group_commands() {
+        for (words, want) in [
+            (&["group", "list"][..], Request::List),
+            (
+                &["group", "on", "games"],
+                Request::GroupSet {
+                    name: "games".into(),
+                    enabled: true,
+                },
+            ),
+            (
+                &["group", "off", "games"],
+                Request::GroupSet {
+                    name: "games".into(),
+                    enabled: false,
+                },
+            ),
+            (
+                &["group", "remove", "games", "--yes"],
+                Request::GroupRemove {
+                    name: "games".into(),
+                },
+            ),
+        ] {
+            assert_eq!(parse(&a(words)), Ok(want), "{words:?}");
+        }
+        let ask = parse(&a(&["group", "remove", "games"])).unwrap_err();
+        assert!(
+            ask.contains("DELETES") && ask.contains("netgate group remove games --yes"),
+            "{ask}"
+        );
+        for bad in [
+            &["group"][..],
+            &["group", "show"],
+            &["group", "on"],
+            &["group", "off"],
+            &["group", "remove"],
+            &["group", "on", "a b"],
+            &["group", "remove", "--yes"],
+            &["group", "remove", "games", "--force"],
+        ] {
+            assert!(parse(&a(bad)).is_err(), "{bad:?}");
+        }
+        for extra in [
+            &["group", "list", "x"][..],
+            &["group", "on", "games", "x"],
+            &["group", "off", "games", "--yes"],
+            &["group", "remove", "games", "--yes", "x"],
+        ] {
+            assert!(
+                matches!(parse(&a(extra)), Err(ref m) if m.starts_with("unexpected argument")),
+                "{extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_shows_group_schedule_and_what_is_off() {
+        let mut r = added(&[
+            "--group",
+            "Games",
+            "--days",
+            "mon-fri",
+            "--hours",
+            "08:00-17:00",
+            "--utc-offset",
+            "+07:00",
+        ])
+        .unwrap();
+        r.id = 4;
+        let line = rule_line(&r, Mode::BlockList, &[], &[]);
+        assert!(
+            line.contains("group Games  schedule mon-fri 08:00-17:00 UTC+07:00  expires never"),
+            "{line}"
+        );
+        assert!(!line.contains("off now"), "{line}");
+        let off = ["games".to_string()];
+        assert!(rule_line(&r, Mode::BlockList, &off, &[4]).contains("group is switched off"));
+        assert!(rule_line(&r, Mode::BlockList, &[], &[4]).contains("outside its schedule"));
+        // The service decides what is off; another rule's id marks nothing.
+        assert!(!rule_line(&r, Mode::BlockList, &off, &[5]).contains("off now"));
+        r.schedule = None;
+        assert!(rule_line(&r, Mode::BlockList, &[], &[4]).ends_with("(off now)"));
+    }
+
+    #[test]
+    fn group_list_output() {
+        assert!(groups_text(&[], &[]).starts_with("no groups"));
+        let in_group = |g: Option<&str>| {
+            let mut r = added(&[]).unwrap();
+            r.group = g.map(String::from);
+            r
+        };
+        let rules = [
+            in_group(Some("work")),
+            in_group(Some("Games")),
+            in_group(None),
+            in_group(Some("games")),
+        ];
+        assert_eq!(
+            groups_text(&rules, &["GAMES".to_string()]),
+            "  Games  2 rule(s)  switched off\n  work  1 rule(s)  on"
         );
     }
 

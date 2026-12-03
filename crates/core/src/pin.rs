@@ -11,7 +11,7 @@
 //! the two requests that take a pin from a file, before they are handled
 //! ([`Controller::path_to_read`]).
 
-use crate::config::Mode;
+use crate::gate::{Filters, Installed};
 use crate::proto::{Controller, Enforcer};
 use crate::rule::{AppId, Rule, RuleAction};
 use serde::{Deserialize, Serialize};
@@ -54,22 +54,11 @@ pub struct PinTarget {
     pub generation: u64,
 }
 
-/// State of the allow filters of a pinned rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Permit {
-    #[default]
-    None,
-    Installed,
-    /// A delete failed: some filters may be live. Retried; rebuilt from nothing before a grant.
-    Unsure,
-}
-
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PinState {
     /// `None` until the file was looked at; treated like a mismatch.
     problem: Option<(PinKind, String)>,
     checked: bool,
-    permit: Permit,
     generation: u64,
 }
 
@@ -121,25 +110,6 @@ impl Pins {
         self.map.get(&id).is_some_and(PinState::good)
     }
 
-    pub(crate) fn is_granted(&self, id: u64) -> bool {
-        self.map
-            .get(&id)
-            .is_some_and(|s| s.permit == Permit::Installed)
-    }
-
-    pub(crate) fn permit_installed(&mut self, id: u64) {
-        self.map.entry(id).or_default().permit = Permit::Installed;
-    }
-
-    /// Allow-list mode was left: no allow filter exists any more.
-    pub(crate) fn permits_gone(&mut self, rules: &[Rule]) {
-        for r in rules.iter().filter(|r| r.action == RuleAction::Allow) {
-            if let Some(s) = self.map.get_mut(&r.id) {
-                s.permit = Permit::None;
-            }
-        }
-    }
-
     pub(crate) fn forget(&mut self, id: u64) {
         self.map.remove(&id);
     }
@@ -180,7 +150,7 @@ impl Pins {
         }
     }
 
-    pub(crate) fn problems(&self, rules: &[Rule]) -> Vec<PinProblem> {
+    pub(crate) fn problems(&self, rules: &[Rule], filters: &Filters) -> Vec<PinProblem> {
         rules
             .iter()
             .filter(|r| r.pin.is_some())
@@ -197,15 +167,15 @@ impl Pins {
                     id: r.id,
                     kind,
                     detail,
-                    still_allowed: allow && s.is_some_and(|s| s.permit != Permit::None),
+                    still_allowed: allow && filters.of(r.id) != Installed::Nothing,
                 })
             })
             .collect()
     }
 
     /// One sentence for `status` and the warning banner.
-    pub(crate) fn summary(&self, rules: &[Rule]) -> Option<String> {
-        let p = self.problems(rules);
+    pub(crate) fn summary(&self, rules: &[Rule], filters: &Filters) -> Option<String> {
+        let p = self.problems(rules, filters);
         if p.is_empty() {
             return None;
         }
@@ -233,63 +203,6 @@ impl Pins {
 }
 
 impl<E: Enforcer> Controller<E> {
-    /// Brings the allow filters of a pinned rule in line with its verdict. Returns why that
-    /// failed, if it did (the next check retries).
-    pub(crate) fn reconcile(&mut self, id: u64, now: u64) -> Option<String> {
-        if self.cfg.mode != Mode::AllowList {
-            return None;
-        }
-        let rule = self
-            .cfg
-            .rules
-            .iter()
-            .find(|r| r.id == id && r.action == RuleAction::Allow && r.pin.is_some())?
-            .clone();
-        // An expired rule belongs to `tick`.
-        if rule.is_expired(now) {
-            return None;
-        }
-        let state = self.pins.map.get(&id).cloned().unwrap_or_default();
-        if !state.good() {
-            if state.permit == Permit::None {
-                return None;
-            }
-            let (permit, why) = match self.enforcer.unblock(id) {
-                Ok(()) => (Permit::None, None),
-                Err(e) => (
-                    Permit::Unsure,
-                    Some(format!("rule {id}: could not withdraw the permit: {e}")),
-                ),
-            };
-            self.pins.map.entry(id).or_default().permit = permit;
-            return why;
-        }
-        if state.permit == Permit::Installed {
-            return None;
-        }
-        // Never add permits while allow-list mode is on its way out.
-        if self.pending_secs_left(now) == Some(0) {
-            return Some(format!(
-                "rule {id}: not granted, allow-list mode is reverting"
-            ));
-        }
-        // Start from nothing: a failed withdrawal may have left some of the filters.
-        let done = self
-            .enforcer
-            .unblock(id)
-            .and_then(|()| self.enforcer.allow(&rule));
-        match done {
-            Ok(()) => {
-                self.pins.permit_installed(id);
-                None
-            }
-            Err(e) => {
-                self.pins.map.entry(id).or_default().permit = Permit::Unsure;
-                Some(format!("rule {id}: could not grant the permit: {e}"))
-            }
-        }
-    }
-
     /// The files the periodic check should read (without holding the controller).
     pub fn pin_targets(&self, now: u64) -> Vec<PinTarget> {
         self.cfg
@@ -352,6 +265,7 @@ impl<E: Enforcer> Controller<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Mode;
     use crate::proto::tests::{ctl, exe_rule, Fake};
     use crate::proto::{Request, Response};
 

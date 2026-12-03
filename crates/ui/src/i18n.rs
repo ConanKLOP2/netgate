@@ -167,6 +167,52 @@ strings! {
     BlockButton => "Block this app", "Chặn ứng dụng này";
     AllowButton => "Allow this app", "Cho phép ứng dụng này";
     AddNote => "Allow rules only take effect in allow-list mode.", "Luật cho phép chỉ có hiệu lực ở chế độ allow-list.";
+    // Groups and schedules
+    GroupLabel => "Group (optional)", "Nhóm (không bắt buộc)";
+    GroupHint => "e.g. games", "ví dụ: games";
+    ScheduleHeading => "Schedule", "Lịch";
+    ScheduleHeadingOn => "Schedule (on)", "Lịch (đang bật)";
+    ScheduleCheck => "Only during these hours", "Chỉ trong khung giờ này";
+    ScheduleStart => "From (HH:MM)", "Từ (HH:MM)";
+    ScheduleEnd => "To (HH:MM)", "Đến (HH:MM)";
+    ScheduleNote => "Hours use this PC's current offset, {0}, which is stored in the rule: changing the time zone later does not move them, and daylight saving time is not followed. An end that is not after the start means the next day.", "Giờ được tính theo độ lệch hiện tại của máy này, {0}, và được lưu trong luật: đổi múi giờ sau này không làm khung giờ thay đổi, và không theo giờ mùa hè. Giờ kết thúc không sau giờ bắt đầu được hiểu là ngày hôm sau.";
+    DayMon => "Mon", "T2";
+    DayTue => "Tue", "T3";
+    DayWed => "Wed", "T4";
+    DayThu => "Thu", "T5";
+    DayFri => "Fri", "T6";
+    DaySat => "Sat", "T7";
+    DaySun => "Sun", "CN";
+    EveryDay => "every day", "mỗi ngày";
+    NextDay => "{0} (next day)", "{0} (hôm sau)";
+    HoverGroup => "Group: {0}", "Nhóm: {0}";
+    HoverSchedule => "Schedule: {0}", "Lịch: {0}";
+    OffMark => "[off]", "[tắt]";
+    OffGroup => "Off: the group {0} is switched off.", "Đang tắt: nhóm {0} đã bị tắt.";
+    OffSchedule => "Off: outside its schedule.", "Đang tắt: ngoài khung giờ của luật.";
+    OffOther => "Switched off for now.", "Đang tắt.";
+    GroupsHeading => "Groups ({0})", "Nhóm luật ({0})";
+    GroupOn => "On", "Bật";
+    GroupOnName => "Group on: {0}", "Bật nhóm: {0}";
+    GroupRemoveName => "Remove group {0}", "Xóa nhóm {0}";
+    GroupSureName => "Sure? group {0}", "Chắc chắn? nhóm {0}";
+    GroupCount => "{0} ({1} rule(s))", "{0} ({1} luật)";
+    ErrGroupInvalid => "A group name has at most 64 letters without accents, digits, '.', '_' or '-' (no spaces)", "Tên nhóm gồm tối đa 64 chữ không dấu, chữ số, '.', '_' hoặc '-' (không có khoảng trắng)";
+    ErrScheduleDays => "Choose at least one day", "Hãy chọn ít nhất một ngày";
+    ErrScheduleTime => "Write both hours as HH:MM, for example 08:00 and 17:30 (24:00 only as the end)", "Hãy ghi cả hai giờ theo dạng HH:MM, ví dụ 08:00 và 17:30 (24:00 chỉ dùng cho giờ kết thúc)";
+    ErrScheduleEmpty => "The start and the end must differ", "Giờ bắt đầu và giờ kết thúc phải khác nhau";
+    ErrScheduleOffset => "The time zone of this PC is outside UTC-14 to UTC+14", "Múi giờ của máy này nằm ngoài khoảng UTC-14 đến UTC+14";
+    MsgGroupOn => "Group {0} switched on: {1} rule(s)", "Đã bật nhóm {0}: {1} luật";
+    MsgGroupOff => "Group {0} switched off: {1} rule(s)", "Đã tắt nhóm {0}: {1} luật";
+    MsgGroupRemoved => "Group {0}: {1} rule(s) removed", "Nhóm {0}: đã xóa {1} luật";
+    MsgGroupKept => "{0} NOT removed, their filters could not be deleted (try again)", "{0} luật CHƯA được xóa: không gỡ được bộ lọc (hãy thử lại)";
+    ErrNoGroup => "No rule is in group {0}", "Không có luật nào thuộc nhóm {0}";
+    ErrTooManyGroupsOff => "At most {0} groups can be switched off", "Chỉ có thể tắt tối đa {0} nhóm";
+    MsgRuleReason => "Rule {0}: {1}", "Luật {0}: {1}";
+    WhyNotWithdrawn => "could not withdraw its filters", "không thu hồi được bộ lọc";
+    WhyNotInstalled => "could not install its filters", "không cài được bộ lọc";
+    WhyReverting => "not granted, allow-list mode is reverting", "chưa cấp quyền, chế độ allow-list đang quay lại";
+    WhyPanicUnfinished => "not installed, the last panic did not finish", "chưa cài, lần PANIC trước chưa hoàn tất";
     // Pinned programs
     PinCheck => "Pin the file content (SHA-256)", "Ghim nội dung file (SHA-256)";
     PinHelp => "The rule remembers what the file contains. An allow rule grants nothing once the file changes (also after a normal update) until you trust the new file. A block rule keeps working and warns. Renaming or moving a blocked program still escapes a block rule.", "Luật ghi nhớ nội dung file. Luật cho phép hết tác dụng khi file đổi (kể cả khi cập nhật bình thường) cho tới khi bạn tin cậy file mới. Luật chặn vẫn chạy và cảnh báo. Đổi tên hoặc chuyển chỗ chương trình vẫn thoát được luật chặn.";
@@ -307,6 +353,88 @@ fn digits(s: &str) -> Option<&str> {
     (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then_some(s)
 }
 
+/// Why a rule's filters could not be changed (`netgate_core::gate`), without the `rule N: ` head:
+/// the known part is translated, the technical text behind it is kept; unknown text stays whole.
+fn filter_reason(lang: Lang, why: &str) -> String {
+    let known = [
+        ("could not withdraw its filters", Key::WhyNotWithdrawn),
+        ("could not install its filters", Key::WhyNotInstalled),
+        (
+            "not granted, allow-list mode is reverting",
+            Key::WhyReverting,
+        ),
+        (
+            "not installed, the last panic did not finish",
+            Key::WhyPanicUnfinished,
+        ),
+    ];
+    known
+        .iter()
+        .find_map(|(p, k)| {
+            why.strip_prefix(p)
+                .map(|rest| format!("{}{rest}", tr(lang, *k)))
+        })
+        .unwrap_or_else(|| why.to_string())
+}
+
+/// A `rule N: <why>` error tail in the given language; any other text stays as it is.
+fn rule_tail(lang: Lang, tail: &str) -> String {
+    tail.strip_prefix("rule ")
+        .and_then(|rest| rest.split_once(": "))
+        .and_then(|(id, why)| {
+            Some(tr_fmt(
+                lang,
+                Key::MsgRuleReason,
+                &[digits(id)?, &filter_reason(lang, why)],
+            ))
+        })
+        .unwrap_or_else(|| tail.to_string())
+}
+
+/// The messages about rule groups (`netgate_core::gate`).
+fn group_message(lang: Lang, r: &str) -> Option<String> {
+    if let Some(name) = r.strip_prefix("no rule is in group ") {
+        return Some(tr_fmt(lang, Key::ErrNoGroup, &[name]));
+    }
+    if let Some(n) = r
+        .strip_prefix("at most ")
+        .and_then(|s| s.strip_suffix(" groups can be switched off"))
+    {
+        return Some(tr_fmt(lang, Key::ErrTooManyGroupsOff, &[digits(n)?]));
+    }
+    // A group name has neither spaces nor colons.
+    let rest = r.strip_prefix("group ")?;
+    let (name, rest) = rest.split_at(rest.find([' ', ':'])?);
+    let counted = |rest: &str, key: Key, after: &str| {
+        let (n, tail) = rest.split_once(after)?;
+        Some((tr_fmt(lang, key, &[name, digits(n)?]), tail.to_string()))
+    };
+    if let Some(rest) = rest.strip_prefix(": ") {
+        let (mut text, tail) = counted(rest, Key::MsgGroupRemoved, " rule(s) removed")?;
+        if tail.is_empty() {
+            return Some(text);
+        }
+        let (kept, why) = tail
+            .strip_prefix(", ")?
+            .split_once(" NOT removed, their filters could not be deleted (try again): ")?;
+        text.push_str(", ");
+        text.push_str(&tr_fmt(lang, Key::MsgGroupKept, &[digits(kept)?]));
+        text.push_str(": ");
+        text.push_str(&rule_tail(lang, why));
+        return Some(text);
+    }
+    let (mut text, tail) = if let Some(rest) = rest.strip_prefix(" on: ") {
+        counted(rest, Key::MsgGroupOn, " rule(s)")?
+    } else {
+        counted(rest.strip_prefix(" off: ")?, Key::MsgGroupOff, " rule(s)")?
+    };
+    if !tail.is_empty() {
+        text.push_str("; ");
+        text.push_str(&rule_tail(lang, tail.strip_prefix("; ")?));
+    }
+    Some(text)
+}
+
 /// Translates a message the service produces (`netgate_core::proto`), when it is a known one.
 pub fn localize_service(lang: Lang, raw: &str) -> Option<String> {
     let r = raw.trim();
@@ -373,6 +501,9 @@ pub fn localize_service(lang: Lang, raw: &str) -> Option<String> {
     if r == "mode block_list" {
         return Some(tr(lang, Key::MsgModeBlock).to_string());
     }
+    if let Some(t) = group_message(lang, r) {
+        return Some(t);
+    }
     if let Some(rest) = r.strip_prefix("rule ") {
         let end = rest.bytes().take_while(u8::is_ascii_digit).count();
         let (id, tail) = rest.split_at(end);
@@ -381,7 +512,8 @@ pub fn localize_service(lang: Lang, raw: &str) -> Option<String> {
             if tail.starts_with(" pinned") || tail.starts_with(": the file is unchanged") {
                 if let Some((_, why)) = tail.split_once("; rule ") {
                     let why = why.split_once(": ").map_or(why, |(_, w)| w);
-                    return Some(tr_fmt(lang, Key::MsgPinNotInForce, &[id, why]));
+                    let why = filter_reason(lang, why);
+                    return Some(tr_fmt(lang, Key::MsgPinNotInForce, &[id, &why]));
                 }
             }
             for (start, key) in [
@@ -628,6 +760,138 @@ mod tests {
         for raw in [book.ignore(r"C:\a.exe"), book.unignore(r"C:\a.exe")] {
             let raw = raw.expect_err("nothing is listed");
             assert!(localize_service(Lang::Vi, &raw).is_some(), "{raw}");
+        }
+    }
+
+    /// An enforcer that touches nothing, to get the real wording of the controller's replies.
+    #[derive(Default)]
+    struct Fake {
+        fail_unblock: bool,
+    }
+
+    impl netgate_core::proto::Enforcer for Fake {
+        fn block(&mut self, _: &netgate_core::Rule) -> Result<(), String> {
+            Ok(())
+        }
+        fn allow(&mut self, _: &netgate_core::Rule) -> Result<(), String> {
+            Ok(())
+        }
+        fn unblock(&mut self, _: u64) -> Result<(), String> {
+            if self.fail_unblock {
+                Err("boom".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn enter_allow_list(&mut self, _: &[netgate_core::Rule]) -> Result<(), String> {
+            Ok(())
+        }
+        fn leave_allow_list(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn panic(&mut self) -> Result<usize, String> {
+            Ok(0)
+        }
+        fn digest(&mut self, _: &str) -> Result<String, String> {
+            Err("no files here".into())
+        }
+        fn check(&mut self, _: &netgate_core::Rule) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn group_messages_of_the_real_controller_are_translated() {
+        use netgate_core::proto::{Controller, Request, Response};
+        let mut c = Controller::new(netgate_core::config::Config::default(), Fake::default());
+        let mut rule =
+            crate::model::block_rule(r"C:\a.exe", netgate_core::Direction::Both, None, 0)
+                .expect("rule");
+        rule.group = Some("games".into());
+        let say = |c: &mut Controller<Fake>, req| match c.handle(req, 0).0 {
+            Response::Ok { message } => (true, message),
+            Response::Error { message } => (false, message),
+            other => panic!("{other:?}"),
+        };
+        assert!(say(&mut c, Request::Add { rule }).0);
+        let set = |enabled| Request::GroupSet {
+            name: "games".into(),
+            enabled,
+        };
+        let remove = || Request::GroupRemove {
+            name: "games".into(),
+        };
+
+        let (ok, m) = say(&mut c, set(true));
+        assert!(ok, "{m}");
+        assert_eq!(describe_info(Lang::Vi, &m), "Đã bật nhóm games: 1 luật");
+        assert_eq!(
+            describe_info(Lang::En, &m),
+            "Group games switched on: 1 rule(s)"
+        );
+
+        c.enforcer.fail_unblock = true;
+        let (ok, m) = say(&mut c, set(false));
+        assert!(!ok, "{m}");
+        assert_eq!(
+            describe_error(Lang::Vi, &m),
+            "Lỗi: Đã tắt nhóm games: 1 luật; Luật 1: không thu hồi được bộ lọc: boom"
+        );
+        let (ok, m) = say(&mut c, remove());
+        assert!(!ok, "{m}");
+        assert_eq!(
+            describe_error(Lang::Vi, &m),
+            "Lỗi: Nhóm games: đã xóa 0 luật, 1 luật CHƯA được xóa: không gỡ được bộ lọc (hãy thử lại): Luật 1: boom"
+        );
+
+        c.enforcer.fail_unblock = false;
+        let (ok, m) = say(&mut c, set(false));
+        assert!(ok, "{m}");
+        assert_eq!(describe_info(Lang::Vi, &m), "Đã tắt nhóm games: 1 luật");
+        let (ok, m) = say(&mut c, remove());
+        assert!(ok, "{m}");
+        assert_eq!(describe_info(Lang::Vi, &m), "Nhóm games: đã xóa 1 luật");
+        let (ok, m) = say(&mut c, remove());
+        assert!(!ok, "{m}");
+        assert_eq!(
+            describe_error(Lang::Vi, &m),
+            "Lỗi: Không có luật nào thuộc nhóm games"
+        );
+    }
+
+    #[test]
+    fn rule_error_tails_keep_the_reason() {
+        for (raw, want) in [
+            (
+                "group g on: 2 rule(s); rule 3: could not install its filters: 0x5",
+                "Đã bật nhóm g: 2 luật; Luật 3: không cài được bộ lọc: 0x5",
+            ),
+            (
+                "group g on: 2 rule(s); rule 3: not granted, allow-list mode is reverting",
+                "Đã bật nhóm g: 2 luật; Luật 3: chưa cấp quyền, chế độ allow-list đang quay lại",
+            ),
+            (
+                "group g on: 2 rule(s); rule 3: not installed, the last panic did not finish",
+                "Đã bật nhóm g: 2 luật; Luật 3: chưa cài, lần PANIC trước chưa hoàn tất",
+            ),
+            (
+                "group g off: 2 rule(s); something new",
+                "Đã tắt nhóm g: 2 luật; something new",
+            ),
+            (
+                "at most 64 groups can be switched off",
+                "Chỉ có thể tắt tối đa 64 nhóm",
+            ),
+        ] {
+            assert_eq!(describe_info(Lang::Vi, raw), want);
+        }
+        // Not these messages: left alone.
+        for raw in [
+            "group g on: many rule(s)",
+            "group g",
+            "group g: 1 rule(s) moved",
+        ] {
+            assert_eq!(localize_service(Lang::Vi, raw), None, "{raw}");
         }
     }
 

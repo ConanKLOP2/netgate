@@ -14,7 +14,7 @@ bằng Windows Filtering Platform (WFP).
 - Chặn **một file exe** theo chiều ra, vào hoặc cả hai (IPv4 và IPv6), vĩnh viễn hoặc tạm thời (N phút).
 - Mọi filter thuộc provider và sublayer riêng của netgate, nên gỡ bỏ không đụng đến luật của Windows Firewall hay phần mềm khác.
 - Nút **panic** xóa toàn bộ filter của netgate. Filter nằm trong phiên WFP *dynamic*: dừng service hoặc khởi động lại máy là filter biến mất.
-- CLI `netgate` (`status`, `list`, `add`, `remove`, `pin`, `apps`, `mode`, `confirm`, `panic`, `events`, `export`, `import`) và giao diện egui (xem mục **Giao diện**).
+- CLI `netgate` (`status`, `list`, `add`, `remove`, `pin`, `apps`, `group`, `mode`, `confirm`, `panic`, `events`, `export`, `import`) và giao diện egui (xem mục **Giao diện**).
 - Giao tiếp giữa CLI/giao diện và service qua named pipe cục bộ, chỉ SYSTEM và Administrators truy cập được. Không mở cổng TCP nào.
 
 ## Chưa làm / giới hạn thật
@@ -76,6 +76,23 @@ netgate pin 3 <sha256>                                # chỉ nhận nếu file 
 - Một luật cho phép **không ghim** của cùng chương trình vẫn cho phép nó.
 - Tối đa 256 luật ghim, file tối đa 512 MiB. Đây là so khớp nội dung, **không** kiểm tra chữ ký số.
 - Mới kiểm tra bằng test (không cần quyền admin); **chưa chạy với WFP thật**, kể cả việc kết nối đang mở có bị cắt khi thu hồi quyền hay không. Chi tiết: D38 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## Nhóm luật và lịch theo tuần
+
+Tùy chọn, mặc định không có.
+
+```powershell
+netgate add --exe "C:\Path\Game.exe" --group games --days mon-fri --hours 08:00-17:00   # chặn trong giờ làm việc
+netgate group list
+netgate group off games          # tắt mọi luật trong nhóm (luật vẫn được lưu)
+netgate group on games
+netgate group remove games --yes # xóa mọi luật trong nhóm
+```
+
+- Luật chỉ có hiệu lực trong khung giờ. Luật chặn ngoài giờ không chặn; luật cho phép (ở chế độ allow-list) ngoài giờ không cấp quyền. `--days` không kèm `--hours` là cả ngày; khung qua nửa đêm (`22:00-06:00`) tính theo ngày bắt đầu.
+- Lịch ghi sẵn độ lệch so với UTC lúc tạo (mặc định của máy, hoặc `--utc-offset +07:00`), vì người dùng thường đổi được múi giờ Windows. Đổi lại, lịch **không theo giờ mùa hè**. Giờ được xét theo đồng hồ hệ thống (đổi đồng hồ cần quyền).
+- Service xét lại mỗi giây. Thêm hoặc gỡ bộ lọc thất bại thì được báo trong `netgate status` và thử lại.
+- Mới kiểm bằng test; **chưa chạy với WFP thật**, kể cả việc kết nối đang mở có bị cắt khi khung giờ bắt đầu hay không. Chi tiết: D40 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Ứng dụng chưa có luật
 

@@ -248,6 +248,12 @@ impl Drop for Txn<'_> {
     }
 }
 
+/// Whether a rule's target can be resolved now (the file exists under its real name, and so on).
+/// Adds nothing.
+pub fn check_target(target: &Target) -> Result<(), WfpError> {
+    prepare(target).map(|_| ())
+}
+
 pub struct Engine {
     pub(crate) handle: HANDLE,
 }

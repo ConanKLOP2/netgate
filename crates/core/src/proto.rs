@@ -4,6 +4,7 @@
 use crate::config::{Config, Mode, MAX_PINNED};
 use crate::discovery::{AppBook, SeenProgram};
 use crate::events::{EventLog, LoggedEvent};
+use crate::gate::{managed, Filters, Installed};
 use crate::pin::{PinProblem, Pins};
 use crate::rule::{AppId, Rule, RuleAction};
 use crate::transfer::{rule_key, MAX_RULES as MAX_IMPORT_RULES};
@@ -80,6 +81,15 @@ pub enum Request {
     },
     /// Forget the listed programs.
     AppsClear,
+    /// Switch every rule of a group on or off (the rules stay stored).
+    GroupSet {
+        name: String,
+        enabled: bool,
+    },
+    /// Remove every rule of a group.
+    GroupRemove {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +115,12 @@ pub enum Response {
         /// Pinned rules whose program file does not match.
         #[serde(default)]
         pin_problems: Vec<PinProblem>,
+        /// Groups that are switched off.
+        #[serde(default)]
+        disabled_groups: Vec<String>,
+        /// Rules without effect right now because of their schedule or group.
+        #[serde(default)]
+        switched_off: Vec<u64>,
     },
     Events {
         events: Vec<LoggedEvent>,
@@ -123,10 +139,10 @@ pub enum Response {
 }
 
 impl Response {
-    fn err(m: impl Into<String>) -> Self {
+    pub(crate) fn err(m: impl Into<String>) -> Self {
         Self::Error { message: m.into() }
     }
-    fn ok(m: impl Into<String>) -> Self {
+    pub(crate) fn ok(m: impl Into<String>) -> Self {
         Self::Ok { message: m.into() }
     }
 }
@@ -186,6 +202,9 @@ pub trait Enforcer {
     /// SHA-256 (lower-case hex) of the program file at an exe rule's path. Only called while
     /// handling the requests [`Controller::path_to_read`] names a file for.
     fn digest(&mut self, path: &str) -> Result<String, String>;
+    /// Whether the rule's application can be resolved, without adding a filter: for a rule that
+    /// is stored while it is switched off.
+    fn check(&mut self, rule: &Rule) -> Result<(), String>;
 }
 
 pub struct Controller<E: Enforcer> {
@@ -207,6 +226,10 @@ pub struct Controller<E: Enforcer> {
     startup_issue: Option<String>,
     /// Verdict and filter state of every pinned rule.
     pub(crate) pins: Pins,
+    /// What is installed for the rules whose filters come and go (see `gate`).
+    pub(crate) filters: Filters,
+    /// Wall clock for schedules; `None` = the time of the request.
+    pub(crate) wall: Option<u64>,
     /// Programs without a rule. The service loads and saves it.
     pub apps: AppBook,
     /// Sequence number of the last event moved into `apps`.
@@ -233,9 +256,15 @@ impl<E: Enforcer> Controller<E> {
             panic_failed: false,
             startup_issue: None,
             pins: Pins::default(),
+            filters: Filters::default(),
+            wall: None,
             apps: AppBook::default(),
             events_read: 0,
         }
+    }
+
+    pub(crate) fn panic_unfinished(&self) -> bool {
+        self.panic_failed
     }
 
     /// Seconds left of the pending allow-list confirmation (0 when the deadline has passed).
@@ -264,6 +293,7 @@ impl<E: Enforcer> Controller<E> {
                 r.action == RuleAction::Allow
                     && unsupported(r).is_none()
                     && !r.is_expired(now)
+                    && self.switched_on(r, now)
                     && self.pins.may_grant(r)
             })
             .cloned()
@@ -281,19 +311,39 @@ impl<E: Enforcer> Controller<E> {
         let mut warnings = Vec::new();
         self.not_enforced = 0;
         self.startup_issue = None;
-        for r in &self.cfg.rules {
-            if let Some(why) = unsupported(r) {
-                warnings.push(format!("rule {} skipped: {why}", r.id));
-            } else if r.action == RuleAction::Block {
-                if let Err(e) = self.enforcer.block(r) {
-                    warnings.push(format!("rule {} not applied: {e}", r.id));
-                }
-            }
-        }
-        self.not_enforced = warnings.len();
         // No verdicts yet: pinned allow rules are granted by the first periodic check, so the
         // service never waits for a file before it answers the pipe.
         self.pins = Pins::default();
+        self.filters = Filters::default();
+        self.cfg.prune_groups();
+        let blocks: Vec<Rule> = self
+            .cfg
+            .rules
+            .iter()
+            .filter(|r| r.action == RuleAction::Block || unsupported(r).is_some())
+            .cloned()
+            .collect();
+        for r in &blocks {
+            if let Some(why) = unsupported(r) {
+                warnings.push(format!("rule {} skipped: {why}", r.id));
+            } else if !self.switched_on(r, now) {
+                continue;
+            } else if let Err(e) = self.enforcer.block(r) {
+                warnings.push(format!("rule {} not applied: {e}", r.id));
+            } else if managed(r) {
+                self.filters.set(r.id, Installed::Filters);
+            }
+        }
+        // A managed rule that failed is retried by the timer; the others stay missing.
+        self.not_enforced = blocks
+            .iter()
+            .filter(|r| {
+                !managed(r)
+                    && warnings
+                        .iter()
+                        .any(|w| w.starts_with(&format!("rule {} ", r.id)))
+            })
+            .count();
         if self.cfg.mode == Mode::AllowList {
             if !self.cfg.allow_list_at_start {
                 self.cfg.mode = Mode::BlockList;
@@ -301,14 +351,20 @@ impl<E: Enforcer> Controller<E> {
                     "stored mode is allow_list but allow_list_at_start is off: starting in block_list"
                         .into(),
                 );
-            } else if let Err(e) = self.enforcer.enter_allow_list(&self.allow_rules(now)) {
-                self.cfg.mode = Mode::BlockList;
-                warnings.push(format!(
-                    "could not enter allow-list mode at start, using block_list: {e}"
-                ));
-                self.startup_issue = Some(format!(
-                    "allow-list mode was asked for at start but could not be entered, running in block-list mode ({e})"
-                ));
+            } else {
+                let granted = self.allow_rules(now);
+                match self.enforcer.enter_allow_list(&granted) {
+                    Ok(()) => self.mark_entered(&granted),
+                    Err(e) => {
+                        self.cfg.mode = Mode::BlockList;
+                        warnings.push(format!(
+                            "could not enter allow-list mode at start, using block_list: {e}"
+                        ));
+                        self.startup_issue = Some(format!(
+                            "allow-list mode was asked for at start but could not be entered, running in block-list mode ({e})"
+                        ));
+                    }
+                }
             }
         }
         warnings
@@ -323,7 +379,7 @@ impl<E: Enforcer> Controller<E> {
             return Ok(false);
         }
         self.enforcer.leave_allow_list()?;
-        self.pins.permits_gone(&self.cfg.rules);
+        self.filters.permits_gone(&self.cfg.rules);
         self.cfg.mode = Mode::BlockList;
         self.pending_until = None;
         self.revert_error = None;
@@ -333,6 +389,15 @@ impl<E: Enforcer> Controller<E> {
     /// Revert an unconfirmed allow-list mode, remove expired rules (and their filters).
     /// Returns true when the config changed.
     pub fn tick(&mut self, now: u64) -> bool {
+        let changed = self.expire(now);
+        // Schedules open and close here; failures are retried here.
+        let _ = self.reconcile_all(now);
+        changed
+    }
+
+    /// [`Self::tick`] without installing anything: what `panic` runs, so that it never waits
+    /// for a rule whose path does not answer.
+    fn expire(&mut self, now: u64) -> bool {
         self.collect_events(now);
         let mut mode_changed = false;
         if self.pending_until.is_some_and(|d| now >= d) {
@@ -361,7 +426,9 @@ impl<E: Enforcer> Controller<E> {
             .rules
             .retain(|r| !r.is_expired(now) || stuck.contains(&r.id));
         self.pins.retain(&self.cfg.rules);
-        self.cfg.rules.len() != before || mode_changed
+        self.filters.retain(&self.cfg.rules);
+        let pruned = self.cfg.prune_groups();
+        self.cfg.rules.len() != before || mode_changed || pruned
     }
 
     /// The one path for adding a rule: refuse unsupported, validate and store, enforce, roll back on failure.
@@ -369,34 +436,41 @@ impl<E: Enforcer> Controller<E> {
     ///
     /// `verified`: the pin was taken from the file in this very request. Any other pin (sent by
     /// a client, imported) grants nothing until the periodic check has read the file.
-    fn add_rule(&mut self, rule: Rule, verified: bool) -> Result<u64, String> {
+    fn add_rule(&mut self, rule: Rule, verified: bool, now: u64) -> Result<u64, String> {
         if let Some(why) = unsupported(&rule) {
             return Err(why.to_string());
         }
         let id = self.cfg.add(rule).map_err(|e| e.to_string())?;
-        let in_allow = self.cfg.mode == Mode::AllowList;
         if verified {
             if let Some(pin) = self.cfg.rules.last().and_then(|r| r.pin.clone()) {
                 self.pins.looked(id);
                 self.pins.set_verdict(id, Ok(pin.clone()), &pin);
             }
         }
-        let applied = match self.cfg.rules.last() {
-            None => Err("rule vanished".to_string()),
-            Some(r) if r.action == RuleAction::Block => self.enforcer.block(r),
-            Some(r) if in_allow && self.pins.may_grant(r) => {
-                let done = self.enforcer.allow(r);
-                if done.is_ok() {
-                    self.pins.permit_installed(r.id);
-                }
-                done
+        let Some(r) = self.cfg.rules.last().cloned() else {
+            return Err("rule vanished".to_string());
+        };
+        let applied = if !self.wanted(&r, now) {
+            if self.switched_on(&r, now) {
+                Ok(())
+            } else {
+                self.enforcer.check(&r)
             }
-            Some(_) => Ok(()),
+        } else {
+            let done = match r.action {
+                RuleAction::Block => self.enforcer.block(&r),
+                RuleAction::Allow => self.enforcer.allow(&r),
+            };
+            if done.is_ok() && managed(&r) {
+                self.filters.set(id, Installed::Filters);
+            }
+            done
         };
         match applied {
             Ok(()) => Ok(id),
             Err(e) => {
                 self.pins.forget(id);
+                self.filters.forget(id);
                 let _ = self.cfg.remove(id);
                 Err(format!("could not apply: {e}"))
             }
@@ -404,7 +478,7 @@ impl<E: Enforcer> Controller<E> {
     }
 
     /// `AddPinned`: take the pin from the file as it is now, then add the rule.
-    fn add_pinned(&mut self, mut rule: Rule) -> Result<u64, String> {
+    fn add_pinned(&mut self, mut rule: Rule, now: u64) -> Result<u64, String> {
         rule.pin = None;
         rule.validate().map_err(|e| e.to_string())?;
         let AppId::Exe(path) = &rule.app else {
@@ -415,7 +489,7 @@ impl<E: Enforcer> Controller<E> {
             .digest(path)
             .map_err(|e| format!("cannot pin: {e}"))?;
         rule.pin = Some(digest);
-        self.add_rule(rule, true)
+        self.add_rule(rule, true, now)
     }
 
     /// `Pin`: trust what the file of an existing rule contains now.
@@ -445,6 +519,7 @@ impl<E: Enforcer> Controller<E> {
             self.pins.looked(id);
             self.pins.set_verdict(id, read.clone(), pin);
             // A failure is retried by the periodic check.
+            self.filters.try_now(id);
             let _ = self.reconcile(id, now);
         }
         let digest = match read {
@@ -459,12 +534,10 @@ impl<E: Enforcer> Controller<E> {
                 false,
             );
         }
-        // An unpinned allow rule in allow-list mode already has its permit.
-        if rule.pin.is_none()
-            && rule.action == RuleAction::Allow
-            && self.cfg.mode == Mode::AllowList
-        {
-            self.pins.permit_installed(id);
+        // A rule that becomes managed with this pin already has the filters it should have.
+        // (One that waits for a rebuild stays marked.)
+        if !managed(&rule) && self.wanted(&rule, now) && self.filters.of(id) != Installed::Unsure {
+            self.filters.set(id, Installed::Filters);
         }
         let old = self.cfg.rules[i].pin.replace(digest.clone());
         // Read for this request: older results of the periodic check are stale.
@@ -475,8 +548,9 @@ impl<E: Enforcer> Controller<E> {
             Some(o) => format!("rule {id} pinned to the new file: {digest} (was {o})"),
             None => format!("rule {id} pinned: {digest}"),
         };
+        self.filters.try_now(id);
         match self.reconcile(id, now) {
-            Some(why) if !self.pins.is_granted(id) => {
+            Some(why) if self.filters.of(id) != Installed::Filters => {
                 (Response::err(format!("{message}; {why}")), true)
             }
             _ => (Response::ok(message), true),
@@ -529,7 +603,7 @@ impl<E: Enforcer> Controller<E> {
                 skipped = skipped.saturating_add(1);
                 continue;
             }
-            match self.add_rule(rule, false) {
+            match self.add_rule(rule, false, now) {
                 Ok(id) => added.push(id),
                 Err(e) => {
                     let mut stuck = 0usize;
@@ -538,8 +612,11 @@ impl<E: Enforcer> Controller<E> {
                         // live filter, and the user can remove it (or panic) later.
                         if self.enforcer.unblock(*id).is_ok() {
                             self.pins.forget(*id);
+                            self.filters.forget(*id);
                             let _ = self.cfg.remove(*id);
                         } else {
+                            self.filters
+                                .damaged(*id, "its filters could not be deleted");
                             stuck += 1;
                         }
                     }
@@ -598,7 +675,8 @@ impl<E: Enforcer> Controller<E> {
         }
         // Pinned rules are left out here and granted by the check that follows at once.
         self.pins.forget_verdicts(&self.cfg.rules);
-        if let Err(e) = self.enforcer.enter_allow_list(&self.allow_rules(now)) {
+        let granted = self.allow_rules(now);
+        if let Err(e) = self.enforcer.enter_allow_list(&granted) {
             return (
                 Response::err(format!(
                     "could not enter allow-list mode, staying in block_list: {e}"
@@ -606,6 +684,7 @@ impl<E: Enforcer> Controller<E> {
                 false,
             );
         }
+        self.mark_entered(&granted);
         self.cfg.mode = Mode::AllowList;
         self.pending_until = Some(now.saturating_add(ALLOW_LIST_CONFIRM_SECS));
         self.revert_error = None;
@@ -656,7 +735,9 @@ impl<E: Enforcer> Controller<E> {
         match self.enforcer.panic() {
             Ok(n) => {
                 self.cfg.rules.clear();
+                self.cfg.disabled_groups.clear();
                 self.pins = Pins::default();
+                self.filters = Filters::default();
                 self.cfg.mode = Mode::BlockList;
                 self.pending_until = None;
                 self.revert_error = None;
@@ -667,7 +748,7 @@ impl<E: Enforcer> Controller<E> {
                 )
             }
             Err(e) if was_allow && left.is_ok() => {
-                self.pins.permits_gone(&self.cfg.rules);
+                self.filters.permits_gone(&self.cfg.rules);
                 self.panic_failed = true;
                 self.cfg.mode = Mode::BlockList;
                 self.pending_until = None;
@@ -718,8 +799,11 @@ impl<E: Enforcer> Controller<E> {
         if let Some(e) = &self.revert_error {
             parts.push(format!("could not leave allow-list mode ({e}), retrying"));
         }
-        if let Some(p) = self.pins.summary(&self.cfg.rules) {
+        if let Some(p) = self.pins.summary(&self.cfg.rules, &self.filters) {
             parts.push(p);
+        }
+        if let Some(f) = self.filters.summary() {
+            parts.push(f);
         }
         (!parts.is_empty()).then(|| parts.join("; "))
     }
@@ -752,8 +836,17 @@ impl<E: Enforcer> Controller<E> {
                 ", WARNING: could not leave allow-list mode ({e}); retrying every second, `netgate panic` also works"
             ));
         }
-        if let Some(p) = self.pins.summary(&self.cfg.rules) {
+        let off = self.switched_off(now).len();
+        if off > 0 {
+            s.push_str(&format!(
+                ", {off} rule(s) switched off now by their schedule or group"
+            ));
+        }
+        if let Some(p) = self.pins.summary(&self.cfg.rules, &self.filters) {
             s.push_str(&format!(", WARNING: {p}"));
+        }
+        if let Some(f) = self.filters.summary() {
+            s.push_str(&format!(", WARNING: {f}"));
         }
         s
     }
@@ -779,7 +872,11 @@ impl<E: Enforcer> Controller<E> {
 
     /// Returns the response and whether the config must be saved (use [`Self::config_to_save`]).
     pub fn handle(&mut self, req: Request, now: u64) -> (Response, bool) {
-        let mut changed = self.tick(now);
+        let mut changed = if req == Request::Panic {
+            self.expire(now)
+        } else {
+            self.tick(now)
+        };
         let resp = match req {
             Request::Status => Response::ok(self.status(now)),
             Request::List => Response::State {
@@ -788,13 +885,15 @@ impl<E: Enforcer> Controller<E> {
                 pending_secs: self.pending_secs_left(now),
                 instance: self.instance,
                 warning: self.warning(now),
-                pin_problems: self.pins.problems(&self.cfg.rules),
+                pin_problems: self.pins.problems(&self.cfg.rules, &self.filters),
+                disabled_groups: self.cfg.disabled_groups.clone(),
+                switched_off: self.switched_off(now),
             },
             // A rule that is already over would be reported as added and vanish at the next tick.
             Request::Add { rule } | Request::AddPinned { rule } if rule.is_expired(now) => {
                 Response::err("rule has already expired (its end time is in the past)")
             }
-            Request::Add { rule } => match self.add_rule(rule, false) {
+            Request::Add { rule } => match self.add_rule(rule, false, now) {
                 Ok(id) => {
                     changed = true;
                     self.apps.forget_ruled(&self.cfg.rules, now);
@@ -802,7 +901,7 @@ impl<E: Enforcer> Controller<E> {
                 }
                 Err(e) => Response::err(e),
             },
-            Request::AddPinned { rule } => match self.add_pinned(rule) {
+            Request::AddPinned { rule } => match self.add_pinned(rule, now) {
                 Ok(id) => {
                     changed = true;
                     self.apps.forget_ruled(&self.cfg.rules, now);
@@ -836,14 +935,20 @@ impl<E: Enforcer> Controller<E> {
                         Ok(()) => match self.cfg.remove(id) {
                             Ok(_) => {
                                 self.pins.forget(id);
+                                self.filters.forget(id);
                                 changed = true;
                                 Response::ok(format!("rule {id} removed"))
                             }
                             Err(e) => Response::err(e.to_string()),
                         },
-                        Err(e) => Response::err(format!(
-                            "rule {id} NOT removed, its filter could not be deleted (try again): {e}"
-                        )),
+                        Err(e) => {
+                            // Some filters may be gone already: rebuilt by the next round.
+                            self.filters
+                                .damaged(id, &format!("could not delete its filters: {e}"));
+                            Response::err(format!(
+                                "rule {id} NOT removed, its filter could not be deleted (try again): {e}"
+                            ))
+                        }
                     }
                 }
             }
@@ -879,6 +984,16 @@ impl<E: Enforcer> Controller<E> {
                     .map(|l| l.since(after, 500))
                     .unwrap_or_default(),
             },
+            Request::GroupSet { name, enabled } => {
+                let (r, c) = self.group_set(&name, enabled, now);
+                changed |= c;
+                r
+            }
+            Request::GroupRemove { name } => {
+                let (r, c) = self.group_remove(&name);
+                changed |= c;
+                r
+            }
             Request::Apps => self.apps_reply(now),
             Request::AppsTrack { on } => self.set_tracking(on, now),
             Request::AppsIgnore { path } => match self.apps.ignore(&path) {
@@ -919,8 +1034,12 @@ pub(crate) mod tests {
         pub(crate) fail_block: bool,
         fail_enter: bool,
         fail_leave: bool,
-        fail_panic: bool,
+        pub(crate) fail_panic: bool,
         pub(crate) fail_unblock: bool,
+        /// `unblock` deletes the filters and still reports a failure.
+        pub(crate) partial_unblock: bool,
+        pub(crate) fail_check: bool,
+        pub(crate) block_calls: u32,
         /// True while block-all and the fixed permits are installed.
         in_allow: bool,
         enter_calls: u32,
@@ -930,6 +1049,7 @@ pub(crate) mod tests {
     }
     impl Enforcer for Fake {
         fn block(&mut self, r: &Rule) -> Result<(), String> {
+            self.block_calls += 1;
             if self.fail_block {
                 return Err("boom".into());
             }
@@ -946,6 +1066,10 @@ pub(crate) mod tests {
             Ok(())
         }
         fn unblock(&mut self, id: u64) -> Result<(), String> {
+            if self.partial_unblock {
+                self.live.remove(&id);
+                return Err("unblock failed part way".into());
+            }
             if self.fail_unblock {
                 return Err("unblock failed".into());
             }
@@ -977,6 +1101,13 @@ pub(crate) mod tests {
             }
             Ok(())
         }
+        fn check(&mut self, _: &Rule) -> Result<(), String> {
+            if self.fail_check {
+                Err("no such file".into())
+            } else {
+                Ok(())
+            }
+        }
         fn digest(&mut self, path: &str) -> Result<String, String> {
             self.files
                 .get(path)
@@ -1004,6 +1135,8 @@ pub(crate) mod tests {
             scope: Scope::default(),
             expires_at: None,
             pin: None,
+            group: None,
+            schedule: None,
         }
     }
 
@@ -1729,6 +1862,9 @@ pub(crate) mod tests {
             }
             fn digest(&mut self, _: &str) -> Result<String, String> {
                 Err("unused".into())
+            }
+            fn check(&mut self, _: &Rule) -> Result<(), String> {
+                Ok(())
             }
         }
         let mut c = Controller::new(Config::default(), Flaky(BTreeSet::new(), 0));

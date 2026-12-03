@@ -1918,6 +1918,7 @@ version = "0.0.1"
 dependencies = [
  "netgate-core",
  "serde_json",
+ "windows",
 ]
 
 [[package]]

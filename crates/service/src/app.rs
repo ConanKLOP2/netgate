@@ -222,6 +222,11 @@ impl Enforcer for WfpEnforcer {
         Ok(())
     }
 
+    fn check(&mut self, rule: &Rule) -> Result<(), String> {
+        let (target, _) = app_args(rule)?;
+        netgate_wfp::check_target(&target).map_err(|e| e.to_string())
+    }
+
     fn digest(&mut self, path: &str) -> Result<String, String> {
         match self.prepared.take() {
             Some((p, read)) if p == path => read,
@@ -253,6 +258,14 @@ fn now() -> u64 {
         (wall, std::time::Instant::now())
     });
     wall.saturating_add(start.elapsed().as_secs())
+}
+
+/// The system's wall clock, for schedules: unlike [`now`] it follows corrections of the clock.
+/// Changing the system time needs privileges (unlike the time zone, which schedules ignore).
+fn wall_clock() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn config_path() -> Result<PathBuf, String> {
@@ -426,6 +439,7 @@ fn spawn_timer(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, cfg_path: PathBuf, apps
             let apps = {
                 // A poisoned lock still holds a usable controller: keep reverting and expiring.
                 let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
+                c.set_wall_clock(wall_clock());
                 if c.tick(now()) {
                     let _ = c.config_to_save().save(&cfg_path);
                 }
@@ -486,6 +500,7 @@ pub fn run() -> Result<(), String> {
     ctl.events = log;
     ctl.apps = apps;
     ctl.instance = now();
+    ctl.set_wall_clock(wall_clock());
     for w in ctl.startup(now()) {
         eprintln!("warning: {w}");
     }
@@ -741,6 +756,7 @@ fn dispatch(
     // After a panic elsewhere the state is still the best we have, and `panic` must keep working.
     let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
     c.enforcer.prepared = prepared;
+    c.set_wall_clock(wall_clock());
     let (resp, changed) = c.handle(req, now());
     c.enforcer.prepared = None;
     if changed {
