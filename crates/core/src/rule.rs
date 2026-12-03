@@ -2,6 +2,7 @@
 
 use crate::addr::{deserialize_addr_list, AddrError, AddrSpec, MAX_ADDRS};
 use crate::path::{validate_exe_path, PathError};
+use crate::schedule::{Schedule, ScheduleError};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -152,6 +153,20 @@ pub struct Rule {
     /// file when unset, so files without pins stay readable by older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
+    /// Name of a group; the rules of a group can be switched off and on together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Weekly window outside which the rule has no effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<Schedule>,
+}
+
+/// Longest group name.
+pub const MAX_GROUP: usize = 64;
+
+/// Group names are compared ignoring ASCII case.
+pub fn valid_group(s: &str) -> bool {
+    valid_name(s) && s.len() <= MAX_GROUP
 }
 
 /// Length of a pin: a SHA-256 digest in hex.
@@ -171,6 +186,7 @@ pub enum RuleError {
     BadPin,
     /// Only an exe rule has a file to pin.
     PinNotExe,
+    Schedule(ScheduleError),
 }
 
 impl fmt::Display for RuleError {
@@ -184,6 +200,7 @@ impl fmt::Display for RuleError {
             Self::Addr(e) => write!(f, "{e}"),
             Self::BadPin => write!(f, "a pin is {PIN_LEN} hex digits (SHA-256)"),
             Self::PinNotExe => write!(f, "only an exe rule can be pinned to a file"),
+            Self::Schedule(e) => write!(f, "schedule: {e}"),
             Self::TooManyAddrs => write!(f, "at most {MAX_ADDRS} addresses per list"),
         }
     }
@@ -206,6 +223,12 @@ impl Rule {
             AppId::Package(n) if !valid_name(n) => return Err(RuleError::BadName("package")),
             AppId::Service(n) if !valid_name(n) => return Err(RuleError::BadName("service")),
             _ => {}
+        }
+        if self.group.as_deref().is_some_and(|g| !valid_group(g)) {
+            return Err(RuleError::BadName("group"));
+        }
+        if let Some(s) = &self.schedule {
+            s.validate().map_err(RuleError::Schedule)?;
         }
         if let Some(pin) = &mut self.pin {
             if !matches!(self.app, AppId::Exe(_)) {
@@ -274,6 +297,8 @@ mod tests {
             scope: Scope::default(),
             expires_at: None,
             pin: None,
+            group: None,
+            schedule: None,
         }
     }
 
@@ -305,6 +330,30 @@ mod tests {
         assert_eq!(r.validate(), Err(RuleError::PortRange));
         r.scope.remote_port = Some((9, 5));
         assert_eq!(r.validate(), Err(RuleError::PortRange));
+    }
+
+    #[test]
+    fn group_and_schedule_are_checked_and_left_out_when_unset() {
+        let mut r = rule(AppId::Service("x".into()));
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(
+            !json.contains("group") && !json.contains("schedule"),
+            "{json}"
+        );
+        for bad in ["", "a b", &"g".repeat(MAX_GROUP + 1)] {
+            r.group = Some(bad.to_string());
+            assert_eq!(r.validate(), Err(RuleError::BadName("group")), "{bad:?}");
+        }
+        r.group = Some("games".into());
+        r.schedule = Some(Schedule {
+            days: 0,
+            start: 0,
+            end: 1,
+            utc_offset: 0,
+        });
+        assert!(matches!(r.validate(), Err(RuleError::Schedule(_))));
+        let typo = r#"{"id":1,"app":{"kind":"service","value":"x"},"direction":"both","action":"block","schedule":{"days":1,"start":0,"end":1,"utc_offset":0,"ofset":1}}"#;
+        assert!(serde_json::from_str::<Rule>(typo).is_err());
     }
 
     #[test]
@@ -394,6 +443,8 @@ mod tests {
             },
             expires_at: None,
             pin: None,
+            group: None,
+            schedule: None,
         };
         r.validate().unwrap();
         assert_eq!(r.scope.remote_addr, vec![spec("1.2.3.4")]);

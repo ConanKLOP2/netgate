@@ -1648,6 +1648,8 @@ mod render_tests {
             scope: netgate_core::Scope::default(),
             expires_at,
             pin: None,
+            group: None,
+            schedule: None,
         }
     }
 

@@ -1,0 +1,559 @@
+//! Which rules should have filters right now, and bringing the system in line with that.
+//!
+//! Most rules have their filters from the moment they are added. A *managed* rule's filters come
+//! and go while it exists: it has a schedule, belongs to a group (which can be switched off), or
+//! is a pinned allow rule. For those the controller remembers what is installed and
+//! [`Controller::reconcile`] adds or removes filters; a failure is kept and retried.
+
+use crate::config::{Mode, MAX_DISABLED_GROUPS};
+use crate::proto::{Controller, Enforcer, Response};
+use crate::rule::{Rule, RuleAction};
+use std::collections::{BTreeMap, HashMap};
+
+/// Most rules named in the warning text.
+const NAMED_IN_SUMMARY: usize = 8;
+
+/// What is installed for a managed rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Installed {
+    #[default]
+    Nothing,
+    Filters,
+    /// A change failed: some filters may be live. Rebuilt from nothing before they count.
+    Unsure,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Filters {
+    state: HashMap<u64, Installed>,
+    /// Rules whose last change failed, with the reason.
+    failed: BTreeMap<u64, String>,
+}
+
+impl Filters {
+    pub(crate) fn of(&self, id: u64) -> Installed {
+        self.state.get(&id).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn set(&mut self, id: u64, s: Installed) {
+        self.state.insert(id, s);
+        if s != Installed::Unsure {
+            self.failed.remove(&id);
+        }
+    }
+
+    fn fail(&mut self, id: u64, why: String) {
+        self.state.insert(id, Installed::Unsure);
+        self.failed.insert(id, why);
+    }
+
+    /// Allow-list mode was left: no allow filter exists any more.
+    pub(crate) fn permits_gone(&mut self, rules: &[Rule]) {
+        for r in rules.iter().filter(|r| r.action == RuleAction::Allow) {
+            if self.state.contains_key(&r.id) {
+                self.set(r.id, Installed::Nothing);
+            }
+        }
+    }
+
+    pub(crate) fn forget(&mut self, id: u64) {
+        self.state.remove(&id);
+        self.failed.remove(&id);
+    }
+
+    pub(crate) fn retain(&mut self, rules: &[Rule]) {
+        self.state.retain(|id, _| rules.iter().any(|r| r.id == *id));
+        self.failed
+            .retain(|id, _| rules.iter().any(|r| r.id == *id));
+    }
+
+    pub(crate) fn summary(&self) -> Option<String> {
+        if self.failed.is_empty() {
+            return None;
+        }
+        let mut ids: Vec<String> = self
+            .failed
+            .keys()
+            .take(NAMED_IN_SUMMARY)
+            .map(ToString::to_string)
+            .collect();
+        if self.failed.len() > NAMED_IN_SUMMARY {
+            ids.push("...".into());
+        }
+        let first = self.failed.values().next().cloned().unwrap_or_default();
+        Some(format!(
+            "{} rule(s) could not be put in or out of force (rule {}): {first}; retrying, `netgate panic` also works",
+            self.failed.len(),
+            ids.join(", ")
+        ))
+    }
+}
+
+pub(crate) fn managed(r: &Rule) -> bool {
+    r.schedule.is_some() || r.group.is_some() || (r.pin.is_some() && r.action == RuleAction::Allow)
+}
+
+impl<E: Enforcer> Controller<E> {
+    /// Sets the wall clock schedules are judged by. Without it the time of the request is used.
+    pub fn set_wall_clock(&mut self, unix: u64) {
+        self.wall = Some(unix);
+    }
+
+    /// Whether the rule's schedule and group let it be in force now.
+    pub(crate) fn switched_on(&self, r: &Rule, now: u64) -> bool {
+        let in_window = r
+            .schedule
+            .is_none_or(|s| s.active_at(self.wall.unwrap_or(now)));
+        let group_on = r
+            .group
+            .as_ref()
+            .is_none_or(|g| !self.cfg.is_group_disabled(g));
+        in_window && group_on
+    }
+
+    /// Whether the rule should have filters now.
+    pub(crate) fn wanted(&self, r: &Rule, now: u64) -> bool {
+        !r.is_expired(now)
+            && self.switched_on(r, now)
+            && (r.action == RuleAction::Block
+                || (self.cfg.mode == Mode::AllowList && self.pins.may_grant(r)))
+    }
+
+    /// Ids of stored rules that are off because of their schedule or group.
+    pub(crate) fn switched_off(&self, now: u64) -> Vec<u64> {
+        self.cfg
+            .rules
+            .iter()
+            .filter(|r| !self.switched_on(r, now))
+            .map(|r| r.id)
+            .collect()
+    }
+
+    /// Brings the filters of one managed rule in line with [`Self::wanted`]. Returns why that
+    /// failed, if it did (the next round retries).
+    pub(crate) fn reconcile(&mut self, id: u64, now: u64) -> Option<String> {
+        let rule = self
+            .cfg
+            .rules
+            .iter()
+            .find(|r| r.id == id && managed(r))?
+            .clone();
+        // An expired rule belongs to `tick`.
+        if rule.is_expired(now) {
+            return None;
+        }
+        let have = self.filters.of(id);
+        if !self.wanted(&rule, now) {
+            if have == Installed::Nothing {
+                return None;
+            }
+            return match self.enforcer.unblock(id) {
+                Ok(()) => {
+                    self.filters.set(id, Installed::Nothing);
+                    None
+                }
+                Err(e) => {
+                    let why = format!("rule {id}: could not withdraw its filters: {e}");
+                    self.filters.fail(id, why.clone());
+                    Some(why)
+                }
+            };
+        }
+        if have == Installed::Filters {
+            return None;
+        }
+        // Never add permits while allow-list mode is on its way out, and nothing at all while a
+        // panic that did not finish waits to be run again.
+        if rule.action == RuleAction::Allow && self.pending_secs_left(now) == Some(0) {
+            return Some(format!(
+                "rule {id}: not granted, allow-list mode is reverting"
+            ));
+        }
+        if self.panic_unfinished() {
+            return Some(format!(
+                "rule {id}: not installed, the last panic did not finish"
+            ));
+        }
+        // Start from nothing: a failed change may have left some of the filters.
+        let done = self.enforcer.unblock(id).and_then(|()| match rule.action {
+            RuleAction::Block => self.enforcer.block(&rule),
+            RuleAction::Allow => self.enforcer.allow(&rule),
+        });
+        match done {
+            Ok(()) => {
+                self.filters.set(id, Installed::Filters);
+                None
+            }
+            Err(e) => {
+                let why = format!("rule {id}: could not install its filters: {e}");
+                self.filters.fail(id, why.clone());
+                Some(why)
+            }
+        }
+    }
+
+    /// Reconciles every managed rule. Returns the failures.
+    pub(crate) fn reconcile_all(&mut self, now: u64) -> Vec<String> {
+        let ids: Vec<u64> = self
+            .cfg
+            .rules
+            .iter()
+            .filter(|r| managed(r))
+            .map(|r| r.id)
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| self.reconcile(id, now))
+            .collect()
+    }
+
+    /// Allow-list filters were just installed for `granted`.
+    pub(crate) fn mark_entered(&mut self, granted: &[Rule]) {
+        for r in granted.iter().filter(|r| managed(r)) {
+            self.filters.set(r.id, Installed::Filters);
+        }
+    }
+
+    /// `GroupSet`: switch every rule of a group on or off.
+    pub(crate) fn group_set(&mut self, name: &str, enabled: bool, now: u64) -> (Response, bool) {
+        let members: Vec<u64> = self.cfg.group_members(name);
+        if members.is_empty() {
+            return (Response::err(format!("no rule is in group {name}")), false);
+        }
+        let was = self.cfg.is_group_disabled(name);
+        if enabled {
+            self.cfg
+                .disabled_groups
+                .retain(|g| !g.eq_ignore_ascii_case(name));
+        } else if !was {
+            if self.cfg.disabled_groups.len() >= MAX_DISABLED_GROUPS {
+                return (
+                    Response::err(format!(
+                        "at most {MAX_DISABLED_GROUPS} groups can be switched off"
+                    )),
+                    false,
+                );
+            }
+            self.cfg.disabled_groups.push(name.to_string());
+        }
+        let failures: Vec<String> = members
+            .iter()
+            .filter_map(|id| self.reconcile(*id, now))
+            .collect();
+        let word = if enabled { "on" } else { "off" };
+        let message = format!("group {name} {word}: {} rule(s)", members.len());
+        match failures.first() {
+            Some(f) => (Response::err(format!("{message}; {f}")), was == enabled),
+            None => (Response::ok(message), was == enabled),
+        }
+    }
+
+    /// `GroupRemove`: remove every rule of a group; one whose filters stay is kept.
+    pub(crate) fn group_remove(&mut self, name: &str) -> (Response, bool) {
+        let members = self.cfg.group_members(name);
+        if members.is_empty() {
+            return (Response::err(format!("no rule is in group {name}")), false);
+        }
+        let mut removed = 0usize;
+        let mut kept = None;
+        for id in &members {
+            match self.enforcer.unblock(*id) {
+                Ok(()) => {
+                    if self.cfg.remove(*id).is_ok() {
+                        self.pins.forget(*id);
+                        self.filters.forget(*id);
+                        removed += 1;
+                    }
+                }
+                Err(e) => kept = Some(format!("rule {id}: {e}")),
+            }
+        }
+        self.cfg.prune_groups();
+        let message = format!("group {name}: {removed} rule(s) removed");
+        match kept {
+            Some(k) => (
+                Response::err(format!(
+                    "{message}, {} NOT removed, their filters could not be deleted (try again): {k}",
+                    members.len() - removed
+                )),
+                removed > 0,
+            ),
+            None => (Response::ok(message), true),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::tests::{ctl, exe_rule, Fake};
+    use crate::proto::Request;
+    use crate::schedule::Schedule;
+
+    /// Monday 2026-11-30 00:00 UTC.
+    const MONDAY: u64 = 1_795_996_800;
+
+    fn hours(h: &str) -> Schedule {
+        let (start, end) = Schedule::parse_hours(h).unwrap();
+        Schedule {
+            days: crate::schedule::ALL_DAYS,
+            start,
+            end,
+            utc_offset: 0,
+        }
+    }
+
+    fn scheduled(action: RuleAction) -> Rule {
+        let mut r = exe_rule(r"C:\a.exe");
+        r.action = action;
+        r.schedule = Some(hours("08:00-09:00"));
+        r
+    }
+
+    fn grouped(p: &str, g: &str) -> Rule {
+        let mut r = exe_rule(p);
+        r.group = Some(g.into());
+        r
+    }
+
+    fn add(c: &mut Controller<Fake>, r: Rule, now: u64) {
+        let (resp, _) = c.handle(Request::Add { rule: r }, now);
+        assert!(matches!(resp, Response::Ok { .. }), "{resp:?}");
+    }
+
+    fn enter(c: &mut Controller<Fake>, now: u64) {
+        let (resp, _) = c.handle(
+            Request::SetMode {
+                mode: Mode::AllowList,
+                confirm: true,
+            },
+            now,
+        );
+        assert!(matches!(resp, Response::Ok { .. }), "{resp:?}");
+        c.handle(Request::ConfirmMode, now);
+    }
+
+    #[test]
+    fn a_scheduled_block_rule_comes_and_goes() {
+        let mut c = ctl();
+        add(&mut c, scheduled(RuleAction::Block), MONDAY);
+        assert!(c.enforcer.live.is_empty());
+        c.tick(MONDAY + 8 * 3600);
+        assert!(c.enforcer.live.contains(&1));
+        c.tick(MONDAY + 9 * 3600);
+        assert!(c.enforcer.live.is_empty());
+        c.tick(MONDAY + 86_400 + 8 * 3600 + 60);
+        assert!(c.enforcer.live.contains(&1), "the next day again");
+    }
+
+    #[test]
+    fn the_wall_clock_decides_the_window_when_set() {
+        let mut c = ctl();
+        c.set_wall_clock(MONDAY + 8 * 3600);
+        add(&mut c, scheduled(RuleAction::Block), 5);
+        assert!(c.enforcer.live.contains(&1));
+        c.set_wall_clock(MONDAY + 10 * 3600);
+        c.tick(6);
+        assert!(c.enforcer.live.is_empty());
+    }
+
+    #[test]
+    fn a_scheduled_allow_rule_grants_only_in_its_window_and_in_allow_list_mode() {
+        let mut c = ctl();
+        add(&mut c, scheduled(RuleAction::Allow), MONDAY);
+        c.tick(MONDAY + 8 * 3600);
+        assert!(c.enforcer.live.is_empty(), "block-list mode");
+        enter(&mut c, MONDAY + 8 * 3600);
+        assert!(c.enforcer.live.contains(&1));
+        c.tick(MONDAY + 9 * 3600);
+        assert!(!c.enforcer.live.contains(&1));
+        c.tick(MONDAY + 86_400 + 8 * 3600);
+        assert!(c.enforcer.live.contains(&1));
+        c.handle(
+            Request::SetMode {
+                mode: Mode::BlockList,
+                confirm: false,
+            },
+            MONDAY + 86_400 + 8 * 3600,
+        );
+        c.tick(MONDAY + 86_400 + 8 * 3600 + 1);
+        assert!(c.enforcer.live.is_empty());
+    }
+
+    #[test]
+    fn entering_allow_list_outside_the_window_grants_nothing() {
+        let mut c = ctl();
+        add(&mut c, scheduled(RuleAction::Allow), MONDAY);
+        enter(&mut c, MONDAY);
+        assert!(c.enforcer.live.is_empty());
+    }
+
+    #[test]
+    fn a_group_switches_its_rules_off_and_on() {
+        let mut c = ctl();
+        add(&mut c, grouped(r"C:\a.exe", "games"), 0);
+        add(&mut c, grouped(r"C:\b.exe", "Games"), 0);
+        add(&mut c, exe_rule(r"C:\c.exe"), 0);
+        let (resp, changed) = c.handle(
+            Request::GroupSet {
+                name: "GAMES".into(),
+                enabled: false,
+            },
+            1,
+        );
+        assert!(changed && matches!(resp, Response::Ok { .. }), "{resp:?}");
+        assert_eq!(c.enforcer.live.iter().copied().collect::<Vec<_>>(), vec![3]);
+        assert_eq!(c.switched_off(1), vec![1, 2]);
+        // A rule added to a switched-off group is stored, not installed.
+        add(&mut c, grouped(r"C:\d.exe", "games"), 2);
+        assert!(!c.enforcer.live.contains(&4));
+        c.handle(
+            Request::GroupSet {
+                name: "games".into(),
+                enabled: true,
+            },
+            3,
+        );
+        assert_eq!(c.enforcer.live.len(), 4);
+        assert!(c.cfg.disabled_groups.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_group_is_refused() {
+        let mut c = ctl();
+        let (resp, changed) = c.handle(
+            Request::GroupSet {
+                name: "x".into(),
+                enabled: false,
+            },
+            0,
+        );
+        assert!(!changed && matches!(resp, Response::Error { .. }));
+        let (resp, _) = c.handle(Request::GroupRemove { name: "x".into() }, 0);
+        assert!(matches!(resp, Response::Error { .. }));
+    }
+
+    #[test]
+    fn removing_a_group_removes_its_rules_and_forgets_the_switch() {
+        let mut c = ctl();
+        add(&mut c, grouped(r"C:\a.exe", "g"), 0);
+        add(&mut c, exe_rule(r"C:\c.exe"), 0);
+        c.handle(
+            Request::GroupSet {
+                name: "g".into(),
+                enabled: false,
+            },
+            0,
+        );
+        let (resp, changed) = c.handle(Request::GroupRemove { name: "g".into() }, 0);
+        assert!(changed && matches!(resp, Response::Ok { .. }), "{resp:?}");
+        assert_eq!(c.cfg.rules.len(), 1);
+        assert!(c.cfg.disabled_groups.is_empty());
+    }
+
+    #[test]
+    fn removing_the_last_rule_of_a_group_forgets_the_switch() {
+        let mut c = ctl();
+        add(&mut c, grouped(r"C:\a.exe", "g"), 0);
+        c.handle(
+            Request::GroupSet {
+                name: "g".into(),
+                enabled: false,
+            },
+            0,
+        );
+        c.handle(Request::Remove { id: 1 }, 0);
+        c.tick(1);
+        assert!(c.cfg.disabled_groups.is_empty());
+    }
+
+    #[test]
+    fn a_filter_that_cannot_be_removed_is_reported_and_retried() {
+        let mut c = ctl();
+        add(&mut c, grouped(r"C:\a.exe", "g"), 0);
+        c.enforcer.fail_unblock = true;
+        let (resp, changed) = c.handle(
+            Request::GroupSet {
+                name: "g".into(),
+                enabled: false,
+            },
+            0,
+        );
+        assert!(
+            changed && matches!(resp, Response::Error { .. }),
+            "{resp:?}"
+        );
+        assert!(c.enforcer.live.contains(&1));
+        assert!(matches!(
+            c.handle(Request::Status, 1).0,
+            Response::Ok { ref message } if message.contains("could not be put in or out of force")
+        ));
+        c.enforcer.fail_unblock = false;
+        c.tick(2);
+        assert!(c.enforcer.live.is_empty());
+        assert!(c.filters.summary().is_none());
+    }
+
+    #[test]
+    fn a_block_rule_that_cannot_be_installed_when_its_window_opens_is_retried() {
+        let mut c = ctl();
+        add(&mut c, scheduled(RuleAction::Block), MONDAY);
+        c.enforcer.fail_block = true;
+        c.tick(MONDAY + 8 * 3600);
+        assert!(c.filters.summary().is_some());
+        c.enforcer.fail_block = false;
+        c.tick(MONDAY + 8 * 3600 + 1);
+        assert!(c.enforcer.live.contains(&1));
+        assert!(c.filters.summary().is_none());
+    }
+
+    #[test]
+    fn startup_installs_only_what_is_switched_on() {
+        let mut c = ctl();
+        c.cfg.add(scheduled(RuleAction::Block)).unwrap();
+        c.cfg.add(grouped(r"C:\b.exe", "g")).unwrap();
+        c.cfg.disabled_groups.push("g".into());
+        c.cfg.add(grouped(r"C:\c.exe", "h")).unwrap();
+        assert!(c.startup(MONDAY).is_empty());
+        assert_eq!(c.enforcer.live.iter().copied().collect::<Vec<_>>(), vec![3]);
+        c.tick(MONDAY + 8 * 3600);
+        assert_eq!(c.enforcer.live.len(), 2);
+    }
+
+    #[test]
+    fn nothing_is_installed_again_after_a_panic_that_did_not_finish() {
+        let mut c = ctl();
+        add(&mut c, grouped(r"C:\a.exe", "g"), 0);
+        c.handle(
+            Request::GroupSet {
+                name: "g".into(),
+                enabled: false,
+            },
+            0,
+        );
+        c.enforcer.fail_panic = true;
+        c.handle(Request::Panic, 0);
+        c.handle(
+            Request::GroupSet {
+                name: "g".into(),
+                enabled: true,
+            },
+            0,
+        );
+        assert!(c.enforcer.live.is_empty());
+    }
+
+    #[test]
+    fn panic_forgets_groups() {
+        let mut c = ctl();
+        add(&mut c, grouped(r"C:\a.exe", "g"), 0);
+        c.handle(
+            Request::GroupSet {
+                name: "g".into(),
+                enabled: false,
+            },
+            0,
+        );
+        c.handle(Request::Panic, 0);
+        assert!(c.cfg.disabled_groups.is_empty() && c.cfg.rules.is_empty());
+    }
+}

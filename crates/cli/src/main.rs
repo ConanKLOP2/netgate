@@ -385,6 +385,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 scope: scope.clone(),
                 expires_at: None,
                 pin: None,
+                group: None,
+                schedule: None,
             };
             probe.validate().map_err(|e| e.to_string())?;
             if saw_allow && saw_block {
@@ -402,6 +404,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 scope,
                 expires_at,
                 pin: None,
+                group: None,
+                schedule: None,
             };
             if !pin {
                 Ok(Request::Add { rule })
@@ -775,6 +779,8 @@ mod tests {
             scope: Scope::default(),
             expires_at: None,
             pin: Some("0123456789abcdef".repeat(4)),
+            group: None,
+            schedule: None,
         };
         assert!(rule_line(&r, Mode::AllowList).contains("pinned 0123456789ab "));
         let p = [PinProblem {
@@ -849,6 +855,8 @@ mod tests {
             scope: Scope::default(),
             expires_at: None,
             pin: None,
+            group: None,
+            schedule: None,
         };
         assert!(rule_line(&r, Mode::BlockList).contains("inactive"));
         assert!(!rule_line(&r, Mode::AllowList).contains("inactive"));

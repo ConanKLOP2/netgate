@@ -10,6 +10,8 @@ use std::path::Path;
 pub const CONFIG_VERSION: u32 = 1;
 /// Most rules that may carry a pin: each pinned file is read and hashed by the service.
 pub const MAX_PINNED: usize = 256;
+/// Most groups that can be switched off at once.
+pub const MAX_DISABLED_GROUPS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +33,9 @@ pub struct Config {
     /// anyone had a chance to confirm.
     #[serde(default)]
     pub allow_list_at_start: bool,
+    /// Groups whose rules have no effect for now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_groups: Vec<String>,
 }
 
 impl Default for Config {
@@ -41,6 +46,7 @@ impl Default for Config {
             next_id: 1,
             rules: Vec::new(),
             allow_list_at_start: false,
+            disabled_groups: Vec::new(),
         }
     }
 }
@@ -86,6 +92,37 @@ impl Config {
         Ok(id)
     }
 
+    pub fn is_group_disabled(&self, name: &str) -> bool {
+        self.disabled_groups
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case(name))
+    }
+
+    /// Ids of the rules in a group.
+    pub fn group_members(&self, name: &str) -> Vec<u64> {
+        self.rules
+            .iter()
+            .filter(|r| {
+                r.group
+                    .as_ref()
+                    .is_some_and(|g| g.eq_ignore_ascii_case(name))
+            })
+            .map(|r| r.id)
+            .collect()
+    }
+
+    /// Drops the switch of a group that has no rule any more. True when one was dropped.
+    pub fn prune_groups(&mut self) -> bool {
+        let before = self.disabled_groups.len();
+        let rules = &self.rules;
+        self.disabled_groups.retain(|d| {
+            rules
+                .iter()
+                .any(|r| r.group.as_ref().is_some_and(|g| g.eq_ignore_ascii_case(d)))
+        });
+        self.disabled_groups.len() != before
+    }
+
     pub fn pinned_count(&self) -> usize {
         self.rules.iter().filter(|r| r.pin.is_some()).count()
     }
@@ -119,6 +156,9 @@ impl Config {
             let id = r.id;
             r.validate().map_err(|e| ConfigError::Rule(id, e))?;
         }
+        // An unusable or surplus name is dropped: it only says that some rules are off.
+        self.disabled_groups.retain(|g| crate::rule::valid_group(g));
+        self.disabled_groups.truncate(MAX_DISABLED_GROUPS);
         let max = self.rules.iter().map(|r| r.id).max().unwrap_or(0);
         if self.next_id <= max {
             self.next_id = max.checked_add(1).ok_or(ConfigError::DuplicateId(max))?;
@@ -183,6 +223,8 @@ mod tests {
             scope: Scope::default(),
             expires_at: None,
             pin: None,
+            group: None,
+            schedule: None,
         }
     }
 

@@ -383,6 +383,8 @@ pub fn build_rule(
         scope: Scope::default(),
         expires_at,
         pin: None,
+        group: None,
+        schedule: None,
     })
 }
 
