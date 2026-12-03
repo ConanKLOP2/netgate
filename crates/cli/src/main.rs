@@ -2,7 +2,7 @@
 //!
 //! netgate status | list | panic | events [after-seq]
 //! netgate stats [clear]        (connections counted per program; no bytes are measured)
-//! netgate log on | off | status (log file; off by default, records destinations of blocked connections)
+//! netgate log on | off | status (log file; off by default, records the other end of connections)
 //! netgate add (--exe <path> | --service <name> | --package <family>) [--allow] [--out|--in|--both] [--minutes N]
 //!             [--proto tcp|udp|icmp] [--port N|A-B] [--addr A]... [--local-port N|A-B] [--local-addr A]...
 //!             [--group NAME] [--days mon-fri,sun] [--hours 08:00-17:00] [--utc-offset +07:00]
@@ -45,8 +45,8 @@ const USAGE: &str = "usage:
   netgate stats                   (connections counted per program; no bytes are measured, and
                                    allowed ones are counted only where Windows audits them)
   netgate stats clear             (start counting again)
-  netgate log on | off | status   (log file, OFF by default; while on it records the destinations
-                                   of blocked connections, and changes)
+  netgate log on | off | status   (log file, OFF by default; while on it records blocked connections
+                                   with their addresses (allowed ones too where audited) and changes)
   netgate add (--exe <path> | --service <name> | --package <family>) [--allow] [--out|--in|--both] [--minutes N]
               [--proto tcp|udp|icmp] [--port N|A-B] [--addr A]... [--local-port N|A-B] [--local-addr A]...
               (A = IP, CIDR block 10.0.0.0/8, or range 1.1.1.1-1.1.1.9; --addr and --local-addr may repeat)
@@ -452,7 +452,7 @@ fn cause_text(cause: Option<Cause>) -> String {
         None => String::new(),
         Some(Cause::NoRule) => "no rule".to_string(),
         Some(Cause::Rule { id }) => format!("rule {id}"),
-        Some(Cause::Other) => "not netgate".to_string(),
+        Some(Cause::Other) => "not a current netgate filter".to_string(),
     }
 }
 
@@ -521,7 +521,7 @@ fn stats_text(since: u64, apps: &[AppStat], missed: u64, evicted: u64, now: u64)
     } else {
         out.push(format!(
             "{:>8}  {:>10}  {:>8}  {:<28}  program",
-            "blocked", "by netgate", "allowed", "last blocked destination"
+            "blocked", "by netgate", "allowed", "last blocked peer"
         ));
         out.extend(apps.iter().map(stat_line));
     }
@@ -546,7 +546,7 @@ fn stats_text(since: u64, apps: &[AppStat], missed: u64, evicted: u64, now: u64)
 /// The whole output of `netgate log status`.
 fn log_status_text(on: bool) -> String {
     format!(
-        "log file: {}\n{}: %ProgramData%\\netgate\\logs\\{LOG_FILE_NAME}  ({} MiB per file, {ROTATED} older files)\nWhile on, it records the destinations of blocked connections, and changes.",
+        "log file: {}\n{}: %ProgramData%\\netgate\\logs\\{LOG_FILE_NAME}  ({} MiB per file, {ROTATED} older files)\nWhile on, it records blocked connections with their addresses (allowed ones too where Windows audits them), and changes.",
         if on { "on" } else { "off (the default)" },
         if on { "written to" } else { "when on, written to" },
         MAX_FILE_BYTES / (1024 * 1024),
@@ -989,14 +989,19 @@ fn main() {
         }) => {
             // `list`, `group list`, `blocklist list` and `log status` send the same request.
             if args.first().map(String::as_str) == Some("log") {
-                println!("{}", log_status_text(log_file));
+                match log_file {
+                    Some(on) => println!("{}", log_status_text(on)),
+                    None => {
+                        println!("the running service is too old to have a log file: update it")
+                    }
+                }
             } else if args.first().map(String::as_str) == Some("group") {
                 println!("{}", groups_text(&rules, &disabled_groups));
             } else if args.first().map(String::as_str) == Some("blocklist") {
                 println!("{}", lists::lists_text(&rules, &disabled_groups));
             } else {
                 println!("mode: {mode:?}");
-                if log_file {
+                if log_file == Some(true) {
                     println!("log file: on (netgate log status)");
                 }
                 for r in rules {
@@ -1803,7 +1808,7 @@ mod tests {
         for (cause, shown) in [
             (Cause::NoRule, "(no rule)"),
             (Cause::Rule { id: 3 }, "(rule 3)"),
-            (Cause::Other, "(not netgate)"),
+            (Cause::Other, "(not a current netgate filter)"),
         ] {
             e.cause = Some(cause);
             let line = event_line(&e);
@@ -1824,7 +1829,11 @@ mod tests {
         );
         let off = log_status_text(false);
         assert!(off.starts_with("log file: off"), "{off}");
-        assert!(off.contains("when on, written to") && off.contains("blocked connections"));
+        assert!(
+            off.contains("when on, written to")
+                && off.contains("blocked connections")
+                && off.contains("allowed ones too")
+        );
     }
 
     #[test]

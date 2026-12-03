@@ -759,7 +759,10 @@ mod tests {
         assert_eq!(event_to_row(&e, 0).cause, None, "only a drop has a cause");
         assert_eq!(cause_label(Cause::NoRule, Lang::En), "no rule allows it");
         assert_eq!(cause_label(Cause::Rule { id: 4 }, Lang::En), "rule 4");
-        assert_eq!(cause_label(Cause::Other, Lang::En), "not netgate");
+        assert_eq!(
+            cause_label(Cause::Other, Lang::En),
+            "not a current netgate filter"
+        );
         assert_eq!(cause_label(Cause::Rule { id: 4 }, Lang::Vi), "luật 4");
         assert_eq!(format_seen(60, 100, 0, Lang::En), "00:01:00");
         // A clock behind the service's does not underflow.

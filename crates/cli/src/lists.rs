@@ -548,7 +548,7 @@ mod tests {
             pin_problems: Vec::new(),
             disabled_groups: words(disabled),
             switched_off: Vec::new(),
-            log_file: false,
+            log_file: Some(false),
         }
     }
 

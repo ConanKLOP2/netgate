@@ -104,7 +104,7 @@ pub enum Msg {
         /// See `Response::State`.
         switched_off: Vec<u64>,
         /// See `Response::State`.
-        log_file: bool,
+        log_file: Option<bool>,
     },
     Events(Vec<LoggedEvent>),
     /// The service's list of programs without a rule; never sent for a service that has none.

@@ -461,7 +461,12 @@ fn spawn_timer(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, cfg_path: PathBuf, apps
                 (c.apps.take_save(now()), c.journal.take(wall_clock()))
             };
             if let Some(text) = lines {
-                log.write(&text);
+                if !log.write(&text) {
+                    ctl.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .journal
+                        .unwritten(&text);
+                }
             }
             let Some(text) = apps else {
                 continue;
@@ -499,8 +504,8 @@ impl LogFile {
         }
     }
 
-    /// Lines that cannot be written are dropped: the log never holds the service up.
-    fn write(&mut self, text: &str) {
+    /// Lines that cannot be written are dropped (false): the log never holds the service up.
+    fn write(&mut self, text: &str) -> bool {
         let done = if self.ready {
             Ok(())
         } else {
@@ -524,6 +529,7 @@ impl LogFile {
                 self.failing = true;
             }
         }
+        !self.failing
     }
 }
 

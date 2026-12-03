@@ -47,7 +47,7 @@ pub struct Config {
     /// Groups whose rules have no effect for now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_groups: Vec<String>,
-    /// Write blocked connections and changes to a log file. Default false.
+    /// Write connection events and changes to a log file. Default false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub log_to_file: bool,
 }

@@ -3,7 +3,7 @@
   Remove netgate completely. Needs an elevated shell. Use -WhatIf to preview.
 .DESCRIPTION
   Order matters: stop the autostart task and the service first (its dynamic WFP session then removes
-  every filter), then delete the task and the files. The config folder (your rules) is kept unless
+  every filter), then delete the task and the files. The config folder (your rules, and the log file if you turned it on) is kept unless
   -RemoveConfig is given. Only a folder that install.ps1 marked as ours is deleted.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
@@ -82,6 +82,6 @@ if ($WhatIfPreference) {
     return
 }
 if (-not $RemoveConfig -and (Test-Path -LiteralPath $dataDir)) {
-    Write-Host "Config and the list of noticed programs kept in $dataDir (pass -RemoveConfig to delete them)."
+    Write-Host "Config, the list of noticed programs and any log files (they hold network addresses) kept in $dataDir (pass -RemoveConfig to delete them)."
 }
 Write-Host 'netgate removed. Its WFP filters were in a dynamic session and are gone with the service.'

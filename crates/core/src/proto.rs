@@ -71,7 +71,7 @@ pub enum Request {
     /// Counts of connections per program since the service started or they were cleared.
     Stats,
     StatsClear,
-    /// Write blocked connections and changes to the service's log file, or stop. Off by default.
+    /// Write connection events and changes to the service's log file, or stop. Off by default.
     LogFile {
         on: bool,
     },
@@ -136,9 +136,10 @@ pub enum Response {
         /// Rules without effect right now because of their schedule or group.
         #[serde(default)]
         switched_off: Vec<u64>,
-        /// The log file is being written (see `Request::LogFile`).
+        /// Whether the log file is being written (see `Request::LogFile`); `None` from a
+        /// service that has no log file.
         #[serde(default)]
-        log_file: bool,
+        log_file: Option<bool>,
     },
     Stats {
         /// When counting started (unix seconds).
@@ -448,9 +449,23 @@ impl<E: Enforcer> Controller<E> {
         let mut mode_changed = false;
         if self.pending_until.is_some_and(|d| now >= d) {
             match self.leave_allow_mode() {
-                Ok(c) => mode_changed = c,
+                Ok(c) => {
+                    mode_changed = c;
+                    self.log_own(
+                        now,
+                        "allow-list mode not confirmed",
+                        Response::ok("reverted"),
+                    );
+                }
                 // Stays pending and expired, so the next tick retries.
-                Err(e) => self.revert_error = Some(e),
+                Err(e) => {
+                    // Once, not at every retry.
+                    if self.revert_error.is_none() {
+                        let failed = Response::err(format!("could not revert: {e}"));
+                        self.log_own(now, "allow-list mode not confirmed", failed);
+                    }
+                    self.revert_error = Some(e);
+                }
             }
         }
         let expired: Vec<u64> = self
@@ -471,10 +486,21 @@ impl<E: Enforcer> Controller<E> {
         self.cfg
             .rules
             .retain(|r| !r.is_expired(now) || stuck.contains(&r.id));
+        for id in expired.iter().filter(|id| !stuck.contains(id)) {
+            self.log_own(now, &format!("rule {id} expired"), Response::ok("removed"));
+        }
         self.pins.retain(&self.cfg.rules);
         self.filters.retain(&self.cfg.rules);
         let pruned = self.cfg.prune_groups();
         self.cfg.rules.len() != before || mode_changed || pruned
+    }
+
+    /// A line for the log, while it is on, about something the service did by itself.
+    fn log_own(&mut self, now: u64, what: &str, outcome: Response) {
+        if self.cfg.log_to_file {
+            let time = self.wall.unwrap_or(now);
+            self.journal.change(time, what.to_string(), &outcome);
+        }
     }
 
     /// The one path for adding a rule: refuse unsupported, validate and store, enforce, roll back on failure.
@@ -949,7 +975,7 @@ impl<E: Enforcer> Controller<E> {
                 pin_problems: self.pins.problems(&self.cfg.rules, &self.filters),
                 disabled_groups: self.cfg.disabled_groups.clone(),
                 switched_off: self.switched_off(now),
-                log_file: self.cfg.log_to_file,
+                log_file: Some(self.cfg.log_to_file),
             },
             // A rule that is already over would be reported as added and vanish at the next tick.
             Request::Add { rule } | Request::AddPinned { rule } if rule.is_expired(now) => {
@@ -1103,7 +1129,9 @@ impl<E: Enforcer> Controller<E> {
         // Switching the log off is its last line.
         if let Some(what) = described {
             if logged_before || self.cfg.log_to_file {
-                self.journal.change(now, what, &resp);
+                // The clock of the connection lines around it.
+                let time = self.wall.unwrap_or(now);
+                self.journal.change(time, what, &resp);
             }
         }
         (resp, changed)
@@ -1615,6 +1643,20 @@ pub(crate) mod tests {
         c.enforcer.fail_unblock = false;
         assert!(c.tick(101));
         assert!(c.cfg.rules.is_empty() && c.enforcer.live.is_empty());
+    }
+
+    #[test]
+    fn the_log_says_when_the_service_reverts_or_a_rule_runs_out() {
+        let mut c = ctl();
+        c.handle(Request::LogFile { on: true }, 1);
+        let mut rule = exe_rule(r"C:\a.exe");
+        rule.expires_at = Some(50);
+        c.handle(Request::Add { rule }, 2);
+        enable(&mut c, 100);
+        c.tick(100 + ALLOW_LIST_CONFIRM_SECS);
+        let text = c.journal.take(200).unwrap();
+        assert!(text.contains("rule 1 expired"), "{text}");
+        assert!(text.contains("allow-list mode not confirmed"), "{text}");
     }
 
     #[test]

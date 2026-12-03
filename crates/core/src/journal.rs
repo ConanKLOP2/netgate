@@ -23,6 +23,11 @@ pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 pub const ROTATED: u32 = 4;
 /// Most lines waiting to be written; further ones are only counted.
 const MAX_PENDING: usize = 4000;
+/// Room kept for changes on top of that: a flood of drops must not push out what an
+/// administrator did.
+const MAX_PENDING_CHANGES: usize = 200;
+/// The file being moved out of the way, for the instant a rotation takes.
+const STAGING_NAME: &str = "netgate.rotating.log";
 /// Longest message kept of a change.
 const MAX_MESSAGE: usize = 400;
 
@@ -132,7 +137,11 @@ pub(crate) fn describe(req: &Request) -> Option<String> {
 
 impl Journal {
     fn push(&mut self, line: Line) -> bool {
-        if self.pending.len() >= MAX_PENDING {
+        let limit = match line {
+            Line::Connection { .. } => MAX_PENDING,
+            Line::Other(_) => MAX_PENDING + MAX_PENDING_CHANGES,
+        };
+        if self.pending.len() >= limit {
             self.lost = self.lost.saturating_add(1);
             return false;
         }
@@ -183,6 +192,11 @@ impl Journal {
         }) {
             self.index.insert(what, at);
         }
+    }
+
+    /// Text from [`Self::take`] that could not be written: its lines are counted as lost.
+    pub fn unwritten(&mut self, text: &str) {
+        self.lost(text.lines().count() as u64);
     }
 
     pub(crate) fn change(&mut self, now: u64, what: String, resp: &Response) {
@@ -247,35 +261,79 @@ impl Journal {
     }
 }
 
-/// Appends `text` to the log in `dir`, rotating first when it would pass the size limit.
+/// Appends `text`, whole lines, to the log in `dir`, rotating so that no file passes the size
+/// limit (a single line longer than that gets a file of its own).
 pub fn append(dir: &Path, text: &str) -> io::Result<()> {
     append_within(dir, text, MAX_FILE_BYTES, ROTATED)
 }
 
 fn append_within(dir: &Path, text: &str, max: u64, keep: u32) -> io::Result<()> {
     let current = dir.join(FILE_NAME);
-    let size = match fs::metadata(&current) {
-        Ok(m) => m.len(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(e),
-    };
-    if size > 0 && size.saturating_add(text.len() as u64) > max {
-        let old = |i: u32| dir.join(format!("netgate.{i}.log"));
-        let gone = |r: io::Result<()>| match r {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+    let mut rest = text;
+    while !rest.is_empty() {
+        let size = match fs::metadata(&current) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e),
         };
-        gone(fs::remove_file(old(keep)))?;
-        for i in (1..keep).rev() {
-            gone(fs::rename(old(i), old(i + 1)))?;
+        let mut fits = 0;
+        for line in rest.split_inclusive('\n') {
+            if size.saturating_add((fits + line.len()) as u64) > max {
+                break;
+            }
+            fits += line.len();
         }
-        fs::rename(&current, old(1))?;
+        if fits == 0 {
+            if size > 0 {
+                rotate(dir, keep)?;
+                continue;
+            }
+            fits = rest.find('\n').map_or(rest.len(), |i| i + 1);
+        }
+        let (now, later) = rest.split_at(fits);
+        fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&current)?
+            .write_all(now.as_bytes())?;
+        rest = later;
     }
-    let mut f = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&current)?;
-    f.write_all(text.as_bytes())
+    Ok(())
+}
+
+/// Moves the current file to `netgate.1.log` and the older ones up. A step that fails (a file
+/// held open by another program) must not cost history, however often it is tried again: the
+/// current file is moved first, so nothing is touched while it is held, and older files move
+/// only into a free place; the oldest is deleted only when there is none.
+fn rotate(dir: &Path, keep: u32) -> io::Result<()> {
+    let current = dir.join(FILE_NAME);
+    let staging = dir.join(STAGING_NAME);
+    let old = |i: u32| dir.join(format!("netgate.{i}.log"));
+    fs::rename(&current, &staging)?;
+    let shifted = (|| {
+        let mut free = None;
+        for i in 1..=keep {
+            if !old(i).try_exists()? {
+                free = Some(i);
+                break;
+            }
+        }
+        let free = match free {
+            Some(i) => i,
+            None => {
+                fs::remove_file(old(keep))?;
+                keep
+            }
+        };
+        for i in (1..free).rev() {
+            fs::rename(old(i), old(i + 1))?;
+        }
+        fs::rename(&staging, old(1))
+    })();
+    if shifted.is_err() {
+        let _ = fs::rename(&staging, &current);
+    }
+    shifted
 }
 
 #[cfg(test)]
@@ -355,6 +413,63 @@ mod tests {
         let got = lines(&j.take(9).unwrap());
         assert_eq!(got.len(), MAX_PENDING + 1);
         assert_eq!(got[MAX_PENDING]["lines"], 3);
+    }
+
+    #[test]
+    fn a_large_write_is_split_so_no_file_passes_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        append_within(dir.path(), "aaaa\nbbbb\ncccc\ndddd\neeee\n", 10, 4).unwrap();
+        let read = |n: &str| fs::read_to_string(dir.path().join(n)).unwrap();
+        assert_eq!(read("netgate.2.log"), "aaaa\nbbbb\n");
+        assert_eq!(read("netgate.1.log"), "cccc\ndddd\n");
+        assert_eq!(read(FILE_NAME), "eeee\n");
+        // A line longer than a file still gets written, alone.
+        append_within(dir.path(), "a very long line\n", 10, 4).unwrap();
+        assert_eq!(read(FILE_NAME), "a very long line\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_file_costs_no_history_however_often_rotation_is_tried() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for held in [FILE_NAME, "netgate.1.log"] {
+            let dir = tempfile::tempdir().unwrap();
+            for i in 0..3 {
+                append_within(dir.path(), &format!("line {i}\n"), 10, 2).unwrap();
+            }
+            // Open without sharing delete: it cannot be renamed.
+            let hold = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1 | 2)
+                .open(dir.path().join(held))
+                .unwrap();
+            for _ in 0..6 {
+                assert!(append_within(dir.path(), "line x\n", 10, 2).is_err());
+            }
+            drop(hold);
+            let mut all: Vec<String> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+                .collect();
+            all.sort();
+            // Holding netgate.1.log lets nothing move; at most the oldest made room once.
+            assert!(all.contains(&"line 1\n".to_string()), "{held}: {all:?}");
+            assert!(all.contains(&"line 2\n".to_string()), "{held}: {all:?}");
+        }
+    }
+
+    #[test]
+    fn changes_keep_their_room_in_a_flood() {
+        let mut j = Journal::default();
+        for i in 0..MAX_PENDING + 3 {
+            j.event(&drop_of(&format!(r"C:\{i}.exe"), 1), None);
+        }
+        j.started(5);
+        let text = j.take(9).unwrap();
+        assert!(text.contains("service started"));
+        j.unwritten(&text);
+        let again = lines(&j.take(10).unwrap());
+        assert_eq!(again[0]["lines"], MAX_PENDING as u64 + 2);
     }
 
     #[test]

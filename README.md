@@ -144,7 +144,7 @@ netgate log off
 ```
 
 - Thống kê đếm theo sự kiện WFP, giữ trong bộ nhớ của service (mất khi khởi động lại), tối đa 300 chương trình. Cột "bởi netgate" tách các lần chặn do filter của netgate khỏi Windows Firewall hay phần mềm khác. Kết nối được phép chỉ đếm được khi Windows bật audit; **không đo dung lượng**.
-- File nhật ký: `%ProgramData%\netgate\logs\netgate.log` (chỉ SYSTEM và Administrators đọc được), mỗi dòng một JSON, tối đa 5 MiB mỗi file và 4 file cũ. File chứa **địa chỉ đích** của các kết nối bị chặn (và cả kết nối được phép nếu Windows bật audit). Chương trình bất kỳ tạo ra nhiều kết nối bị chặn có thể đẩy dòng cũ ra ngoài, nên đây không phải bằng chứng kiểm toán.
+- File nhật ký (gỡ cài đặt giữ lại nó, trừ khi dùng `-RemoveConfig`): `%ProgramData%\netgate\logs\netgate.log` (chỉ SYSTEM và Administrators đọc được), mỗi dòng một JSON, tối đa 5 MiB mỗi file và 4 file cũ. File chứa **địa chỉ đích** của các kết nối bị chặn (và cả kết nối được phép nếu Windows bật audit). Chương trình bất kỳ tạo ra nhiều kết nối bị chặn có thể đẩy dòng cũ ra ngoài, nên đây không phải bằng chứng kiểm toán.
 - Mới kiểm bằng test; **chưa chạy với WFP thật**. Chi tiết: D42 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Chế độ allow-list (chặn mặc định)

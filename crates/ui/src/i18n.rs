@@ -154,7 +154,7 @@ strings! {
     ColByNetgate => "netgate", "netgate";
     ColByNetgateHelp => "Of the blocked connections, those dropped by netgate", "Trong số bị chặn, số do netgate chặn";
     ColAllowed => "Allowed", "Cho qua";
-    ColLastRemote => "Last destination", "Đích gần nhất";
+    ColLastRemote => "Last blocked peer", "Đầu kia bị chặn gần nhất";
     ColLastSeen => "Last seen", "Lần cuối";
     DaysAgo => "{0} d ago", "{0} ngày trước";
     // Rules table
@@ -311,9 +311,10 @@ strings! {
     LogRowHint => "Right-click the app for more actions; hover \"Dropped\" for the cause", "Chuột phải vào ứng dụng để xem thêm; rê vào \"Chặn\" để xem lý do";
     CauseNoRule => "no rule allows it", "không có luật nào cho phép";
     CauseRule => "rule {0}", "luật {0}";
-    CauseOther => "not netgate", "không phải netgate";
-    LogFileCheck => "Write blocked connections to the log file", "Ghi kết nối bị chặn vào tệp nhật ký";
-    LogFileHelp => "The service writes blocked connections and changes to %ProgramData%\\netgate\\logs\\netgate.log, rotated at 5 MiB, 5 files in all. Off by default.", "Dịch vụ ghi kết nối bị chặn và các thay đổi vào %ProgramData%\\netgate\\logs\\netgate.log, xoay vòng mỗi 5 MiB, tổng cộng 5 tệp. Mặc định tắt.";
+    CauseOther => "not a current netgate filter", "không phải filter netgate hiện có";
+    LogFileCheck => "Write connections to the log file", "Ghi kết nối vào tệp nhật ký";
+    LogFileOld => "This service has no log file: update it.", "Dịch vụ đang chạy chưa có tệp nhật ký: hãy cập nhật.";
+    LogFileHelp => "The service writes blocked connections (allowed ones too where Windows audits them), with their addresses, and changes to %ProgramData%\\netgate\\logs\\netgate.log, rotated at 5 MiB, 5 files in all. Off by default.", "Dịch vụ ghi kết nối bị chặn (cả kết nối được phép nếu Windows bật audit), kèm địa chỉ, và các thay đổi vào %ProgramData%\\netgate\\logs\\netgate.log, xoay vòng mỗi 5 MiB, tổng cộng 5 tệp. Mặc định tắt.";
     MsgStatsCleared => "Statistics cleared", "Đã xóa số đếm thống kê";
     MsgLogFileOn => "Writing the log file is on", "Đã bật ghi tệp nhật ký";
     MsgLogFileOff => "Writing the log file is off", "Đã tắt ghi tệp nhật ký";

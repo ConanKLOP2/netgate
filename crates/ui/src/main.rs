@@ -145,8 +145,9 @@ struct App {
     pending_allow: Option<(String, std::time::Instant)>,
     /// The service's counts per program; `None` until received (never by an older service).
     stats: Option<ServiceStats>,
-    /// The service writes its log file, as last reported.
-    log_file: bool,
+    /// Whether the service writes its log file, as last reported; `None` before the first report
+    /// and from a service without one.
+    log_file: Option<bool>,
     /// Shared with the worker: true while the statistics tab is open.
     stats_shown: Arc<AtomicBool>,
     tab: Tab,
@@ -252,7 +253,7 @@ impl App {
             allow_pinned: false,
             pending_allow: None,
             stats: None,
-            log_file: false,
+            log_file: None,
             stats_shown: Arc::new(AtomicBool::new(false)),
             tab: Tab::Rules,
             filter: String::new(),
@@ -369,7 +370,7 @@ impl App {
                     self.noticed = None;
                     self.pending_allow = None;
                     self.stats = None;
-                    self.log_file = false;
+                    self.log_file = None;
                 }
                 Msg::Apps(a) => self.noticed = Some(a),
                 Msg::Stats(s) => self.stats = Some(s),
@@ -1258,11 +1259,17 @@ impl App {
     /// The service's log file switch.
     fn log_file_check(&mut self, ui: &mut egui::Ui) {
         // The box follows the service: it moves when the new state arrives.
-        let mut on = self.log_file;
+        let mut on = self.log_file == Some(true);
         let check = egui::Checkbox::new(&mut on, self.t(Key::LogFileCheck));
-        let help = self.t(Key::LogFileHelp);
+        // A service that reports a mode but no log switch has none.
+        let old = self.mode.is_some() && self.log_file.is_none() && self.link_up();
+        let help = self.t(if old {
+            Key::LogFileOld
+        } else {
+            Key::LogFileHelp
+        });
         if ui
-            .add_enabled(self.can_act(), check)
+            .add_enabled(self.can_act() && self.log_file.is_some(), check)
             .on_hover_text(help)
             .on_disabled_hover_text(help)
             .changed()
@@ -2612,7 +2619,7 @@ mod render_tests {
             pin_problems: Vec::new(),
             disabled_groups: Vec::new(),
             switched_off: Vec::new(),
-            log_file: false,
+            log_file: Some(false),
         })
         .unwrap();
         a.drain();
@@ -2853,7 +2860,7 @@ mod render_tests {
             pin_problems: Vec::new(),
             disabled_groups: vec!["games".into()],
             switched_off: vec![1, 2],
-            log_file: false,
+            log_file: Some(false),
         })
         .unwrap();
         a.drain();
@@ -3261,12 +3268,12 @@ mod render_tests {
 
     #[test]
     fn the_log_file_box_follows_the_service_and_needs_the_link() {
-        const EN: &str = "Write blocked connections to the log file";
+        const EN: &str = "Write connections to the log file";
         for lang in [Lang::En, Lang::Vi] {
             for (n, size) in [("big", BIG), ("min", MIN)] {
                 let mut a = connected(lang);
                 a.tab = Tab::Log;
-                a.log_file = true;
+                a.log_file = Some(true);
                 check(&format!("log_file_{lang:?}_{n}"), a, size);
                 let mut a = connected(lang);
                 a.tab = Tab::Log;
@@ -3280,13 +3287,18 @@ mod render_tests {
         let mut a = connected(Lang::En);
         a.worker = worker;
         a.tab = Tab::Log;
+        a.log_file = Some(false);
         // Also offered while the log is empty.
         a.log.clear();
         let mut h = harness(BIG, a);
         h.run_steps(3);
         press(&mut h, EN);
         assert!(matches!(cmds.try_recv(), Ok(Cmd::LogFile(true))));
-        assert!(!h.state().log_file, "the box follows the service");
+        assert_ne!(
+            h.state().log_file,
+            Some(true),
+            "the box follows the service"
+        );
         answered(&mut h);
         tx.send(Msg::State {
             mode: Mode::BlockList,
@@ -3296,17 +3308,17 @@ mod render_tests {
             pin_problems: Vec::new(),
             disabled_groups: Vec::new(),
             switched_off: Vec::new(),
-            log_file: true,
+            log_file: Some(true),
         })
         .unwrap();
         h.run_steps(3);
-        assert!(h.state().log_file);
+        assert_eq!(h.state().log_file, Some(true));
         press(&mut h, EN);
         assert!(matches!(cmds.try_recv(), Ok(Cmd::LogFile(false))));
         answered(&mut h);
         tx.send(Msg::Link(Err("gone".into()))).unwrap();
         h.run_steps(3);
-        assert!(!h.state().log_file);
+        assert_eq!(h.state().log_file, None);
         assert!(h.get_by_label(EN).accesskit_node().is_disabled());
     }
 
@@ -3315,7 +3327,7 @@ mod render_tests {
         for (cause, why) in [
             (netgate_core::Cause::NoRule, "no rule allows it"),
             (netgate_core::Cause::Rule { id: 7 }, "rule 7"),
-            (netgate_core::Cause::Other, "not netgate"),
+            (netgate_core::Cause::Other, "not a current netgate filter"),
         ] {
             let mut a = connected(Lang::En);
             a.tab = Tab::Log;
