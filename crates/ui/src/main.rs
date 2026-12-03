@@ -245,6 +245,8 @@ struct App {
     unlock_error: Option<LockError>,
     /// The password dialog, while open.
     lock_form: Option<lock::Form>,
+    /// The window was hidden or minimised when the lock was last looked at.
+    was_away: bool,
 }
 
 impl App {
@@ -345,6 +347,7 @@ impl App {
             unlock_input: String::new(),
             unlock_error: None,
             lock_form: None,
+            was_away: false,
         }
     }
 
@@ -364,10 +367,14 @@ impl App {
     }
 
     /// The only way a command reaches the service. While the window is locked everything but
-    /// PANIC, the way back to a working network, is dropped here.
-    fn send(&self, cmd: Cmd) {
-        if self.lock.is_locked() && !matches!(cmd, Cmd::Panic) {
-            return;
+    /// PANIC, the way back to a working network, is dropped here. The password file is
+    /// read first: another window may just have set or changed it.
+    fn send(&mut self, cmd: Cmd) {
+        if !matches!(cmd, Cmd::Panic) {
+            self.lock.refresh();
+            if self.lock.is_locked() {
+                return;
+            }
         }
         if matches!(
             cmd,
@@ -410,10 +417,22 @@ impl App {
     fn watch_lock(&mut self, ctx: &egui::Context, fresh_input: bool) {
         let now = Instant::now();
         let away = self.hidden || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        // A window that comes back reads the password file before its first input acts.
+        if std::mem::replace(&mut self.was_away, away) && !away {
+            self.lock.refresh();
+        } else {
+            self.lock.refresh_if_due(now);
+        }
         // Judged before this pass's input is counted: the click that ends a long absence must
         // find the window locked.
         if away || self.lock.idle_expired(now) {
             self.lock_now(ctx);
+        } else if self.lock.is_locked() {
+            // Locked by what the file says now.
+            self.drop_changes(ctx);
+        } else {
+            self.unlock_error = None;
+            lock::wipe(&mut self.unlock_input);
         }
         if fresh_input && ctx.input(|i| i.events.iter().any(lock::is_user_input)) {
             self.lock.note_input(now);
@@ -427,6 +446,13 @@ impl App {
         if !self.lock.is_locked() {
             return;
         }
+        self.drop_changes(ctx);
+        lock::wipe(&mut self.unlock_input);
+        forget_fields(ctx, &[UNLOCK_FIELD]);
+    }
+
+    /// What a locked window must not keep: armed second clicks and dialogs that change things.
+    fn drop_changes(&mut self, ctx: &egui::Context) {
         self.pending_remove = None;
         self.pending_group_remove = None;
         self.pending_trust = None;
@@ -434,9 +460,7 @@ impl App {
         self.confirm_open = false;
         self.confirm_understood = false;
         self.lock_form = None;
-        lock::wipe(&mut self.unlock_input);
         forget_fields(ctx, &FORM_FIELDS);
-        forget_fields(ctx, &[UNLOCK_FIELD]);
     }
 
     fn try_unlock(&mut self, ctx: &egui::Context) {
@@ -462,6 +486,7 @@ impl App {
                 .request_repaint_after(std::time::Duration::from_millis(250));
         }
         let mut go = false;
+        let mut recheck = false;
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
@@ -475,7 +500,7 @@ impl App {
                         .map_or_else(String::new, |p| safe_path(&p.display().to_string()));
                     let text = tr_fmt(lang, Key::LockBroken, &[&path, why]);
                     ui.add(egui::Label::new(text).wrap());
-                    go = ui.button(tr(lang, Key::LockCheckAgain)).clicked();
+                    recheck = ui.button(tr(lang, Key::LockCheckAgain)).clicked();
                     return;
                 }
                 ui.horizontal_wrapped(|ui| {
@@ -500,6 +525,10 @@ impl App {
                     }
                 });
             });
+        if recheck {
+            self.lock.recheck();
+            self.unlock_error = None;
+        }
         if go {
             self.try_unlock(ui.ctx());
         }
@@ -581,9 +610,10 @@ impl App {
             return;
         }
         let now = Instant::now();
+        let up = self.link_up();
         let done = if set {
             self.lock
-                .set(&form.current, &form.new, &form.repeat, now)
+                .set(&form.current, &form.new, &form.repeat, up, now)
                 .map(|()| Key::LockSaved)
         } else {
             self.lock
@@ -1200,12 +1230,14 @@ impl App {
             });
         match rule {
             Ok(rule) => {
-                self.adding = true;
-                self.send(if self.pin {
+                let cmd = if self.pin {
                     Cmd::AddPinned(rule)
                 } else {
                     Cmd::Add(rule)
-                });
+                };
+                self.send(cmd);
+                // Nothing to clear later if the window turned out to be locked.
+                self.adding = !self.lock.is_locked();
             }
             Err(k) => self.set_notice(Notice::Invalid(k)),
         }
@@ -2388,6 +2420,7 @@ fn lock_error_text(lang: Lang, e: &LockError) -> String {
         LockError::Wait(s) => tr_fmt(lang, Key::LockErrWait, &[&s.to_string()]),
         LockError::Locked => tr(lang, Key::LockErrLocked).into(),
         LockError::Unavailable => tr(lang, Key::LockErrUnavailable).into(),
+        LockError::NoService => tr(lang, Key::LockErrNoService).into(),
         LockError::NoFolder(p) => tr_fmt(lang, Key::LockErrNoFolder, &[p]),
         LockError::Failed(why) => tr_fmt(lang, Key::LockErrFailed, &[why]),
     }
@@ -2828,7 +2861,7 @@ mod render_tests {
     fn locked(lang: Lang, name: &str) -> (App, lock::TestDir) {
         let dir = lock::TestDir::new(name);
         let mut l = Lock::open_for_test(dir.file());
-        l.set("", "open sesame", "open sesame", Instant::now())
+        l.set("", "open sesame", "open sesame", true, Instant::now())
             .expect("set");
         let mut a = connected(lang);
         a.lock = Lock::open_for_test(dir.file());
@@ -3029,6 +3062,109 @@ mod render_tests {
         assert!(allow.accesskit_node().is_disabled());
     }
 
+    /// A connected window on an empty lock folder, and the commands it sends.
+    fn unlocked_on(dir: &lock::TestDir) -> (App, std::sync::mpsc::Receiver<Cmd>) {
+        let (worker, _tx, cmds) = worker::detached();
+        let mut a = connected(Lang::En);
+        a.worker = worker;
+        a.lock = Lock::open_for_test(dir.file());
+        (a, cmds)
+    }
+
+    /// Another window sets (or changes) the password of the same record.
+    fn set_elsewhere(dir: &lock::TestDir, current: &str, new: &str) {
+        let mut other = Lock::open_for_test(dir.file());
+        if other.is_locked() {
+            other.unlock(current, Instant::now()).expect("unlock");
+        }
+        other
+            .set(current, new, new, true, Instant::now())
+            .expect("set");
+    }
+
+    #[test]
+    fn a_command_reads_the_password_file_first() {
+        let dir = lock::TestDir::new("command");
+        let (mut a, cmds) = unlocked_on(&dir);
+        a.send(Cmd::Remove(1));
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::Remove(1))));
+        set_elsewhere(&dir, "", "abcd");
+        a.pending_remove = Some((1, Instant::now()));
+        a.exe = r"C:\Tools\new.exe".into();
+        a.submit_rule();
+        a.send(Cmd::Remove(1));
+        assert!(cmds.try_recv().is_err());
+        assert!(a.lock.is_locked() && !a.adding);
+        a.send(Cmd::Panic);
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::Panic)));
+        a.watch_lock(&egui::Context::default(), false);
+        assert!(a.pending_remove.is_none());
+        std::fs::remove_file(dir.file()).unwrap();
+        a.send(Cmd::Remove(2));
+        assert!(
+            matches!(cmds.try_recv(), Ok(Cmd::Remove(2))),
+            "removed: open again"
+        );
+    }
+
+    #[test]
+    fn a_window_that_comes_back_knows_the_new_password_at_once() {
+        let ctx = egui::Context::default();
+        let dir = lock::TestDir::new("back");
+        let (mut a, _cmds) = unlocked_on(&dir);
+        a.hidden = true;
+        a.watch_lock(&ctx, false);
+        assert!(!a.lock.is_locked());
+        set_elsewhere(&dir, "", "abcd");
+        a.pending_remove = Some((1, Instant::now()));
+        a.hidden = false;
+        // Well within the throttle.
+        a.watch_lock(&ctx, true);
+        assert!(a.lock.is_locked() && a.pending_remove.is_none());
+        std::fs::remove_file(dir.file()).unwrap();
+        a.hidden = true;
+        a.watch_lock(&ctx, false);
+        assert!(!a.lock.is_locked(), "removed meanwhile");
+    }
+
+    #[test]
+    fn checking_again_counts_no_wrong_password() {
+        let dir = lock::TestDir::new("again");
+        std::fs::write(dir.file(), b"junk").unwrap();
+        let (a, _cmds) = unlocked_on(&dir);
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        std::fs::remove_file(dir.file()).unwrap();
+        set_elsewhere(&dir, "", "abcd");
+        press(&mut h, "Check again");
+        let a = h.state();
+        assert!(a.lock.is_locked() && a.lock.broken().is_none());
+        assert!(a.unlock_error.is_none() && a.lock.wait_left(Instant::now()).is_none());
+        assert!(h.query_by_label("Unlock").is_some());
+    }
+
+    #[test]
+    fn a_first_password_waits_for_the_service() {
+        let dir = lock::TestDir::new("noservice");
+        let (mut a, _cmds) = unlocked_on(&dir);
+        a.link = Link::Down("service is not running".into());
+        a.lock_form = Some(lock::Form {
+            current: String::new(),
+            new: "abcd".into(),
+            repeat: "abcd".into(),
+            error: None,
+        });
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        press(&mut h, "Set password");
+        let form = h.state().lock_form.as_ref().unwrap();
+        assert_eq!(form.error, Some(LockError::NoService));
+        assert!(!dir.file().exists());
+        assert!(h
+            .query_by_label_contains("Connect to the netgate service first")
+            .is_some());
+    }
+
     #[test]
     fn the_password_is_set_and_removed_in_the_dialog() {
         let dir = lock::TestDir::new("dialog");
@@ -3127,7 +3263,8 @@ mod render_tests {
                 // The unlocked window with a password: the top bar button and the full dialog.
                 std::fs::remove_file(dir.file()).unwrap();
                 let mut l = Lock::open_for_test(dir.file());
-                l.set("", "abcd", "abcd", Instant::now()).expect("set");
+                l.set("", "abcd", "abcd", true, Instant::now())
+                    .expect("set");
                 let mut a = connected(lang);
                 a.tab = Tab::Log;
                 a.lock = l;
@@ -3204,7 +3341,7 @@ mod render_tests {
 
     #[test]
     fn closing_right_after_enabling_allow_list_is_still_asked() {
-        let a = connected(Lang::En);
+        let mut a = connected(Lang::En);
         assert!(!a.allow_list_may_be_counting());
         a.send(Cmd::SetMode {
             mode: Mode::AllowList,

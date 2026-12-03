@@ -200,6 +200,7 @@ Tùy chọn, **mặc định tắt**. Đặt, đổi hoặc gỡ mật khẩu (4
 - **Đây không phải ranh giới bảo mật.** Nó chỉ ngăn người khác thao tác trên cửa sổ đang mở: mọi quản trị viên vẫn dùng được `netgate.exe` hoặc xóa tệp mật khẩu.
 - Khi đã đặt mật khẩu, giao diện khóa lúc khởi động, khi thu nhỏ hoặc ẩn vào khay, sau 5 phút không có thao tác trong cửa sổ, và khi bấm **Khóa ngay**.
 - Đang khóa: vẫn xem được luật, nhật ký, thống kê và đổi ngôn ngữ; có thể tắt (không bật) biểu tượng khay và thông báo; không lệnh nào được gửi tới service, **trừ PANIC**. Vì nút **Giữ** của allow-list cũng bị khóa, không mở khóa kịp trong 60 giây thì service tự quay về block-list.
+- Đặt mật khẩu **lần đầu** chỉ được khi giao diện đang kết nối với service (service tạo và bảo vệ thư mục lưu). Nhiều cửa sổ netgate dùng chung mật khẩu: cửa sổ đang chạy đọc lại tệp vài giây một lần và trước mỗi lệnh, thấy mật khẩu mới hoặc đã đổi thì khóa, thấy tệp đã bị gỡ thì mở khóa.
 - Nhập sai thì phải chờ lâu dần (1, 2, 4... tối đa 30 giây; khởi động lại giao diện thì đếm lại).
 - Lưu ở `%ProgramData%\netgate\ui-lock.json` (thư mục chỉ quản trị viên ghi được, do service tạo): chỉ có muối và mã PBKDF2-HMAC-SHA256 (600000 vòng). Quên mật khẩu hoặc tệp hỏng: xóa tệp bằng PowerShell quản trị, rồi bấm **Mở khóa** / **Kiểm tra lại** hoặc mở lại giao diện.
 - Mới kiểm bằng test không cần cửa sổ; **chưa thử trên cửa sổ thật** với thư mục ProgramData thật.

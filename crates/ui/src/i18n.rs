@@ -341,6 +341,7 @@ strings! {
     LockErrWait => "Wrong password. Try again in {0} s.", "Sai mật khẩu. Thử lại sau {0} giây.";
     LockErrLocked => "The window is locked.", "Cửa sổ đang khóa.";
     LockErrUnavailable => "There is no place to keep a password on this system.", "Hệ thống này không có chỗ lưu mật khẩu.";
+    LockErrNoService => "Connect to the netgate service first: it creates and protects the folder that keeps the password.", "Hãy kết nối tới dịch vụ netgate trước: chính dịch vụ tạo và bảo vệ thư mục lưu mật khẩu.";
     LockErrNoFolder => "The folder {0} does not exist. Run the netgate service once; it creates it.", "Chưa có thư mục {0}. Hãy chạy dịch vụ netgate một lần để nó tạo thư mục này.";
     LockErrFailed => "The password could not be saved or removed: {0}", "Không lưu hoặc gỡ được mật khẩu: {0}";
     TrayMenuOpen => "Open netgate", "Mở netgate";

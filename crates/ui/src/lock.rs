@@ -26,6 +26,8 @@ const HASH_BYTES: usize = 32;
 /// Password length in characters.
 pub const MIN_CHARS: usize = 4;
 pub const MAX_CHARS: usize = 128;
+/// How old the knowledge of the record may get: another window (or an administrator) can change it.
+pub const REFRESH_EVERY: Duration = Duration::from_secs(3);
 /// The window locks after this long without an input event.
 pub const IDLE_AFTER: Duration = Duration::from_secs(5 * 60);
 /// Longest wait between two tries.
@@ -105,26 +107,37 @@ enum Stored {
     Broken(String),
 }
 
-fn load(path: &Path) -> Stored {
+/// What one read of the record file gave.
+enum Found {
+    Missing,
+    /// This process may not read it.
+    Denied,
+    Record(Record),
+    /// Unreadable for another reason, too big or not a record (why).
+    Unusable(String),
+}
+
+fn load(path: &Path) -> Found {
     use std::io::ErrorKind::{NotFound, PermissionDenied};
     let mut bytes = Vec::new();
     let read =
         std::fs::File::open(path).and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes));
     match read {
-        Err(e) if matches!(e.kind(), NotFound | PermissionDenied) => return Stored::Off,
-        Err(e) => return Stored::Broken(e.to_string()),
+        Err(e) if e.kind() == NotFound => return Found::Missing,
+        Err(e) if e.kind() == PermissionDenied => return Found::Denied,
+        Err(e) => return Found::Unusable(e.to_string()),
         Ok(_) => {}
     }
     if u64::try_from(bytes.len()).map_or(true, |n| n > MAX_FILE_BYTES) {
-        return Stored::Broken("file too large".into());
+        return Found::Unusable("file too large".into());
     }
     let record: Record = match serde_json::from_slice(&bytes) {
         Ok(r) => r,
-        Err(e) => return Stored::Broken(e.to_string()),
+        Err(e) => return Found::Unusable(e.to_string()),
     };
     match record.parts() {
-        Ok(_) => Stored::Set(record),
-        Err(why) => Stored::Broken(why.into()),
+        Ok(_) => Found::Record(record),
+        Err(why) => Found::Unusable(why.into()),
     }
 }
 
@@ -162,6 +175,8 @@ pub enum LockError {
     Locked,
     /// The location of the record is not known.
     Unavailable,
+    /// A first password needs the service: it makes the folder and protects it.
+    NoService,
     /// The service's data folder does not exist.
     NoFolder(String),
     /// Windows or the file system refused (raw reason).
@@ -179,6 +194,8 @@ pub struct Lock {
     retry_at: Option<Instant>,
     last_input: Instant,
     pub idle_after: Duration,
+    /// When the record file was last read.
+    read_at: Instant,
     /// Iterations of records made from now on.
     iterations: u32,
 }
@@ -201,7 +218,11 @@ impl Lock {
     }
 
     fn with(path: Option<PathBuf>, iterations: u32) -> Self {
-        let stored = path.as_deref().map_or(Stored::Off, load);
+        let stored = match path.as_deref().map(load) {
+            None | Some(Found::Missing | Found::Denied) => Stored::Off,
+            Some(Found::Record(r)) => Stored::Set(r),
+            Some(Found::Unusable(why)) => Stored::Broken(why),
+        };
         Self {
             path,
             locked: stored != Stored::Off,
@@ -210,6 +231,7 @@ impl Lock {
             retry_at: None,
             last_input: Instant::now(),
             idle_after: IDLE_AFTER,
+            read_at: Instant::now(),
             iterations,
         }
     }
@@ -234,8 +256,9 @@ impl Lock {
         }
     }
 
-    /// Locks, if there is a password.
+    /// Locks, if there is a password (as the file says now).
     pub fn lock_now(&mut self) {
+        self.refresh();
         self.locked |= self.has_password();
     }
 
@@ -255,16 +278,46 @@ impl Lock {
             .filter(|d| !d.is_zero())
     }
 
-    /// Reads the record again: another window may have changed it, or an administrator deleted it.
-    fn reload(&mut self) {
-        if let Some(path) = &self.path {
-            self.stored = load(path);
-            match self.stored {
-                Stored::Off => self.locked = false,
-                Stored::Broken(_) => self.locked = true,
-                Stored::Set(_) => {}
+    /// Reads the record again: another window may have changed it, or an administrator deleted
+    /// it. A new or changed password locks, a deleted file unlocks. A record already held is kept
+    /// when the file merely cannot be read or understood right now.
+    pub fn refresh(&mut self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let found = load(path);
+        self.read_at = Instant::now();
+        let held = matches!(self.stored, Stored::Set(_));
+        match found {
+            Found::Record(new) => {
+                if !matches!(&self.stored, Stored::Set(old) if *old == new) {
+                    self.stored = Stored::Set(new);
+                    self.locked = true;
+                }
+            }
+            Found::Denied | Found::Unusable(_) if held => {}
+            Found::Missing | Found::Denied => {
+                self.stored = Stored::Off;
+                self.locked = false;
+            }
+            Found::Unusable(why) => {
+                self.stored = Stored::Broken(why);
+                self.locked = true;
             }
         }
+    }
+
+    /// [`Lock::refresh`], unless the file was read a moment ago.
+    pub fn refresh_if_due(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.read_at) >= REFRESH_EVERY {
+            self.refresh();
+        }
+    }
+
+    /// Looks at a record that could not be used once more. No password is tried: a deleted file
+    /// unlocks, a repaired one stays locked until its password is entered.
+    pub fn recheck(&mut self) {
+        self.refresh();
     }
 
     fn check(&mut self, password: &str, now: Instant) -> Result<(), LockError> {
@@ -287,7 +340,7 @@ impl Lock {
 
     /// Opens the window with the password. A record that was deleted meanwhile opens it too.
     pub fn unlock(&mut self, password: &str, now: Instant) -> Result<(), LockError> {
-        self.reload();
+        self.refresh();
         if self.has_password() {
             self.check(password, now)?;
             self.locked = false;
@@ -296,12 +349,14 @@ impl Lock {
         Ok(())
     }
 
-    /// Sets the password, or changes it when there is one (`current` must then be right).
+    /// Sets the password, or changes it when there is one (`current` must then be right). A first
+    /// password needs `service_up`: until the service has run, the folder may be anyone's.
     pub fn set(
         &mut self,
         current: &str,
         new: &str,
         repeat: &str,
+        service_up: bool,
         now: Instant,
     ) -> Result<(), LockError> {
         if self.locked {
@@ -314,9 +369,15 @@ impl Lock {
         if new != repeat {
             return Err(LockError::Mismatch);
         }
-        self.reload();
+        self.refresh();
+        // Another window set or changed the password meanwhile.
+        if self.locked {
+            return Err(LockError::Locked);
+        }
         if self.has_password() {
             self.check(current, now)?;
+        } else if !service_up {
+            return Err(LockError::NoService);
         }
         // The service makes this folder with its access rules; one made here would not have them.
         let folder = path.parent().ok_or(LockError::Unavailable)?;
@@ -336,7 +397,10 @@ impl Lock {
             return Err(LockError::Locked);
         }
         let path = self.path.clone().ok_or(LockError::Unavailable)?;
-        self.reload();
+        self.refresh();
+        if self.locked {
+            return Err(LockError::Locked);
+        }
         if !self.has_password() {
             return Ok(());
         }
@@ -487,7 +551,11 @@ pub struct TestDir(pub PathBuf);
 #[cfg(test)]
 impl TestDir {
     pub fn new(name: &str) -> Self {
-        let d = std::env::temp_dir().join(format!("netgate-ui-lock-{}-{name}", std::process::id()));
+        // Numbered, so that two tests never share a folder whatever they call it.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d =
+            std::env::temp_dir().join(format!("netgate-ui-lock-{}-{n}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).expect("temp dir");
         Self(d)
@@ -540,7 +608,7 @@ mod tests {
         assert!(!l.is_locked() && !l.has_password());
         l.lock_now();
         assert!(!l.is_locked(), "nothing to lock with");
-        l.set("", "first", "first", now).unwrap();
+        l.set("", "first", "first", true, now).unwrap();
         assert!(l.has_password() && !l.is_locked());
         let text = std::fs::read_to_string(dir.file()).unwrap();
         assert!(!text.contains("first"));
@@ -554,7 +622,7 @@ mod tests {
         let mut l = Lock::open_for_test(dir.file());
         assert!(l.is_locked());
         assert_eq!(
-            l.set("first", "other", "other", now),
+            l.set("first", "other", "other", true, now),
             Err(LockError::Locked)
         );
         assert_eq!(l.remove("first", now), Err(LockError::Locked));
@@ -564,11 +632,11 @@ mod tests {
         assert!(!l.is_locked());
 
         assert_eq!(
-            l.set("bad", "second", "second", later),
+            l.set("bad", "second", "second", true, later),
             Err(LockError::Wrong)
         );
         let later = later + secs(2);
-        l.set("first", "second", "second", later).unwrap();
+        l.set("first", "second", "second", true, later).unwrap();
         l.lock_now();
         assert_eq!(l.unlock("first", later), Err(LockError::Wrong));
         let later = later + secs(2);
@@ -591,7 +659,7 @@ mod tests {
         let dir = TestDir::new("delay");
         let mut now = Instant::now();
         let mut l = Lock::open_for_test(dir.file());
-        l.set("", "right", "right", now).unwrap();
+        l.set("", "right", "right", true, now).unwrap();
         l.lock_now();
         for wait in [1, 2, 4] {
             assert_eq!(l.unlock("wrong", now), Err(LockError::Wrong));
@@ -612,13 +680,16 @@ mod tests {
         let now = Instant::now();
         let mut l = Lock::open_for_test(dir.file());
         for bad in ["", "abc", &"x".repeat(129)] {
-            assert_eq!(l.set("", bad, bad, now), Err(LockError::Length));
+            assert_eq!(l.set("", bad, bad, true, now), Err(LockError::Length));
         }
-        assert_eq!(l.set("", "abcd", "abce", now), Err(LockError::Mismatch));
+        assert_eq!(
+            l.set("", "abcd", "abce", true, now),
+            Err(LockError::Mismatch)
+        );
         assert!(!dir.file().exists());
         // Characters are counted, not bytes.
         let long = "ậ".repeat(128);
-        l.set("", &long, &long, now).unwrap();
+        l.set("", &long, &long, true, now).unwrap();
         l.lock_now();
         l.unlock(&long, now).unwrap();
     }
@@ -629,11 +700,11 @@ mod tests {
         let path = dir.0.join("netgate").join(FILE_NAME);
         let mut l = Lock::open_for_test(path);
         assert!(!l.is_locked());
-        let r = l.set("", "abcd", "abcd", Instant::now());
+        let r = l.set("", "abcd", "abcd", true, Instant::now());
         assert!(matches!(r, Err(LockError::NoFolder(_))), "{r:?}");
         assert!(!dir.0.join("netgate").exists() && !l.has_password());
         assert_eq!(
-            Lock::disabled().set("", "abcd", "abcd", Instant::now()),
+            Lock::disabled().set("", "abcd", "abcd", true, Instant::now()),
             Err(LockError::Unavailable)
         );
     }
@@ -645,7 +716,7 @@ mod tests {
         // A folder that is not empty, under the record's name, cannot be replaced by a file.
         std::fs::create_dir(dir.file()).unwrap();
         std::fs::write(dir.file().join("x"), b"x").unwrap();
-        let r = l.set("", "abcd", "abcd", Instant::now());
+        let r = l.set("", "abcd", "abcd", true, Instant::now());
         assert!(matches!(r, Err(LockError::Failed(_))), "{r:?}");
         assert!(!l.has_password() && !l.is_locked());
         assert_eq!(
@@ -707,13 +778,146 @@ mod tests {
         assert!(l.is_locked() && l.broken().is_some());
     }
 
+    /// Two windows on one record file: the second one holds nothing yet.
+    fn two(dir: &TestDir) -> (Lock, Lock) {
+        (
+            Lock::open_for_test(dir.file()),
+            Lock::open_for_test(dir.file()),
+        )
+    }
+
+    #[test]
+    fn a_running_window_follows_changes_of_the_record() {
+        let dir = TestDir::new("follow");
+        let now = Instant::now();
+        let (mut a, mut b) = two(&dir);
+        a.set("", "first", "first", true, now).unwrap();
+        a.refresh();
+        assert!(!a.is_locked(), "its own record is no news");
+        b.refresh();
+        assert!(b.is_locked() && b.has_password(), "a new password");
+        b.unlock("first", now).unwrap();
+        b.refresh();
+        assert!(!b.is_locked(), "an unchanged one");
+        a.set("first", "second", "second", true, now).unwrap();
+        // Even before the next refresh the other window cannot change or remove it.
+        assert_eq!(b.remove("first", now), Err(LockError::Locked));
+        assert_eq!(b.unlock("first", now), Err(LockError::Wrong));
+        b.unlock("second", now + secs(2)).unwrap();
+        a.remove("second", now).unwrap();
+        b.lock_now();
+        assert!(!b.is_locked() && !b.has_password(), "removed");
+
+        let (mut a, mut b) = two(&dir);
+        a.set("", "third", "third", true, now).unwrap();
+        b.lock_now();
+        assert!(b.is_locked(), "locking reads the file first");
+        std::fs::remove_file(dir.file()).unwrap();
+        b.refresh();
+        assert!(!b.is_locked() && !b.has_password(), "deleted");
+    }
+
+    #[test]
+    fn refreshing_is_throttled() {
+        let dir = TestDir::new("throttle");
+        let (mut a, mut b) = two(&dir);
+        let before = Instant::now();
+        b.refresh();
+        a.set("", "abcd", "abcd", true, before).unwrap();
+        b.refresh_if_due(before + secs(2));
+        assert!(!b.has_password());
+        b.refresh_if_due(Instant::now() + REFRESH_EVERY);
+        assert!(b.is_locked());
+    }
+
+    #[test]
+    fn a_held_record_survives_a_file_that_cannot_be_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = TestDir::new("transient");
+        let now = Instant::now();
+        let (mut a, mut b) = two(&dir);
+        a.set("", "abcd", "abcd", true, now).unwrap();
+        b.refresh();
+        let good = std::fs::read(dir.file()).unwrap();
+        {
+            let _held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(dir.file())
+                .unwrap();
+            b.refresh();
+            assert!(b.has_password() && b.broken().is_none());
+        }
+        std::fs::write(dir.file(), b"half written").unwrap();
+        b.refresh();
+        assert!(b.broken().is_none());
+        b.unlock("abcd", now).unwrap();
+        a.refresh();
+        assert!(!a.is_locked() && a.broken().is_none());
+        // With nothing held, the same file locks.
+        let mut c = Lock::disabled();
+        c.path = Some(dir.file());
+        c.refresh();
+        assert!(c.is_locked() && c.broken().is_some());
+        std::fs::write(dir.file(), good).unwrap();
+        c.refresh();
+        assert!(c.is_locked() && c.broken().is_none());
+    }
+
+    #[test]
+    fn checking_again_tries_no_password() {
+        let dir = TestDir::new("recheck");
+        let now = Instant::now();
+        std::fs::write(dir.file(), b"junk").unwrap();
+        let (mut a, mut b) = two(&dir);
+        a.recheck();
+        assert!(a.is_locked() && a.broken().is_some());
+        std::fs::remove_file(dir.file()).unwrap();
+        a.recheck();
+        assert!(!a.is_locked() && !a.has_password(), "deleted: open");
+        a.set("", "abcd", "abcd", true, now).unwrap();
+        b.recheck();
+        assert!(b.is_locked() && b.broken().is_none(), "repaired: locked");
+        assert_eq!((b.failures, b.wait_left(now)), (0, None));
+        b.unlock("abcd", now).unwrap();
+    }
+
+    #[test]
+    fn a_first_password_needs_the_service() {
+        let dir = TestDir::new("service");
+        let now = Instant::now();
+        let (mut a, mut b) = two(&dir);
+        assert_eq!(
+            a.set("", "abcd", "abcd", false, now),
+            Err(LockError::NoService)
+        );
+        assert!(!dir.file().exists() && !a.has_password());
+        a.set("", "abcd", "abcd", true, now).unwrap();
+        // Changing and removing an existing one do not need it.
+        a.set("abcd", "efgh", "efgh", false, now).unwrap();
+        b.refresh();
+        b.unlock("efgh", now).unwrap();
+        b.remove("efgh", now).unwrap();
+        // Removed by the other window: the next one is a first password again.
+        assert_eq!(
+            a.set("efgh", "abcd", "abcd", false, now),
+            Err(LockError::NoService)
+        );
+    }
+
+    #[test]
+    fn test_folders_never_collide() {
+        let (a, b) = (TestDir::new("same"), TestDir::new("same"));
+        assert_ne!(a.0, b.0);
+    }
+
     #[test]
     fn idle_time_counts_only_with_a_password() {
         let dir = TestDir::new("idle");
         let now = Instant::now();
         let mut l = Lock::open_for_test(dir.file());
         assert!(!l.idle_expired(now + secs(3600)));
-        l.set("", "abcd", "abcd", now).unwrap();
+        l.set("", "abcd", "abcd", true, now).unwrap();
         assert!(!l.idle_expired(now + secs(299)));
         assert!(l.idle_expired(now + secs(300)));
         l.note_input(now + secs(200));
