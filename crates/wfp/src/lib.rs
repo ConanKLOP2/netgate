@@ -9,6 +9,7 @@
 //! Every `unsafe` block carries a `SAFETY:` comment.
 #![cfg(windows)]
 
+pub mod conns;
 pub mod events;
 pub mod pinfile;
 mod target;

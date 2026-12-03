@@ -1,5 +1,6 @@
 //! Background thread that owns all pipe calls so the UI thread never blocks on them.
 
+use crate::model::ServiceApps;
 use netgate_core::client::call;
 use netgate_core::proto::{Request, Response};
 use netgate_core::{LoggedEvent, Mode, PinProblem, Rule};
@@ -68,6 +69,11 @@ pub enum Cmd {
     },
     /// Keep allow-list mode (stops the service's revert timer).
     Confirm,
+    /// Turn the service's tracking of programs without a rule on or off.
+    AppsTrack(bool),
+    AppsIgnore(String),
+    AppsUnignore(String),
+    AppsClear,
 }
 
 /// What the worker reports back.
@@ -84,6 +90,8 @@ pub enum Msg {
         pin_problems: Vec<PinProblem>,
     },
     Events(Vec<LoggedEvent>),
+    /// The service's list of programs without a rule; never sent for a service that has none.
+    Apps(ServiceApps),
     /// The service restarted or we reconnected: sequence numbers start over, drop the old log.
     LogReset,
     /// Result of a user command; `Err` is the service (or pipe) message to show.
@@ -146,6 +154,10 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool
                     Cmd::Remove(id) => Request::Remove { id },
                     Cmd::SetMode { mode, confirm } => Request::SetMode { mode, confirm },
                     Cmd::Confirm => Request::ConfirmMode,
+                    Cmd::AppsTrack(on) => Request::AppsTrack { on },
+                    Cmd::AppsIgnore(path) => Request::AppsIgnore { path },
+                    Cmd::AppsUnignore(path) => Request::AppsUnignore { path },
+                    Cmd::AppsClear => Request::AppsClear,
                 };
                 let res = match call(&req) {
                     Ok(Response::Ok { message }) => Ok(message),
@@ -184,15 +196,23 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool
                             return;
                         }
                     }
-                    if !send(Msg::Link(Ok(())))
-                        || !send(Msg::State {
-                            mode,
-                            rules,
-                            pending_secs,
-                            warning,
-                            pin_problems,
-                        })
-                    {
+                    if !send(Msg::Link(Ok(()))) {
+                        return;
+                    }
+                    // Before the state: when the state re-enables the buttons after a command,
+                    // the program list is already the new one.
+                    if let Some(m) = apps_message(call(&Request::Apps)) {
+                        if !send(m) {
+                            return;
+                        }
+                    }
+                    if !send(Msg::State {
+                        mode,
+                        rules,
+                        pending_secs,
+                        warning,
+                        pin_problems,
+                    }) {
                         return;
                     }
                 }
@@ -247,6 +267,27 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool
     }
 }
 
+/// What to tell the UI about a reply to `Request::Apps`. An error answer comes from an older
+/// service that does not know the request, and a failed call is already reported by the other
+/// polls: both are ignored, and neither says anything about the link.
+fn apps_message(reply: Result<Response, String>) -> Option<Msg> {
+    match reply {
+        Ok(Response::Apps {
+            tracking,
+            apps,
+            ignored,
+            evicted,
+            ..
+        }) => Some(Msg::Apps(ServiceApps {
+            tracking,
+            apps,
+            ignored,
+            evicted,
+        })),
+        _ => None,
+    }
+}
+
 /// Errors that only mean "try again in a moment" (the single pipe instance is serving someone
 /// else, or the service closed that one connection).
 fn is_transient(e: &str) -> bool {
@@ -285,6 +326,25 @@ mod tests {
         );
         // A nearer deadline is kept (a poll is never delayed by the clamp).
         assert_eq!(clamp_next(near, now, Duration::from_secs(3)), near);
+    }
+
+    #[test]
+    fn an_older_service_without_the_program_list_is_ignored() {
+        assert!(apps_message(Ok(Response::Error {
+            message: "bad request: unknown variant `apps`".into()
+        }))
+        .is_none());
+        assert!(apps_message(Err("service closed the connection".into())).is_none());
+        let m = apps_message(Ok(Response::Apps {
+            tracking: true,
+            apps: Vec::new(),
+            ignored: vec![r"C:\a.exe".into()],
+            evicted: 3,
+            mode: Mode::BlockList,
+        }));
+        assert!(
+            matches!(m, Some(Msg::Apps(a)) if a.tracking && a.evicted == 3 && a.ignored.len() == 1)
+        );
     }
 
     #[test]

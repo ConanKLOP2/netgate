@@ -403,3 +403,13 @@ Proposal 3 (a rule by path can be escaped by renaming or replacing the exe).
 - Limits: 256 pinned rules, 512 MiB per file. The pin is part of the duplicate key of import/export.
 - Not done: Authenticode signer matching (an update would then keep working); not verified: behaviour with real WFP, including whether withdrawing a permit ends connections that are already open.
 Reverse: revert the PR; config files that contain a pin must have the `pin` fields removed first.
+
+## D39 - Round 7, step 3: programs without a rule
+
+Proposal 4 (new-app approval). Designed from three agent reports (event facts, safety, workflow).
+- Off by default; one switch (`apps_track`). The service only records: no code path in `discovery` adds a rule or a filter, and deciding is an ordinary `add`/`add_pinned`. Auto-allowing what was seen during a learning session was rejected (it would allow whatever ran meanwhile, malware included).
+- Sources: the network events already received (in practice drops: the engine options that would deliver allow events are machine-wide and survive reboots, so they are not touched), and a 3 s sample of the TCP tables (`GetExtendedTcpTable`, no privileges needed, nothing changed). UDP, short connections and loopback are not seen; the text never claims the list is complete.
+- Only paths a rule can name are kept (`validate_exe_path`), keyed ASCII case-insensitively. Bounds: 500 programs, 32 per folder, 256 ignored, 1 MiB file. Eviction is by oldest sighting; a user who starts programs from many folders can still push real ones out (reported as `evicted`).
+- Own file `apps.json` (config format and `Rule` unchanged), same trust check and DACL as the config, written by the timer thread only: at once for the user's changes, otherwise at most once a minute. No addresses are stored.
+- Not done here: a timed trial of allow-list mode, bulk approval, a check list of essential Windows services, direction of drops, telling netgate's drops from another filter's, UDP. Not verified: a real service run.
+Reverse: revert the PR; delete `apps.json`.

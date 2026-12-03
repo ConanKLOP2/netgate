@@ -82,6 +82,6 @@ if ($WhatIfPreference) {
     return
 }
 if (-not $RemoveConfig -and (Test-Path -LiteralPath $dataDir)) {
-    Write-Host "Config kept in $dataDir (pass -RemoveConfig to delete it)."
+    Write-Host "Config and the list of noticed programs kept in $dataDir (pass -RemoveConfig to delete them)."
 }
 Write-Host 'netgate removed. Its WFP filters were in a dynamic session and are gone with the service.'

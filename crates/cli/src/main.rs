@@ -9,8 +9,12 @@
 //! netgate confirm                              (keep allow-list mode within 60 s)
 //! netgate export [file] [--force]    (rules as JSON, to stdout when no file)
 //! netgate import <file>              (all or nothing, duplicates skipped)
+//! netgate apps [--ignored]           (programs without a rule that were noticed; not a complete list)
+//! netgate apps on | off | clear      (noticing is off by default and never creates a rule)
+//! netgate apps ignore <path> | unignore <path>
 
 use netgate_core::client::call;
+use netgate_core::discovery::SeenProgram;
 use netgate_core::proto::{Request, Response, MAX_REQUEST};
 use netgate_core::transfer::{export_rules, import_rules, MAX_BYTES};
 use netgate_core::{
@@ -33,7 +37,11 @@ const USAGE: &str = "usage:
   netgate mode allow_list --yes   (blocks everything except allowed apps; see README)
   netgate confirm                 (keep allow-list mode, within 60 s)
   netgate export [file] [--force]
-  netgate import <file>";
+  netgate import <file>
+  netgate apps [--ignored]        (programs without a rule that were noticed; not a complete list)
+  netgate apps on | off | clear   (noticing them is off by default; it never creates a rule)
+  netgate apps ignore <path>      (hide a listed program; it stays without a rule)
+  netgate apps unignore <path>";
 
 /// Printed (exit code 2, service not contacted) when `mode allow_list` comes without `--yes`.
 const ALLOW_LIST_WARNING: &str = "WARNING: allow-list mode blocks ALL network traffic except loopback, DHCP, DNS, ICMPv6
@@ -144,6 +152,106 @@ fn pin_problem_line(id: u64, problems: &[PinProblem]) -> Option<String> {
     Some(format!("      ! {what}{permit}"))
 }
 
+/// True for characters that could hide or reorder what a printed path really says: controls,
+/// line separators, bidirectional marks and overrides, zero-width and other invisible characters.
+fn is_deceptive(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{17b4}'
+                | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// A path as it is safe to print: deceptive characters become `\u{..}`.
+fn safe_path(p: &str) -> String {
+    let mut out = String::with_capacity(p.len());
+    for c in p.chars() {
+        if is_deceptive(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// One program in `apps` output.
+fn app_line(a: &SeenProgram) -> String {
+    format!(
+        "  blocked {:>5}  connected {:>5}  listens {:<3}  {}",
+        a.blocked,
+        a.connected,
+        if a.listens { "yes" } else { "no" },
+        safe_path(&a.path)
+    )
+}
+
+/// The whole output of `netgate apps`.
+fn apps_text(
+    tracking: bool,
+    apps: &[SeenProgram],
+    ignored: &[String],
+    evicted: u64,
+    mode: Mode,
+    show_ignored: bool,
+) -> String {
+    let mut out = vec![format!("tracking: {}", if tracking { "on" } else { "off" })];
+    out.push(match mode {
+        Mode::BlockList => {
+            "mode: block_list (netgate blocks only what a block rule names)".to_string()
+        }
+        Mode::AllowList => {
+            "mode: allow_list (netgate blocks what no rule or fixed permit allows)".to_string()
+        }
+    });
+    if apps.is_empty() {
+        out.push("no programs listed".into());
+    } else {
+        out.push(format!("programs without a rule ({}):", apps.len()));
+        out.extend(apps.iter().map(app_line));
+    }
+    if evicted > 0 {
+        out.push(format!(
+            "{evicted} program(s) were dropped from the list because it was full"
+        ));
+    }
+    let hint = if ignored.is_empty() || show_ignored {
+        ""
+    } else {
+        "  (netgate apps --ignored shows them)"
+    };
+    out.push(format!("ignored: {}{hint}", ignored.len()));
+    if show_ignored {
+        out.extend(ignored.iter().map(|p| format!("  {}", safe_path(p))));
+    }
+    out.push(
+        "This list is not complete, and the first connection of a program cannot be held.".into(),
+    );
+    out.push("To decide about a program: netgate add --exe <path> [--allow] [--pin]".into());
+    out.push("(without --allow the rule blocks; allow rules only apply in allow_list mode)".into());
+    if !tracking {
+        out.push("Tracking is off, nothing new is noticed. To turn it on: netgate apps on".into());
+    }
+    out.join("\n")
+}
+
 fn parse(args: &[String]) -> Result<Request, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -154,6 +262,12 @@ fn parse(args: &[String]) -> Result<Request, String> {
         Some("remove" | "events") => 2,
         Some("pin") => 3,
         Some("mode") if args.get(1).map(String::as_str) == Some("block_list") => 2,
+        Some("apps") => match args.get(1).map(String::as_str) {
+            None => 1,
+            Some("--ignored" | "on" | "off" | "clear") => 2,
+            Some("ignore" | "unignore") => 3,
+            Some(_) => usize::MAX,
+        },
         _ => usize::MAX,
     };
     if args.len() > most {
@@ -189,6 +303,28 @@ fn parse(args: &[String]) -> Result<Request, String> {
             })
         }
         Some("confirm") => Ok(Request::ConfirmMode),
+        Some("apps") => {
+            let path = |what: &str| {
+                args.get(2)
+                    .cloned()
+                    .ok_or_else(|| format!("apps {what} needs a path"))
+            };
+            match args.get(1).map(String::as_str) {
+                None | Some("--ignored") => Ok(Request::Apps),
+                Some("on") => Ok(Request::AppsTrack { on: true }),
+                Some("off") => Ok(Request::AppsTrack { on: false }),
+                Some("clear") => Ok(Request::AppsClear),
+                Some("ignore") => Ok(Request::AppsIgnore {
+                    path: path("ignore")?,
+                }),
+                Some("unignore") => Ok(Request::AppsUnignore {
+                    path: path("unignore")?,
+                }),
+                Some(other) => Err(format!(
+                    "unknown apps command {other}\n(use on, off, clear, ignore <path>, unignore <path> or --ignored)"
+                )),
+            }
+        }
         Some("mode") => match args.get(1).map(String::as_str) {
             Some("block_list") => Ok(Request::SetMode {
                 mode: Mode::BlockList,
@@ -482,6 +618,20 @@ fn main() {
                 );
             }
         }
+        Ok(Response::Apps {
+            tracking,
+            apps,
+            ignored,
+            evicted,
+            mode,
+        }) => {
+            // The parser accepts `--ignored` only as the one word after `apps`.
+            let show_ignored = args.get(1).map(String::as_str) == Some("--ignored");
+            println!(
+                "{}",
+                apps_text(tracking, &apps, &ignored, evicted, mode, show_ignored)
+            );
+        }
         Ok(Response::Error { message }) => {
             eprintln!("error: {message}");
             std::process::exit(1);
@@ -506,6 +656,120 @@ mod tests {
             Request::Add { rule } => Ok(rule.scope),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn apps_commands() {
+        let p = r"C:\Program Files\x\a.exe";
+        for (words, want) in [
+            (&["apps"][..], Request::Apps),
+            (&["apps", "--ignored"], Request::Apps),
+            (&["apps", "on"], Request::AppsTrack { on: true }),
+            (&["apps", "off"], Request::AppsTrack { on: false }),
+            (&["apps", "clear"], Request::AppsClear),
+            (
+                &["apps", "ignore", p],
+                Request::AppsIgnore { path: p.into() },
+            ),
+            (
+                &["apps", "unignore", p],
+                Request::AppsUnignore { path: p.into() },
+            ),
+        ] {
+            assert_eq!(parse(&a(words)), Ok(want), "{words:?}");
+        }
+        for extra in [
+            &["apps", "--ignored", "x"][..],
+            &["apps", "on", "now"],
+            &["apps", "off", "--ignored"],
+            &["apps", "clear", "all"],
+            &["apps", "ignore", p, "x"],
+            &["apps", "unignore", p, "x"],
+        ] {
+            assert!(
+                matches!(parse(&a(extra)), Err(ref m) if m.starts_with("unexpected argument")),
+                "{extra:?}"
+            );
+        }
+        assert!(parse(&a(&["apps", "ignore"])).is_err());
+        assert!(parse(&a(&["apps", "unignore"])).is_err());
+        assert!(parse(&a(&["apps", "allow", p]))
+            .unwrap_err()
+            .starts_with("unknown apps command"));
+    }
+
+    #[test]
+    fn printed_paths_show_deceptive_characters() {
+        let plain = "C:\\D\u{1ee5}ng c\u{1ee5}\\\u{65e5}.exe";
+        assert_eq!(safe_path(plain), plain);
+        assert_eq!(safe_path("C:\\a\u{202e}cod.exe"), r"C:\a\u{202e}cod.exe");
+        for c in [
+            '\0',
+            '\n',
+            '\r',
+            '\u{1b}',
+            '\u{7f}',
+            '\u{9b}',
+            '\u{61c}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{202a}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{feff}',
+            '\u{e0041}',
+        ] {
+            let shown = safe_path(&format!("a{c}b"));
+            assert_eq!(shown, format!(r"a\u{{{:x}}}b", u32::from(c)), "{c:?}");
+        }
+    }
+
+    fn seen(path: &str) -> SeenProgram {
+        SeenProgram {
+            path: path.into(),
+            first_seen: 1,
+            last_seen: 2,
+            blocked: 3,
+            connected: 4,
+            listens: true,
+        }
+    }
+
+    #[test]
+    fn apps_output() {
+        let apps = [seen("C:\\a\u{200b}.exe"), seen(r"C:\b.exe")];
+        let ignored = ["C:\\i\u{202e}.exe".to_string()];
+        let text = apps_text(true, &apps, &ignored, 0, Mode::BlockList, false);
+        assert!(text.starts_with("tracking: on\n"), "{text}");
+        let line = text.lines().find(|l| l.contains(r"C:\b.exe")).unwrap();
+        assert_eq!(
+            line.split_whitespace().collect::<Vec<_>>(),
+            [
+                "blocked",
+                "3",
+                "connected",
+                "4",
+                "listens",
+                "yes",
+                r"C:\b.exe"
+            ]
+        );
+        assert!(text.contains(r"C:\a\u{200b}.exe"), "{text}");
+        assert!(text.contains("ignored: 1") && !text.contains(r"C:\i"));
+        assert!(text.contains("netgate add --exe <path> [--allow] [--pin]"));
+        assert!(text.contains("not complete"));
+        assert!(!text.contains("netgate apps on") && !text.contains("dropped from"));
+
+        let text = apps_text(false, &[], &ignored, 5, Mode::AllowList, true);
+        assert!(text.starts_with("tracking: off\n"), "{text}");
+        assert!(text.contains("no programs listed") && text.contains("allow_list"));
+        assert!(text.contains("5 program(s) were dropped"));
+        assert!(text.contains(r"  C:\i\u{202e}.exe"), "{text}");
+        assert!(!text.contains('\u{202e}'));
+        assert!(text.contains("netgate apps on"));
     }
 
     #[test]

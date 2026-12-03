@@ -10,7 +10,7 @@ mod worker;
 
 use eframe::egui;
 use i18n::{tr, tr_fmt, Key, Lang, LangSetting};
-use model::{LogBuffer, Notice, SeenApps};
+use model::{LogBuffer, Notice, SeenApps, ServiceApps};
 use netgate_core::{Direction, EventKind, Mode, PinKind, PinProblem, Rule, RuleAction};
 use settings::Settings;
 use std::path::PathBuf;
@@ -123,6 +123,13 @@ struct App {
     rules: Vec<Rule>,
     log: LogBuffer,
     seen: SeenApps,
+    /// The service's list of programs without a rule; `None` while disconnected and with a
+    /// service that has none.
+    noticed: Option<ServiceApps>,
+    /// Pin the rule made by an Allow button of that list.
+    allow_pinned: bool,
+    /// An Allow button of that list armed by a first click: (path, when).
+    pending_allow: Option<(String, std::time::Instant)>,
     tab: Tab,
     filter: String,
     exe: String,
@@ -213,6 +220,9 @@ impl App {
             rules: Vec::new(),
             log: LogBuffer::default(),
             seen: SeenApps::default(),
+            noticed: None,
+            allow_pinned: false,
+            pending_allow: None,
             tab: Tab::Rules,
             filter: String::new(),
             exe: String::new(),
@@ -314,7 +324,10 @@ impl App {
                     self.warning = None;
                     self.pin_problems.clear();
                     self.pending_trust = None;
+                    self.noticed = None;
+                    self.pending_allow = None;
                 }
+                Msg::Apps(a) => self.noticed = Some(a),
                 Msg::State {
                     mode,
                     rules,
@@ -324,6 +337,9 @@ impl App {
                 } => {
                     self.mode = Some(mode);
                     self.rules = rules;
+                    if let Some(n) = &mut self.noticed {
+                        n.drop_ruled(&self.rules, now_secs());
+                    }
                     self.warning = warning;
                     self.pin_problems = pin_problems;
                     self.awaiting_state = None;
@@ -340,6 +356,9 @@ impl App {
                 Msg::LogReset => {
                     self.log.clear();
                     self.seen.clear();
+                    // Another run of the service, possibly one without the list.
+                    self.noticed = None;
+                    self.pending_allow = None;
                 }
                 Msg::Done(r) => {
                     self.in_flight.set(self.in_flight.get().saturating_sub(1));
@@ -600,6 +619,11 @@ impl App {
                 ui.set_max_width(420.0);
                 ui.colored_label(red(ui), self.t(Key::ConfirmWarning));
                 ui.add_space(8.0);
+                if let Some(n) = self.noticed_without_rule() {
+                    let text = tr_fmt(self.lang, Key::ConfirmNoticed, &[&n.to_string()]);
+                    ui.label(egui::RichText::new(text).strong());
+                    ui.add_space(8.0);
+                }
                 let understand = tr(self.lang, Key::ConfirmUnderstand);
                 ui.checkbox(&mut self.confirm_understood, understand);
                 ui.add_space(8.0);
@@ -1097,6 +1121,204 @@ impl App {
         }
     }
 
+    /// How many noticed programs have no rule, when the service is tracking and there are some.
+    fn noticed_without_rule(&self) -> Option<usize> {
+        self.noticed
+            .as_ref()
+            .filter(|n| n.tracking && !n.apps.is_empty())
+            .map(|n| n.apps.len())
+    }
+
+    /// The "new apps" section: the tracking switch, then the service's list while it tracks and
+    /// the programs of today's events otherwise.
+    fn new_apps_section(&mut self, ui: &mut egui::Ui) {
+        // No switch without a service that reported its setting.
+        if let Some(mut on) = self.noticed.as_ref().map(|n| n.tracking) {
+            let label = self.t(Key::TrackCheck);
+            let idle = self.can_act();
+            if ui
+                .add_enabled(idle, egui::Checkbox::new(&mut on, label))
+                .changed()
+            {
+                // The box itself follows the service: it moves when the new state arrives.
+                self.send(Cmd::AppsTrack(on));
+            }
+            ui.add_space(6.0);
+        }
+        if self.noticed.as_ref().is_some_and(|n| n.tracking) {
+            self.tracked_list(ui);
+        } else {
+            self.new_apps_list(ui);
+        }
+    }
+
+    fn tracked_list(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let idle = self.can_act();
+        let mut action = None;
+        let Some(noticed) = &self.noticed else {
+            return;
+        };
+        ui.label(egui::RichText::new(tr(lang, Key::TrackHint)).small().weak());
+        if self.mode == Some(Mode::BlockList) {
+            ui.label(egui::RichText::new(tr(lang, Key::AddNote)).small().weak());
+        }
+        ui.add_space(6.0);
+        if ui
+            .add_enabled(
+                idle,
+                egui::Checkbox::new(&mut self.allow_pinned, tr(lang, Key::TrackPin)),
+            )
+            .on_hover_text(tr(lang, Key::PinHelp))
+            .changed()
+        {
+            self.pending_allow = None;
+        }
+        if ui
+            .add_enabled(idle, egui::Button::new(tr(lang, Key::ClearList)))
+            .on_hover_text(tr(lang, Key::ClearListHelp))
+            .clicked()
+        {
+            action = Some(AppAction::Clear);
+        }
+        if noticed.evicted > 0 {
+            ui.weak(tr_fmt(
+                lang,
+                Key::TrackEvicted,
+                &[&noticed.evicted.to_string()],
+            ));
+        }
+        ui.add_space(6.0);
+        if noticed.apps.is_empty() {
+            ui.label(tr(lang, Key::TrackEmpty));
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("tracked_scroll")
+            .max_height(320.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (i, a) in noticed.apps.iter().enumerate() {
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    // Ids follow the program, not the row number.
+                    ui.push_id(&a.path, |ui| {
+                        path_lines(ui, &a.path);
+                        let mut counts = tr_fmt(
+                            lang,
+                            Key::TrackCounts,
+                            &[&a.blocked.to_string(), &a.connected.to_string()],
+                        );
+                        if a.listens {
+                            counts.push_str(", ");
+                            counts.push_str(tr(lang, Key::TrackListens));
+                        }
+                        ui.weak(counts);
+                        ui.horizontal_wrapped(|ui| {
+                            if model::is_service_host(&a.path) {
+                                ui.weak(tr(lang, Key::TrackSharedHost))
+                                    .on_hover_text(tr(lang, Key::TrackSharedHostHelp));
+                            } else {
+                                let armed = self.pending_allow.as_ref().is_some_and(|(p, at)| {
+                                    *p == a.path && at.elapsed().as_secs() < REMOVE_ARM_SECS
+                                });
+                                let key = if armed {
+                                    Key::RemoveConfirm
+                                } else {
+                                    Key::ActionAllow
+                                };
+                                let mut b = egui::Button::new(if armed {
+                                    on_fill(tr(lang, key))
+                                } else {
+                                    egui::RichText::new(tr(lang, key))
+                                });
+                                if armed {
+                                    b = b.fill(RED_FILL);
+                                }
+                                if path_button(ui, idle, b, tr(lang, key), &a.path).clicked() {
+                                    action = Some(if armed {
+                                        AppAction::Allow(a.path.clone())
+                                    } else {
+                                        AppAction::Arm(a.path.clone())
+                                    });
+                                }
+                            }
+                            let block = tr(lang, Key::BlockShort);
+                            let b = egui::Button::new(block);
+                            if path_button(ui, idle, b, block, &a.path).clicked() {
+                                action = Some(AppAction::Block(a.path.clone()));
+                            }
+                            let ignore = tr(lang, Key::Ignore);
+                            let b = egui::Button::new(ignore);
+                            if path_button(ui, idle, b, ignore, &a.path)
+                                .on_hover_text(tr(lang, Key::IgnoreHelp))
+                                .clicked()
+                            {
+                                action = Some(AppAction::Ignore(a.path.clone()));
+                            }
+                        });
+                    });
+                }
+            });
+        if !noticed.ignored.is_empty() {
+            ui.add_space(6.0);
+            let title = tr_fmt(
+                lang,
+                Key::IgnoredHeading,
+                &[&noticed.ignored.len().to_string()],
+            );
+            egui::CollapsingHeader::new(title)
+                // The count is in the title: without a fixed id it would close when it changes.
+                .id_salt("ignored_apps")
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("ignored_scroll")
+                        .max_height(200.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for path in &noticed.ignored {
+                                ui.push_id(path, |ui| {
+                                    path_lines(ui, path);
+                                    let un = tr(lang, Key::Unignore);
+                                    let b = egui::Button::new(un);
+                                    if path_button(ui, idle, b, un, path).clicked() {
+                                        action = Some(AppAction::Unignore(path.clone()));
+                                    }
+                                });
+                            }
+                        });
+                });
+        }
+        if let Some(a) = action {
+            self.apply_app_action(a);
+        }
+    }
+
+    /// Turns a button of the service's program list into a command.
+    fn apply_app_action(&mut self, a: AppAction) {
+        // Any other choice takes back a first click on Allow.
+        self.pending_allow = None;
+        let (path, action) = match a {
+            AppAction::Arm(p) => {
+                self.pending_allow = Some((p, std::time::Instant::now()));
+                return;
+            }
+            AppAction::Ignore(p) => return self.send(Cmd::AppsIgnore(p)),
+            AppAction::Unignore(p) => return self.send(Cmd::AppsUnignore(p)),
+            AppAction::Clear => return self.send(Cmd::AppsClear),
+            AppAction::Allow(p) => (p, RuleAction::Allow),
+            AppAction::Block(p) => (p, RuleAction::Block),
+        };
+        match model::build_rule(&path, Direction::Outbound, action, None, now_secs()) {
+            Ok(rule) => self.send(if action == RuleAction::Allow && self.allow_pinned {
+                Cmd::AddPinned(rule)
+            } else {
+                Cmd::Add(rule)
+            }),
+            Err(k) => self.set_notice(Notice::Invalid(k)),
+        }
+    }
+
     fn new_apps_list(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         ui.label(
@@ -1156,6 +1378,43 @@ enum LogAction {
     Copy(String),
 }
 
+/// Something the user chose in the service's program list (applied after the list is drawn).
+enum AppAction {
+    /// First click on Allow.
+    Arm(String),
+    /// Confirming click on Allow.
+    Allow(String),
+    Block(String),
+    Ignore(String),
+    Unignore(String),
+    Clear,
+}
+
+/// A program as two lines that never widen the panel: the file name, then the whole path (both
+/// cut short when needed, the full path on hover).
+fn path_lines(ui: &mut egui::Ui, path: &str) {
+    ui.add(egui::Label::new(egui::RichText::new(model::file_name(path)).strong()).truncate())
+        .on_hover_text(path);
+    ui.add(egui::Label::new(egui::RichText::new(path).small().weak()).truncate())
+        .on_hover_text(path);
+}
+
+/// A button of a program's row, named "`verb` `path`" for accessibility so rows can be told apart.
+fn path_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    button: egui::Button<'_>,
+    verb: &str,
+    path: &str,
+) -> egui::Response {
+    let resp = ui.add_enabled(enabled, button);
+    let enabled = resp.enabled();
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, enabled, format!("{verb} {path}"))
+    });
+    resp
+}
+
 /// A framed group with a heading that fills the available width.
 fn section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::group(ui.style())
@@ -1195,6 +1454,7 @@ impl App {
         let every = if self.pending.is_some()
             || self.pending_remove.is_some()
             || self.pending_trust.is_some()
+            || self.pending_allow.is_some()
             || self.awaiting_state.is_some()
         {
             1
@@ -1238,7 +1498,9 @@ impl App {
                             ui.add_enabled_ui(up, |ui| self.add_rule_form(ui));
                         });
                         ui.add_space(10.0);
-                        section(ui, self.t(Key::NewAppsHeading), |ui| self.new_apps_list(ui));
+                        section(ui, self.t(Key::NewAppsHeading), |ui| {
+                            self.new_apps_section(ui)
+                        });
                     });
             });
         egui::CentralPanel::default()
@@ -1342,7 +1604,7 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod render_tests {
     use super::*;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use egui_kittest::Harness;
     use model::LogRow;
 
@@ -1637,6 +1899,272 @@ mod render_tests {
         let mut h = harness(BIG, with_pin_problems(Lang::En));
         h.run_steps(3);
         assert_eq!(h.query_all_by_label("Trust new file").count(), 1);
+    }
+
+    const TOOL: &str = r"C:\Tools\ngtest-new.exe";
+    const HOST: &str = r"C:\Windows\System32\svchost.exe";
+    const HIDDEN: &str = r"C:\Tools\ngtest-hidden.exe";
+
+    fn program(path: &str) -> netgate_core::SeenProgram {
+        netgate_core::SeenProgram {
+            path: path.into(),
+            first_seen: 1,
+            last_seen: 2,
+            blocked: 3,
+            connected: 4,
+            listens: true,
+        }
+    }
+
+    /// A long path that none of the rules of `connected` names.
+    fn long_new() -> String {
+        long_path().replace("ngtest-long-path-app", "ngtest-long-new-app")
+    }
+
+    fn tracking(lang: Lang) -> App {
+        let mut a = connected(lang);
+        a.noticed = Some(ServiceApps {
+            tracking: true,
+            apps: vec![program(TOOL), program(HOST), program(&long_new())],
+            ignored: vec![HIDDEN.into(), long_new()],
+            evicted: 7,
+        });
+        a
+    }
+
+    /// A connected, tracking app whose commands and messages the test can see.
+    fn wired() -> (
+        App,
+        std::sync::mpsc::Sender<Msg>,
+        std::sync::mpsc::Receiver<Cmd>,
+    ) {
+        let (worker, tx, rx) = worker::detached();
+        let mut a = tracking(Lang::En);
+        a.worker = worker;
+        (a, tx, rx)
+    }
+
+    /// Tall enough that the whole left panel is on screen, so rows can be clicked.
+    const TALL: egui::Vec2 = egui::vec2(1100.0, 1800.0);
+
+    fn press(h: &mut Harness<'static, App>, label: &str) {
+        h.get_by_label(label).click_accesskit();
+        h.run_steps(3);
+    }
+
+    /// Lets the next command through (the detached worker never answers).
+    fn answered(h: &mut Harness<'static, App>) {
+        h.state_mut().in_flight.set(0);
+        h.run_steps(2);
+    }
+
+    #[test]
+    fn the_program_list_fits_in_both_languages_and_sizes() {
+        for lang in [Lang::En, Lang::Vi] {
+            for (n, size) in [("big", BIG), ("min", MIN), ("tall", TALL)] {
+                check(&format!("apps_{lang:?}_{n}"), tracking(lang), size);
+                let mut off = tracking(lang);
+                off.noticed = Some(ServiceApps::default());
+                check(&format!("apps_off_{lang:?}_{n}"), off, size);
+                let mut dialog = tracking(lang);
+                dialog.confirm_open = true;
+                check(&format!("apps_dialog_{lang:?}_{n}"), dialog, size);
+            }
+        }
+    }
+
+    #[test]
+    fn long_paths_do_not_push_the_left_panel_sideways() {
+        let mut h = harness(BIG, tracking(Lang::Vi));
+        h.run_steps(3);
+        press(&mut h, "Chương trình đã bỏ qua (2)");
+        h.run_steps(20);
+        let long = long_new();
+        for verb in ["Cho phép", "Chặn", "Bỏ qua", "Thôi bỏ qua"] {
+            let r = h.get_by_label(&format!("{verb} {long}")).rect();
+            // The left panel is about a third of the window.
+            assert!(r.min.x >= 0.0 && r.max.x < 420.0, "{verb}: {r:?}");
+        }
+        let r = h
+            .get_by_label("Theo dõi chương trình chưa có luật (dịch vụ lưu lại)")
+            .rect();
+        assert!(r.max.x < 420.0, "{r:?}");
+    }
+
+    #[test]
+    fn rows_offer_their_own_buttons_and_no_allow_for_the_service_host() {
+        let mut h = harness(TALL, tracking(Lang::En));
+        h.run_steps(3);
+        for path in [TOOL, HOST] {
+            assert!(h.query_by_label(&format!("Block {path}")).is_some());
+            assert!(h.query_by_label(&format!("Ignore {path}")).is_some());
+        }
+        assert!(h.query_by_label(&format!("Allow {TOOL}")).is_some());
+        assert!(h.query_by_label(&format!("Allow {HOST}")).is_none());
+        assert!(h.query_by_label("No Allow here").is_some());
+        assert!(h.query_by_label("Clear list").is_some());
+        // Ignored programs sit behind a closed header.
+        assert!(h.query_by_label(&format!("Un-ignore {HIDDEN}")).is_none());
+        assert!(h.query_by_label("Ignored programs (2)").is_some());
+    }
+
+    #[test]
+    fn allow_takes_two_clicks_on_the_same_program_and_pins_only_when_asked() {
+        let (a, _tx, cmds) = wired();
+        let long = long_new();
+        assert!(!a.allow_pinned, "unticked by default");
+        let mut h = harness(TALL, a);
+        h.run_steps(3);
+        assert!(cmds.try_recv().is_err(), "nothing happens by itself");
+        press(&mut h, &format!("Allow {TOOL}"));
+        assert!(cmds.try_recv().is_err(), "one click only arms");
+        // A click on another program arms that one instead.
+        press(&mut h, &format!("Allow {long}"));
+        assert!(cmds.try_recv().is_err());
+        press(&mut h, &format!("Allow {TOOL}"));
+        assert!(cmds.try_recv().is_err());
+        press(&mut h, &format!("Sure? {TOOL}"));
+        match cmds.try_recv() {
+            Ok(Cmd::Add(r)) => {
+                assert_eq!(r.app, netgate_core::AppId::Exe(TOOL.into()));
+                assert_eq!(r.action, RuleAction::Allow);
+                assert_eq!(r.direction, Direction::Outbound);
+                assert_eq!(r.expires_at, None);
+            }
+            _ => panic!("expected an unpinned allow rule"),
+        }
+        assert!(cmds.try_recv().is_err());
+        answered(&mut h);
+        press(&mut h, "Pin the file content when allowing");
+        press(&mut h, &format!("Allow {TOOL}"));
+        press(&mut h, &format!("Sure? {TOOL}"));
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::AddPinned(r)) if r.action == RuleAction::Allow));
+    }
+
+    #[test]
+    fn the_other_list_buttons_send_their_command() {
+        let (a, _tx, cmds) = wired();
+        let mut h = harness(TALL, a);
+        h.run_steps(3);
+        press(&mut h, &format!("Block {HOST}"));
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::Add(r)) if r.action == RuleAction::Block));
+        answered(&mut h);
+        press(&mut h, &format!("Ignore {TOOL}"));
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::AppsIgnore(p)) if p == TOOL));
+        answered(&mut h);
+        press(&mut h, "Clear list");
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::AppsClear)));
+        answered(&mut h);
+        press(&mut h, "Ignored programs (2)");
+        h.run_steps(20);
+        press(&mut h, &format!("Un-ignore {HIDDEN}"));
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::AppsUnignore(p)) if p == HIDDEN));
+        answered(&mut h);
+        press(
+            &mut h,
+            "Track programs without a rule (kept by the service)",
+        );
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::AppsTrack(false))));
+        assert!(
+            h.state().noticed.as_ref().is_some_and(|n| n.tracking),
+            "the box follows the service"
+        );
+    }
+
+    #[test]
+    fn list_buttons_are_off_while_a_command_is_pending() {
+        let a = tracking(Lang::En);
+        a.in_flight.set(1);
+        let mut h = harness(TALL, a);
+        h.run_steps(3);
+        for label in [
+            format!("Allow {TOOL}"),
+            format!("Block {TOOL}"),
+            format!("Ignore {TOOL}"),
+            "Clear list".to_string(),
+            "Track programs without a rule (kept by the service)".to_string(),
+        ] {
+            assert!(
+                h.get_by_label(&label).accesskit_node().is_disabled(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_service_list_follows_the_link_and_the_rules() {
+        let (mut a, tx, _cmds) = wired();
+        a.pending_allow = Some((TOOL.into(), std::time::Instant::now()));
+        let mut decided = a.rules.clone();
+        decided.push(rule(9, TOOL, RuleAction::Block, None));
+        tx.send(Msg::State {
+            mode: Mode::BlockList,
+            rules: decided,
+            pending_secs: None,
+            warning: None,
+            pin_problems: Vec::new(),
+        })
+        .unwrap();
+        a.drain();
+        assert_eq!(a.noticed_without_rule(), Some(2), "a decided program goes");
+        tx.send(Msg::Link(Err("gone".into()))).unwrap();
+        a.drain();
+        assert!(a.noticed.is_none() && a.pending_allow.is_none());
+    }
+
+    #[test]
+    fn without_tracking_the_events_list_stays() {
+        let seen = |a: &mut App| {
+            a.seen.record(&netgate_core::LoggedEvent {
+                seq: 1,
+                event: netgate_core::NetEvent {
+                    time: 1,
+                    kind: EventKind::Drop,
+                    app: Some(HIDDEN.into()),
+                    protocol: 6,
+                    remote: None,
+                    remote_port: 443,
+                    local_port: 0,
+                    filter_id: None,
+                },
+            });
+        };
+        // Switched off, and a service that has no list at all (no switch then).
+        for (noticed, switches) in [(Some(ServiceApps::default()), 1), (None, 0)] {
+            let mut a = connected(Lang::En);
+            a.noticed = noticed;
+            seen(&mut a);
+            let mut h = harness(TALL, a);
+            h.run_steps(3);
+            assert_eq!(
+                h.query_all_by_label("Track programs without a rule (kept by the service)")
+                    .count(),
+                switches
+            );
+            assert!(h.query_by_label(&format!("Block {HIDDEN}")).is_some());
+            assert!(h.query_by_label("Clear list").is_none());
+        }
+    }
+
+    #[test]
+    fn the_allow_list_question_counts_noticed_programs() {
+        const LINE: &str =
+            "3 noticed programs have no allow or block rule. The list may be incomplete.";
+        let mut off = tracking(Lang::En);
+        off.noticed.as_mut().expect("list").tracking = false;
+        let mut empty = tracking(Lang::En);
+        empty.noticed.as_mut().expect("list").apps.clear();
+        for (mut a, shown) in [(tracking(Lang::En), true), (off, false), (empty, false)] {
+            a.confirm_open = true;
+            let mut h = harness(BIG, a);
+            h.run_steps(3);
+            assert_eq!(h.query_by_label(LINE).is_some(), shown);
+            assert_eq!(
+                h.query_all_by_label_contains("noticed programs have")
+                    .count(),
+                usize::from(shown)
+            );
+        }
     }
 
     #[test]

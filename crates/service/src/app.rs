@@ -1,9 +1,9 @@
 use netgate_core::proto::{
     read_line_max, Controller, Enforcer, Request, Response, MAX_REPLY, MAX_REQUEST, PIPE_NAME,
 };
-use netgate_core::{Config, ConfigError, Direction, EventLog, Rule};
+use netgate_core::{AppBook, Config, ConfigError, Direction, EventLog, Rule};
 use netgate_wfp::events::Subscription;
-use netgate_wfp::pinfile;
+use netgate_wfp::{conns, pinfile};
 use netgate_wfp::{Dir, Engine, Target};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -347,9 +347,118 @@ fn load_config(path: &std::path::Path) -> Config {
     Config::default()
 }
 
+/// Loads the list of programs without a rule, trusted and locked like the config. It is only a
+/// record of what was noticed, so a file that cannot be trusted or read is moved aside and an
+/// empty book that is switched off takes its place: it never keeps the service from starting.
+fn load_apps(path: &std::path::Path) -> AppBook {
+    if std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return AppBook::default();
+    }
+    // The content is not used unless the owner and link check has succeeded.
+    let loaded = match crate::secure_dir::file_trusted(path) {
+        Ok(true) => crate::secure_dir::lock_file(path).and_then(|()| AppBook::load(path)),
+        Ok(false) => Err("it is a link or not owned by SYSTEM or Administrators".to_string()),
+        Err(e) => Err(format!("could not check who owns it: {e}")),
+    };
+    loaded.unwrap_or_else(|why| {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let bad = path.with_extension(format!("json.bad.{stamp}"));
+        let kept = std::fs::rename(path, &bad).is_ok();
+        eprintln!(
+            "WARNING: {} not used ({why}); tracking of programs without a rule is off and its list empty{}",
+            path.display(),
+            if kept {
+                format!(", the old file was kept as {}", bad.display())
+            } else {
+                " (the old file could not be moved aside)".to_string()
+            }
+        );
+        AppBook::default()
+    })
+}
+
+/// Pause between two readings of the connection tables.
+const APPS_SAMPLE_EVERY: Duration = Duration::from_secs(3);
+
+/// While tracking is on, notes which programs are connected or listening. The tables and the
+/// program paths are read without the controller lock. It only records: nothing here makes a
+/// rule or a filter.
+fn spawn_app_sampler(ctl: Arc<Mutex<Controller<WfpEnforcer>>>) {
+    std::thread::spawn(move || {
+        // A failure that repeats is reported once.
+        let mut failing = false;
+        loop {
+            std::thread::sleep(APPS_SAMPLE_EVERY);
+            let tracking = ctl
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apps
+                .tracking();
+            if !tracking {
+                continue;
+            }
+            match conns::current() {
+                Ok(found) => {
+                    failing = false;
+                    let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
+                    let time = now();
+                    for (path, how) in &found {
+                        c.apps.record_sighting(path, *how, time);
+                    }
+                }
+                Err(e) => {
+                    if !failing {
+                        eprintln!("warning: cannot read the connections: {e}");
+                    }
+                    failing = true;
+                }
+            }
+        }
+    });
+}
+
+/// One round of the timer: expiry and revert, then whatever has to go to disk. Only this thread
+/// writes the program list; its text is taken under the lock and written without it.
+fn spawn_timer(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, cfg_path: PathBuf, apps_path: PathBuf) {
+    std::thread::spawn(move || {
+        let mut failing = false;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let apps = {
+                // A poisoned lock still holds a usable controller: keep reverting and expiring.
+                let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
+                if c.tick(now()) {
+                    let _ = c.config_to_save().save(&cfg_path);
+                }
+                c.apps.take_save(now())
+            };
+            let Some(text) = apps else {
+                continue;
+            };
+            match AppBook::write(&apps_path, &text) {
+                Ok(()) => failing = false,
+                Err(e) => {
+                    ctl.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .apps
+                        .save_failed();
+                    if !failing {
+                        eprintln!("warning: could not save {}: {e}", apps_path.display());
+                    }
+                    failing = true;
+                }
+            }
+        }
+    });
+}
+
 pub fn run() -> Result<(), String> {
     let path = config_path()?;
+    let apps_path = path.with_file_name("apps.json");
     let cfg = load_config(&path);
+    let apps = load_apps(&apps_path);
     let engine = Engine::open_dynamic().map_err(|e| e.to_string())?;
     engine.ensure_provider().map_err(|e| e.to_string())?;
     let log = Arc::new(Mutex::new(EventLog::default()));
@@ -378,6 +487,7 @@ pub fn run() -> Result<(), String> {
         },
     );
     ctl.events = log;
+    ctl.apps = apps;
     ctl.instance = now();
     for w in ctl.startup(now()) {
         eprintln!("warning: {w}");
@@ -386,18 +496,8 @@ pub fn run() -> Result<(), String> {
 
     // Expiry and allow-list revert timer. Every second so an unconfirmed allow-list mode is
     // reverted promptly.
-    {
-        let ctl = Arc::clone(&ctl);
-        let path = path.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(1));
-            // A poisoned lock still holds a usable controller: keep reverting and expiring.
-            let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
-            if c.tick(now()) {
-                let _ = c.config_to_save().save(&path);
-            }
-        });
-    }
+    spawn_timer(Arc::clone(&ctl), path.clone(), apps_path);
+    spawn_app_sampler(Arc::clone(&ctl));
 
     let (wake, woken) = channel();
     spawn_pin_watch(Arc::clone(&ctl), woken);
@@ -654,4 +754,31 @@ fn dispatch(
         }
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_or_unusable_program_list_gives_an_empty_one_that_is_off() {
+        let dir = std::env::temp_dir().join(format!("netgate-apps-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("apps.json");
+        assert!(!load_apps(&file).tracking());
+        // Not a book: refused whether or not the owner of the file is trusted (tests may or may
+        // not run elevated).
+        std::fs::write(&file, "{").unwrap();
+        let book = load_apps(&file);
+        assert!(!book.tracking());
+        assert!(book.without_rule(&[], 0).is_empty());
+        assert!(!file.exists(), "moved aside");
+        let kept: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].starts_with("apps.json.bad."), "{kept:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

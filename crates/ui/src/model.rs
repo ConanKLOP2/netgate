@@ -1,7 +1,9 @@
 //! Pure UI logic: no egui types, fully unit-testable. User-facing text comes from `i18n`.
 
 use crate::i18n::{self, Key, Lang};
-use netgate_core::{AppId, Direction, EventKind, LoggedEvent, Rule, RuleAction, Scope};
+use netgate_core::{
+    AppId, Direction, EventKind, LoggedEvent, Rule, RuleAction, Scope, SeenProgram,
+};
 use std::collections::{BTreeMap, VecDeque};
 
 /// Most log rows kept in memory.
@@ -213,6 +215,45 @@ impl SeenApps {
         v.sort_by(|a, b| b.last_time.cmp(&a.last_time).then(a.path.cmp(&b.path)));
         v
     }
+}
+
+/// The service's list of programs without a rule (`Response::Apps`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceApps {
+    /// The service is collecting them.
+    pub tracking: bool,
+    /// In the service's order.
+    pub apps: Vec<SeenProgram>,
+    pub ignored: Vec<String>,
+    /// Programs dropped from the list because it was full.
+    pub evicted: u64,
+}
+
+impl ServiceApps {
+    /// Drops programs that an unexpired exe rule names. The service already does this; it matters
+    /// when a rule list arrives without a fresh program list, so a decided row is not offered again.
+    pub fn drop_ruled(&mut self, rules: &[Rule], now: u64) {
+        let ruled: std::collections::HashSet<String> = rules
+            .iter()
+            .filter(|r| !r.is_expired(now))
+            .filter_map(|r| match &r.app {
+                AppId::Exe(p) => Some(p.to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+        self.apps
+            .retain(|a| !ruled.contains(&a.path.to_ascii_lowercase()));
+    }
+}
+
+/// The last component of a Windows path.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// `svchost.exe` hosts many services at once: allowing the program would allow all of them.
+pub fn is_service_host(path: &str) -> bool {
+    file_name(path).eq_ignore_ascii_case("svchost.exe")
 }
 
 /// Remaining lifetime of a rule, in the given language.
@@ -516,6 +557,41 @@ mod tests {
             .filter(|a| a.path == "app-ancient.exe")
             .count();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn service_list_drops_decided_programs_and_keeps_the_order() {
+        let program = |p: &str| SeenProgram {
+            path: p.into(),
+            first_seen: 0,
+            last_seen: 0,
+            blocked: 0,
+            connected: 0,
+            listens: false,
+        };
+        let mut s = ServiceApps {
+            tracking: true,
+            apps: vec![
+                program(r"C:\z.exe"),
+                program(r"C:\A.exe"),
+                program(r"C:\b.exe"),
+            ],
+            ..ServiceApps::default()
+        };
+        let mut over = rule_for(r"C:\b.exe");
+        over.expires_at = Some(5);
+        s.drop_ruled(&[rule_for(r"c:\a.EXE"), over], 10);
+        let left: Vec<&str> = s.apps.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(left, [r"C:\z.exe", r"C:\b.exe"]);
+    }
+
+    #[test]
+    fn service_host_is_recognised_by_its_file_name() {
+        assert!(is_service_host(r"C:\Windows\System32\svchost.exe"));
+        assert!(is_service_host(r"C:\Windows\System32\SvcHost.EXE"));
+        assert!(!is_service_host(r"C:\x\notsvchost.exe"));
+        assert!(!is_service_host(r"C:\svchost.exe\app.exe"));
+        assert_eq!(file_name(r"C:\a\b.exe"), "b.exe");
     }
 
     #[test]
