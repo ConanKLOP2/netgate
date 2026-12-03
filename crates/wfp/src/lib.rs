@@ -14,8 +14,8 @@ pub mod events;
 pub mod pinfile;
 mod target;
 use netgate_core::{
-    fixed_permits, scope_conditions, validate_exe_path, AddrSpec, Family, FixedPermit, PermitLayer,
-    Scope, ScopeCondition,
+    blocklist, fixed_permits, scope_conditions, validate_exe_path, AddrSpec, Family, FixedPermit,
+    PermitLayer, Scope, ScopeCondition,
 };
 use std::fmt;
 use std::mem::zeroed;
@@ -55,7 +55,12 @@ pub const WEIGHT_FIXED_PERMIT: u8 = 4;
 pub enum WfpError {
     NotElevated,
     Path(String),
-    Win32 { op: &'static str, code: u32 },
+    /// A filter the engine will not make, whatever the caller says: it could cut the machine off.
+    Refused(&'static str),
+    Win32 {
+        op: &'static str,
+        code: u32,
+    },
 }
 
 impl fmt::Display for WfpError {
@@ -63,6 +68,7 @@ impl fmt::Display for WfpError {
         match self {
             Self::NotElevated => write!(f, "administrator rights are required (run elevated)"),
             Self::Path(m) => write!(f, "invalid path: {m}"),
+            Self::Refused(m) => write!(f, "refused: {m}"),
             Self::Win32 { op, code } => write!(f, "{op} failed with 0x{code:08X}"),
         }
     }
@@ -214,6 +220,79 @@ fn layer_guid(l: PermitLayer) -> GUID {
     }
 }
 
+/// Refuses [`Target::Any`] where a permit would be made: permitting every application would
+/// defeat allow-list mode and every block of a lower weight.
+fn refuse_permit_for_every_application(target: &Target) -> Result<(), WfpError> {
+    if matches!(target, Target::Any) {
+        return Err(WfpError::Refused(
+            "every application can only be blocked, never allowed",
+        ));
+    }
+    Ok(())
+}
+
+/// The layers one rule gets a filter on, each with the conditions its scope adds there. Pure.
+/// A layer whose family cannot match the scope gets none.
+///
+/// With `every_app` there is no application condition, so the remote addresses are all that keeps
+/// a filter from matching all traffic: it must be a block, the scope must list remote addresses
+/// that may be blocked for every application ([`blocklist::refused`]), and a layer is planned ONLY
+/// when it got at least one remote address condition. A plan without any layer is refused.
+fn plan_filters(
+    every_app: bool,
+    permit: bool,
+    dir: Dir,
+    scope: &Scope,
+) -> Result<Vec<(PermitLayer, Vec<ScopeCondition>)>, WfpError> {
+    if every_app {
+        if permit {
+            return Err(WfpError::Refused(
+                "every application can only be blocked, never allowed",
+            ));
+        }
+        if scope.remote_addr.is_empty() {
+            return Err(WfpError::Refused(
+                "blocking every application needs remote addresses",
+            ));
+        }
+        if scope
+            .remote_addr
+            .iter()
+            .any(|a| blocklist::refused(a).is_some())
+        {
+            return Err(WfpError::Refused(
+                "an address is too wide or reserved to be blocked for every application",
+            ));
+        }
+    }
+    let wanted = |layer: PermitLayer| match layer {
+        PermitLayer::ConnectV4 | PermitLayer::ConnectV6 => matches!(dir, Dir::Outbound | Dir::Both),
+        PermitLayer::RecvAcceptV4 | PermitLayer::RecvAcceptV6 => {
+            matches!(dir, Dir::Inbound | Dir::Both)
+        }
+    };
+    let plan: Vec<_> = PermitLayer::ALL
+        .into_iter()
+        .filter(|&layer| wanted(layer))
+        .filter_map(|layer| {
+            let family = if layer.is_v6() {
+                Family::V6
+            } else {
+                Family::V4
+            };
+            scope_conditions(scope, family).map(|c| (layer, c))
+        })
+        // Checked on the conditions themselves, not inferred from the scope.
+        .filter(|(_, c)| !every_app || c.iter().any(|c| matches!(c, ScopeCondition::RemoteAddr(_))))
+        .collect();
+    if every_app && plan.is_empty() {
+        return Err(WfpError::Refused(
+            "no layer can match these addresses for every application",
+        ));
+    }
+    Ok(plan)
+}
+
 /// An open WFP transaction; dropping it without `commit` aborts it, so every early return rolls back.
 struct Txn<'a> {
     engine: &'a Engine,
@@ -347,7 +426,12 @@ impl Engine {
     }
 
     /// Block an exe, a service or a package; see [`Engine::block_exe`] for the rules.
+    ///
+    /// [`Target::Any`] blocks for every application and is refused unless the scope lists remote
+    /// addresses that are safe to block that way; only layers of their families get a filter.
     pub fn block(&self, target: &Target, dir: Dir, scope: &Scope) -> Result<Vec<u64>, WfpError> {
+        // Refuse before the engine is touched at all.
+        plan_filters(matches!(target, Target::Any), false, dir, scope)?;
         let (clean, app) = prepare(target)?;
         // After a panic our sublayer and provider are gone; recreate them (cheap, idempotent).
         self.ensure_provider()?;
@@ -372,8 +456,10 @@ impl Engine {
         self.allow(&Target::Exe(path.to_string()), dir, scope)
     }
 
-    /// Permit an exe, a service or a package; see [`Engine::allow_exe`].
+    /// Permit an exe, a service or a package; see [`Engine::allow_exe`]. [`Target::Any`] is
+    /// refused.
     pub fn allow(&self, target: &Target, dir: Dir, scope: &Scope) -> Result<Vec<u64>, WfpError> {
+        refuse_permit_for_every_application(target)?;
         let (clean, app) = prepare(target)?;
         self.ensure_provider()?;
         let txn = Txn::begin(self)?;
@@ -396,6 +482,7 @@ impl Engine {
     /// returned ids and pass them to [`Engine::remove_filter_if_exists`] to leave the mode.
     ///
     /// Makes sure our provider and sublayer exist first (after a panic they were deleted).
+    /// A rule with [`Target::Any`] is refused before anything is touched.
     pub fn enter_allow_list(
         &self,
         allow_rules: &[(Target, Dir, Scope)],
@@ -404,6 +491,9 @@ impl Engine {
         if permits.is_empty() {
             // Block-all without any permit would cut the machine off: refuse.
             return Err(WfpError::Path("no fixed permits defined".into()));
+        }
+        for (target, _, _) in allow_rules {
+            refuse_permit_for_every_application(target)?;
         }
         self.ensure_provider()?;
         // Resolve every app id BEFORE the transaction; each blob is freed when `apps` drops, which
@@ -519,24 +609,17 @@ impl Engine {
         action: FWP_ACTION_TYPE,
         weight: u8,
     ) -> Result<Vec<u64>, WfpError> {
-        let mut layers = Vec::new();
-        if matches!(dir, Dir::Outbound | Dir::Both) {
-            layers.push((FWPM_LAYER_ALE_AUTH_CONNECT_V4, Family::V4));
-            layers.push((FWPM_LAYER_ALE_AUTH_CONNECT_V6, Family::V6));
-        }
-        if matches!(dir, Dir::Inbound | Dir::Both) {
-            layers.push((FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, Family::V4));
-            layers.push((FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, Family::V6));
-        }
-        // Decide the conditions per layer before touching the engine; a layer whose family cannot
-        // match the scope gets no filter.
-        let layers: Vec<_> = layers
-            .into_iter()
-            .filter_map(|(layer, fam)| scope_conditions(scope, fam).map(|c| (layer, c)))
-            .collect();
+        // Decide the layers and their conditions before touching the engine. Whether there is an
+        // application condition comes from `app` itself, the very thing that goes into the filter.
+        let plan = plan_filters(
+            app.condition().is_none(),
+            action == FWP_ACTION_PERMIT,
+            dir,
+            scope,
+        )?;
         let name = wide(&format!("netgate {kind} {clean}"));
         let mut ids = Vec::new();
-        for (layer, extra) in layers {
+        for (layer, extra) in plan {
             // Everything a condition points at lives in these locals (or in `app`) until the end
             // of this iteration, i.e. past FwpmFilterAdd0 (inside `add_filter`). The storage
             // vectors are reserved for the most any scope condition can need (two ends of a
@@ -549,7 +632,7 @@ impl Engine {
             let mut mask4: Vec<FWP_V4_ADDR_AND_MASK> = Vec::with_capacity(room);
             let mut mask6: Vec<FWP_V6_ADDR_AND_MASK> = Vec::with_capacity(room);
             let mut conds: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(extra.len() + 1);
-            conds.push(app.condition());
+            conds.extend(app.condition());
             for c in &extra {
                 conds.push(scope_condition(
                     c,
@@ -559,7 +642,7 @@ impl Engine {
                     &mut mask6,
                 ));
             }
-            ids.push(self.add_filter(&name, layer, &mut conds, action, weight)?);
+            ids.push(self.add_filter(&name, layer_guid(layer), &mut conds, action, weight)?);
         }
         Ok(ids)
     }
@@ -925,6 +1008,86 @@ mod tests {
         let (first, after) = removal_order(&all);
         assert_eq!(first, vec![2, 4, 5]);
         assert_eq!(after, vec![1, 3]);
+    }
+
+    fn remote(addrs: &[&str]) -> Scope {
+        Scope {
+            remote_addr: addrs.iter().map(|a| a.parse().unwrap()).collect(),
+            ..Scope::default()
+        }
+    }
+
+    fn layers(plan: &[(PermitLayer, Vec<ScopeCondition>)]) -> Vec<PermitLayer> {
+        plan.iter().map(|(l, _)| *l).collect()
+    }
+
+    #[test]
+    fn every_application_is_never_planned_without_a_remote_address() {
+        use netgate_core::Protocol;
+        // Whatever else narrows the scope, without remote addresses it is refused.
+        let narrowed = Scope {
+            protocol: Protocol::Tcp,
+            remote_port: Some((443, 443)),
+            local_addr: vec!["1.2.3.4".parse().unwrap()],
+            ..Scope::default()
+        };
+        for scope in [Scope::default(), narrowed] {
+            for dir in [Dir::Outbound, Dir::Inbound, Dir::Both] {
+                let got = plan_filters(true, false, dir, &scope);
+                assert!(matches!(got, Err(WfpError::Refused(_))), "{got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_application_is_never_permitted_nor_blocked_from_unsafe_addresses() {
+        let got = plan_filters(true, true, Dir::Both, &remote(&["1.2.3.4"]));
+        assert!(matches!(got, Err(WfpError::Refused(_))), "{got:?}");
+        for bad in ["0.0.0.0/0", "::/0", "192.168.1.1", "127.0.0.1", "fe80::1"] {
+            let got = plan_filters(true, false, Dir::Both, &remote(&["1.2.3.4", bad]));
+            assert!(matches!(got, Err(WfpError::Refused(_))), "{bad}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn every_application_gets_filters_only_on_layers_with_a_remote_address() {
+        use PermitLayer::*;
+        let v4 = plan_filters(true, false, Dir::Both, &remote(&["1.2.3.4"])).unwrap();
+        assert_eq!(layers(&v4), vec![ConnectV4, RecvAcceptV4]);
+        let v6 = plan_filters(true, false, Dir::Outbound, &remote(&["2001:db8::1"])).unwrap();
+        assert_eq!(layers(&v6), vec![ConnectV6]);
+        let both = remote(&["1.2.3.0/24", "2001:db8::/32"]);
+        let both = plan_filters(true, false, Dir::Both, &both).unwrap();
+        assert_eq!(layers(&both), PermitLayer::ALL.to_vec());
+        for (layer, conds) in &both {
+            assert!(
+                matches!(&conds[..], [ScopeCondition::RemoteAddr(a)] if a.is_v4() != layer.is_v6()),
+                "{layer:?}: {conds:?}"
+            );
+        }
+        // A local address of the other family leaves no layer at all: refused, not ignored.
+        let mut none = remote(&["1.2.3.4"]);
+        none.local_addr = vec!["2001:db8::2".parse().unwrap()];
+        let got = plan_filters(true, false, Dir::Both, &none);
+        assert!(matches!(got, Err(WfpError::Refused(_))), "{got:?}");
+    }
+
+    #[test]
+    fn one_application_is_planned_on_both_families_without_addresses() {
+        use PermitLayer::*;
+        for permit in [false, true] {
+            let all = plan_filters(false, permit, Dir::Both, &Scope::default()).unwrap();
+            assert_eq!(layers(&all), PermitLayer::ALL.to_vec());
+        }
+        let inbound = plan_filters(false, false, Dir::Inbound, &Scope::default()).unwrap();
+        assert_eq!(layers(&inbound), vec![RecvAcceptV4, RecvAcceptV6]);
+    }
+
+    #[test]
+    fn permits_for_every_application_are_refused_by_target() {
+        let got = refuse_permit_for_every_application(&Target::Any);
+        assert!(matches!(got, Err(WfpError::Refused(_))), "{got:?}");
+        assert!(refuse_permit_for_every_application(&Target::Service("x".into())).is_ok());
     }
 
     #[test]

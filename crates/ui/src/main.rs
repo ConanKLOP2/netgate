@@ -1021,10 +1021,17 @@ impl App {
                                         arm = Some(g.name.clone());
                                     }
                                 }
-                                let text =
-                                    tr_fmt(lang, Key::GroupCount, &[&g.name, &g.rules.to_string()]);
-                                ui.add(egui::Label::new(&text).truncate())
-                                    .on_hover_text(text);
+                                if model::is_blocklist_name(&g.name) {
+                                    blocklist_label(ui, g, &self.rules, lang);
+                                } else {
+                                    let text = tr_fmt(
+                                        lang,
+                                        Key::GroupCount,
+                                        &[&g.name, &g.rules.to_string()],
+                                    );
+                                    ui.add(egui::Label::new(&text).truncate())
+                                        .on_hover_text(text);
+                                }
                             });
                         });
                     }
@@ -1064,6 +1071,20 @@ impl App {
             let mut remove = None;
             let mut arm = None;
             let row_h = ui.spacing().interact_size.y;
+            // A blocklist's many rules would drown the others: the "Groups" part stands for them.
+            let listed: Vec<&Rule> = self
+                .rules
+                .iter()
+                .filter(|r| !model::only_in_groups(r))
+                .collect();
+            let hidden = self.rules.len() - listed.len();
+            if hidden > 0 {
+                let text = tr_fmt(lang, Key::BlocklistHidden, &[&hidden.to_string()]);
+                ui.label(egui::RichText::new(text).small().weak());
+            }
+            if listed.is_empty() {
+                return;
+            }
             // Fixed columns; the app column takes the rest and truncates long paths (full path
             // on hover), so Expires and Remove never leave the screen.
             let [w_id, w_dir, w_act, w_exp, w_btn] = [28.0, 56.0, 82.0, 94.0, 76.0];
@@ -1090,15 +1111,22 @@ impl App {
             egui::ScrollArea::vertical()
                 .id_salt("rules_scroll")
                 .auto_shrink([false, false])
-                .show_rows(ui, row_h, self.rules.len(), |ui, range| {
-                    for r in &self.rules[range] {
+                .show_rows(ui, row_h, listed.len(), |ui, range| {
+                    for r in &listed[range] {
                         ui.horizontal(|ui| {
                             sized(ui, [w_id, row_h], egui::Label::new(r.id.to_string()));
-                            let app = model::app_label(&r.app, lang);
+                            let app = model::rule_label(r, lang);
                             let mut hover = match &r.pin {
                                 Some(p) => format!("{app}\nSHA-256: {p}"),
                                 None => app.clone(),
                             };
+                            if r.app == netgate_core::AppId::Any {
+                                hover.push('\n');
+                                hover.push_str(&model::address_preview(
+                                    r.scope.remote_addr.iter(),
+                                    lang,
+                                ));
+                            }
                             let off = self.switched_off.contains(&r.id);
                             for note in model::rule_notes(r, &self.disabled_groups, off, now, lang)
                             {
@@ -1668,6 +1696,26 @@ fn path_button(
         )
     });
     resp
+}
+
+/// The text of a blocklist's row in the "Groups" part: its address count first, so that a long
+/// name cannot push it out of sight; the first addresses on hover.
+fn blocklist_label(ui: &mut egui::Ui, g: &model::GroupInfo, rules: &[Rule], lang: Lang) {
+    let count = model::address_count(g.addresses, lang);
+    let mut text = tr_fmt(lang, Key::BlocklistRow, &[&g.name, &count]);
+    if g.program_rules > 0 {
+        let n = g.program_rules.to_string();
+        text.push_str(", ");
+        text.push_str(&tr_fmt(lang, Key::BlocklistPrograms, &[&n]));
+    }
+    ui.add(egui::Label::new(&text).truncate())
+        .on_hover_ui(|ui| {
+            ui.label(&text);
+            ui.label(model::address_preview(
+                model::group_addresses(rules, &g.name),
+                lang,
+            ));
+        });
 }
 
 /// Like [`section`] with a small title and little air, for a part that shares its column with a
@@ -2729,6 +2777,184 @@ mod render_tests {
                 }
             }
         }
+    }
+
+    const LONG_LIST: &str = "bl.a-very-long-blocklist-name-a-very-long-blocklist-name-a-very1";
+
+    fn entries(n: usize) -> Vec<netgate_core::AddrSpec> {
+        (0..n)
+            .map(|i| {
+                format!("2001:db8:85a3:1234:5678:8a2e:370:{:x}", i + 1)
+                    .parse()
+                    .expect("address")
+            })
+            .collect()
+    }
+
+    /// The four program rules, a big list, a switched-off list with a long name and one rule for
+    /// every application that belongs to no list.
+    fn blocklists(lang: Lang) -> App {
+        let mut a = connected(lang);
+        let mut rules = netgate_core::blocklist::rules_for("bl.ads", &entries(10_000));
+        rules.extend(netgate_core::blocklist::rules_for(LONG_LIST, &entries(1)));
+        let mut single = netgate_core::blocklist::rules_for("bl.tmp", &entries(64)).remove(0);
+        single.group = None;
+        rules.push(single);
+        for (id, r) in (5u64..).zip(&mut rules) {
+            r.id = id;
+        }
+        a.rules.extend(rules);
+        a.disabled_groups = vec![LONG_LIST.into()];
+        a
+    }
+
+    /// 4 program rules, 157 + 1 list rules and the single one.
+    const ALL_RULES: usize = 4 + 157 + 1 + 1;
+    const SINGLE_ID: u64 = 163;
+
+    #[test]
+    fn blocklists_fit_in_both_languages_and_sizes() {
+        for lang in [Lang::En, Lang::Vi] {
+            for (n, size) in [("big", BIG), ("min", MIN)] {
+                check(&format!("blocklists_{lang:?}_{n}"), blocklists(lang), size);
+                let mut armed = blocklists(lang);
+                armed.pending_group_remove = Some((LONG_LIST.into(), std::time::Instant::now()));
+                check(&format!("blocklists_armed_{lang:?}_{n}"), armed, size);
+                let mut only = blocklists(lang);
+                only.rules.retain(model::only_in_groups);
+                check(&format!("blocklists_only_{lang:?}_{n}"), only, size);
+                let mut panic = blocklists(lang);
+                panic.panic_open = true;
+                check(&format!("blocklists_panic_{lang:?}_{n}"), panic, size);
+            }
+        }
+    }
+
+    #[test]
+    fn blocklist_rules_are_counted_in_the_groups_and_hidden_from_the_table() {
+        for (lang, big, long, hidden, any, remove) in [
+            (
+                Lang::En,
+                "Blocklist (10000 addresses): bl.ads".to_string(),
+                format!("Blocklist (1 address): {LONG_LIST}"),
+                "158 blocklist rule(s) hidden (see Groups). Update: netgate blocklist update",
+                "Any application (64 addresses)",
+                "Remove",
+            ),
+            (
+                Lang::Vi,
+                "Danh sách chặn (10000 địa chỉ): bl.ads".to_string(),
+                format!("Danh sách chặn (1 địa chỉ): {LONG_LIST}"),
+                "Ẩn 158 luật danh sách chặn (xem Nhóm). Cập nhật: netgate blocklist update",
+                "Mọi ứng dụng (64 địa chỉ)",
+                "Xóa",
+            ),
+        ] {
+            for size in [BIG, MIN] {
+                let mut h = harness(size, blocklists(lang));
+                h.run_steps(3);
+                assert!(h.query_by_label(&big).is_some(), "{big}");
+                assert!(h.query_by_label(&long).is_some(), "{long}");
+                assert!(h.query_by_label(hidden).is_some(), "{hidden}");
+                // The rule outside a list is the only one for every application in the table
+                // (the fifth row: below the fold of the smallest window).
+                if size == BIG {
+                    assert_eq!(h.query_all_by_label(any).count(), 1);
+                    let single = format!("{remove} {SINGLE_ID} {any}");
+                    assert!(h.get_by_label(&single).rect().max.x <= size.x);
+                }
+                assert!(h.query_by_label_contains(&format!("{remove} 5 ")).is_none());
+                let r = h.get_by_label(&format!("{remove} 1 {CURL}")).rect();
+                assert!(r.max.y <= size.y, "the first rule row is off screen: {r:?}");
+            }
+        }
+        let mut h = harness(BIG, connected(Lang::En));
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_label_contains("hidden (see").count(), 0);
+        assert_eq!(h.query_all_by_label_contains("Blocklist (").count(), 0);
+    }
+
+    #[test]
+    fn a_table_of_blocklist_rules_only_is_not_called_empty() {
+        let mut a = blocklists(Lang::En);
+        a.rules.retain(model::only_in_groups);
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        assert!(h.query_by_label_contains("158 blocklist rule(s)").is_some());
+        assert!(h.query_by_label("No rules yet.").is_none());
+        assert!(h.query_by_label("Application").is_none(), "no empty table");
+    }
+
+    #[test]
+    fn the_panic_warning_counts_hidden_rules_too() {
+        for lang in [Lang::En, Lang::Vi] {
+            let mut a = blocklists(lang);
+            assert_eq!(a.rules.len(), ALL_RULES);
+            a.panic_open = true;
+            let mut h = harness(BIG, a);
+            h.run_steps(3);
+            let warn = tr_fmt(lang, Key::PanicWarn, &[&ALL_RULES.to_string()]);
+            assert!(h.query_by_label(&warn).is_some(), "{warn}");
+        }
+    }
+
+    #[test]
+    fn hovering_a_blocklist_shows_only_its_first_addresses() {
+        for (lang, row, more) in [
+            (
+                Lang::En,
+                "Blocklist (10000 addresses): bl.ads",
+                "and 9992 more",
+            ),
+            (
+                Lang::Vi,
+                "Danh sách chặn (10000 địa chỉ): bl.ads",
+                "và 9992 địa chỉ nữa",
+            ),
+        ] {
+            let mut h = harness(BIG, blocklists(lang));
+            h.run_steps(3);
+            assert!(h.query_by_label_contains(more).is_none());
+            // A pointer event of the headless harness only; the real mouse is not involved.
+            h.get_by_label(row).hover();
+            h.run_steps(20);
+            let tip = h.get_by_label_contains(more);
+            let text = tip
+                .accesskit_node()
+                .label()
+                .or_else(|| tip.accesskit_node().value())
+                .expect("tooltip text");
+            assert_eq!(text.lines().count(), model::PREVIEW_ADDRS + 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn hovering_a_rule_for_every_application_shows_its_first_addresses() {
+        let mut h = harness(BIG, blocklists(Lang::En));
+        h.run_steps(3);
+        h.get_by_label("Any application (64 addresses)").hover();
+        h.run_steps(20);
+        assert!(h.query_by_label_contains("and 56 more").is_some());
+    }
+
+    #[test]
+    fn a_blocklist_switches_and_is_removed_like_a_group() {
+        let (worker, _tx, cmds) = worker::detached();
+        let mut a = blocklists(Lang::En);
+        a.worker = worker;
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        press(&mut h, "Group on: bl.ads");
+        assert!(matches!(
+            cmds.try_recv(),
+            Ok(Cmd::GroupSet { name, enabled: false }) if name == "bl.ads"
+        ));
+        answered(&mut h);
+        press(&mut h, "Remove group bl.ads");
+        assert!(cmds.try_recv().is_err(), "one click only arms");
+        press(&mut h, "Sure? group bl.ads");
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::GroupRemove(n)) if n == "bl.ads"));
+        assert!(cmds.try_recv().is_err());
     }
 
     #[test]

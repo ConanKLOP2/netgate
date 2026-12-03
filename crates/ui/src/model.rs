@@ -1,8 +1,9 @@
 //! Pure UI logic: no egui types, fully unit-testable. User-facing text comes from `i18n`.
 
 use crate::i18n::{self, Key, Lang};
+use netgate_core::blocklist::GROUP_PREFIX;
 use netgate_core::{
-    valid_group, AppId, Direction, EventKind, LoggedEvent, Rule, RuleAction, Schedule,
+    valid_group, AddrSpec, AppId, Direction, EventKind, LoggedEvent, Rule, RuleAction, Schedule,
     ScheduleError, Scope, SeenProgram, ALL_DAYS,
 };
 use std::collections::{BTreeMap, VecDeque};
@@ -310,7 +311,73 @@ pub fn app_label(a: &AppId, lang: Lang) -> String {
         AppId::Exe(p) => netgate_core::safe_path(p),
         AppId::Package(p) => i18n::tr_fmt(lang, Key::AppPackage, &[p]),
         AppId::Service(s) => i18n::tr_fmt(lang, Key::AppService, &[s]),
+        AppId::Any => i18n::tr(lang, Key::AppAny).into(),
     }
+}
+
+/// [`app_label`] of a rule's program; a rule for every application also says how many addresses
+/// it names (the addresses themselves are only shown as a short [`address_preview`]).
+pub fn rule_label(rule: &Rule, lang: Lang) -> String {
+    match rule.app {
+        AppId::Any => i18n::tr_fmt(
+            lang,
+            Key::AppAnyCount,
+            &[&address_count(rule.scope.remote_addr.len(), lang)],
+        ),
+        _ => app_label(&rule.app, lang),
+    }
+}
+
+/// `1 address`, `5 addresses` (entries of a list: addresses, blocks and ranges).
+pub fn address_count(n: usize, lang: Lang) -> String {
+    if n == 1 {
+        i18n::tr(lang, Key::AddressOne).into()
+    } else {
+        i18n::tr_fmt(lang, Key::AddressMany, &[&n.to_string()])
+    }
+}
+
+/// Most addresses a hover text spells out.
+pub const PREVIEW_ADDRS: usize = 8;
+
+/// The first [`PREVIEW_ADDRS`] addresses, one per line, then how many more there are.
+pub fn address_preview<'a>(addrs: impl Iterator<Item = &'a AddrSpec>, lang: Lang) -> String {
+    let mut addrs = addrs;
+    let mut lines: Vec<String> = addrs
+        .by_ref()
+        .take(PREVIEW_ADDRS)
+        .map(ToString::to_string)
+        .collect();
+    let more = addrs.count();
+    if more > 0 {
+        lines.push(i18n::tr_fmt(lang, Key::AddressMore, &[&more.to_string()]));
+    }
+    lines.join("\n")
+}
+
+/// Whether a group is a blocklist, by its name (ignoring ASCII case, as groups are compared).
+pub fn is_blocklist_name(name: &str) -> bool {
+    name.get(..GROUP_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(GROUP_PREFIX))
+}
+
+/// A rule of a blocklist: a list has many, so the rule table leaves them to the "Groups" part.
+/// A rule for every application outside such a group stays in the table, where it can be removed.
+pub fn only_in_groups(rule: &Rule) -> bool {
+    rule.app == AppId::Any && rule.group.as_deref().is_some_and(is_blocklist_name)
+}
+
+/// The addresses of the rules for every application in the group `name`.
+pub fn group_addresses<'a>(rules: &'a [Rule], name: &'a str) -> impl Iterator<Item = &'a AddrSpec> {
+    rules
+        .iter()
+        .filter(move |r| {
+            r.app == AppId::Any
+                && r.group
+                    .as_deref()
+                    .is_some_and(|g| g.eq_ignore_ascii_case(name))
+        })
+        .flat_map(|r| &r.scope.remote_addr)
 }
 
 /// A message shown under the top bar. Resolved to text at draw time so a language switch applies at once.
@@ -552,20 +619,34 @@ pub struct GroupInfo {
     pub name: String,
     pub rules: usize,
     pub enabled: bool,
+    /// Addresses named by its rules for every application.
+    pub addresses: usize,
+    /// Its rules that name one program (a blocklist normally has none).
+    pub program_rules: usize,
 }
 
 /// The groups the rules name (ignoring ASCII case), sorted by name.
 pub fn groups(rules: &[Rule], disabled_groups: &[String]) -> Vec<GroupInfo> {
     let mut found: BTreeMap<String, GroupInfo> = BTreeMap::new();
-    for name in rules.iter().filter_map(|r| r.group.as_deref()) {
-        found
+    for rule in rules {
+        let Some(name) = rule.group.as_deref() else {
+            continue;
+        };
+        let g = found
             .entry(name.to_ascii_lowercase())
             .or_insert_with(|| GroupInfo {
                 name: name.to_string(),
                 rules: 0,
                 enabled: !is_off(name, disabled_groups),
-            })
-            .rules += 1;
+                addresses: 0,
+                program_rules: 0,
+            });
+        g.rules += 1;
+        if rule.app == AppId::Any {
+            g.addresses = g.addresses.saturating_add(rule.scope.remote_addr.len());
+        } else {
+            g.program_rules += 1;
+        }
     }
     found.into_values().collect()
 }
@@ -955,6 +1036,67 @@ mod tests {
             .map(|g| (g.name.as_str(), g.rules, g.enabled))
             .collect();
         assert_eq!(seen, [("Games", 2, false), ("work", 1, true)]);
+    }
+
+    fn list(group: &str, n: usize) -> Vec<Rule> {
+        let entries: Vec<AddrSpec> = (0..n)
+            .map(|i| format!("11.0.{}.{}", i / 256, i % 256).parse().unwrap())
+            .collect();
+        netgate_core::blocklist::rules_for(group, &entries)
+    }
+
+    #[test]
+    fn rules_for_every_application_are_named_by_their_address_count() {
+        let one = list("bl.x", 1).remove(0);
+        assert_eq!(rule_label(&one, Lang::En), "Any application (1 address)");
+        assert_eq!(rule_label(&one, Lang::Vi), "Mọi ứng dụng (1 địa chỉ)");
+        let full = list("bl.x", 64).remove(0);
+        assert_eq!(
+            rule_label(&full, Lang::En),
+            "Any application (64 addresses)"
+        );
+        assert_eq!(rule_label(&full, Lang::Vi), "Mọi ứng dụng (64 địa chỉ)");
+        assert_eq!(rule_label(&rule_for(r"C:\a.exe"), L), r"C:\a.exe");
+    }
+
+    #[test]
+    fn the_address_preview_stays_short() {
+        let rules = list("bl.x", 10_000);
+        let text = address_preview(group_addresses(&rules, "BL.X"), L);
+        assert_eq!(text.lines().count(), PREVIEW_ADDRS + 1);
+        assert!(text.starts_with("11.0.0.0\n11.0.0.1\n"), "{text}");
+        assert!(text.ends_with("and 9992 more"), "{text}");
+        assert!(text.len() < 400);
+        let few = list("bl.y", 2);
+        assert_eq!(
+            address_preview(group_addresses(&few, "bl.y"), L),
+            "11.0.0.0\n11.0.0.1"
+        );
+    }
+
+    #[test]
+    fn only_rules_of_a_blocklist_leave_the_table() {
+        assert!(is_blocklist_name("bl.x") && is_blocklist_name("BL.x"));
+        for other in ["bl", "blx", "games", "x.bl.", "bé.x", ""] {
+            assert!(!is_blocklist_name(other), "{other:?}");
+        }
+        let mut any = list("bl.x", 1).remove(0);
+        assert!(only_in_groups(&any));
+        any.group = Some("games".into());
+        assert!(!only_in_groups(&any), "not a blocklist");
+        any.group = None;
+        assert!(!only_in_groups(&any), "no other place to show it");
+        let mut exe = rule_for(r"C:\a.exe");
+        exe.group = Some("bl.x".into());
+        assert!(!only_in_groups(&exe), "a program rule stays");
+
+        let mut rules = list("bl.x", 150);
+        rules.push(exe);
+        let g = groups(&rules, &[]);
+        assert_eq!(
+            (g.len(), g[0].rules, g[0].addresses, g[0].program_rules),
+            (1, 4, 150, 1)
+        );
     }
 
     #[test]
