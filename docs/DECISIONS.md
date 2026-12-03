@@ -462,4 +462,5 @@ Proposal 10.
 - The Start menu shortcut passes `--elevate`: the UI starts itself again with "runas" and Windows asks.
 - Signing is a hook (`scripts/sign.ps1`, secrets `SIGNING_PFX_BASE64`/`SIGNING_PFX_PASSWORD`, tags only). No certificate exists, so releases are unsigned until the owner adds one; key stores that cannot export a PFX need another signing step.
 - The CI job `msi` builds the installer and installs, runs, upgrades and removes it on the throwaway runner, and signs with a throwaway certificate. Not verified: a real certificate with timestamping, the UAC prompt of the shortcut, and behaviour at a real boot.
+- A panic in any thread of the service ends the process (a service without its serving thread would look healthy while `panic` could not reach it), so the filters go and the failure actions restart it; printing never panics. A removal that Windows Installer rolls back registers the service again with its automatic start (`restore`). The C runtime is linked statically (`.cargo/config.toml`): a clean Windows has no redistributable.
 Reverse: uninstall the MSI (or `netgate-service unregister`), revert the PR.

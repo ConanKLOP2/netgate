@@ -42,6 +42,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (the exact version comes from rust-toolchain.toml)
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo build --release --workspace --locked
+      - name: The programs need no Visual C++ redistributable
+        run: |
+          foreach ($exe in 'netgate.exe', 'netgate-service.exe', 'netgate-ui.exe') {
+            $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("target\release\$exe"))
+            if ($text -match '(?i)(vcruntime140[^\\/]{0,4}\.dll|api-ms-win-crt-)') { throw "$exe imports $($Matches[1])" }
+            Write-Host "$exe is self contained"
+          }
       - run: dotnet tool install --global wix --version 5.0.2
       - name: Build two versions of the installer
         run: |

@@ -57,9 +57,14 @@
     <CustomAction Id="UnregisterService" FileRef="ServiceExe" ExeCommand="unregister"
                   Execute="deferred" Impersonate="no" Return="ignore" />
 
+    <CustomAction Id="RestoreOnRollback" FileRef="ServiceExe" ExeCommand="restore"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+
     <InstallExecuteSequence>
       <!-- A real removal only: an upgrade keeps the registration and with it the start type. -->
       <Custom Action="UnregisterService" Before="RemoveFiles"
+              Condition="(REMOVE=&quot;ALL&quot;) AND (NOT UPGRADINGPRODUCTCODE)" />
+      <Custom Action="RestoreOnRollback" Before="UnregisterService"
               Condition="(REMOVE=&quot;ALL&quot;) AND (NOT UPGRADINGPRODUCTCODE)" />
       <Custom Action="UnregisterOnRollback" Before="RegisterService"
               Condition="(NOT Installed) AND (NOT WIX_UPGRADE_DETECTED)" />

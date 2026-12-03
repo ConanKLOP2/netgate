@@ -44,6 +44,19 @@ enum Outcome {
     Untrusted(String),
 }
 
+/// Warnings printed so far, for a log that is opened only after the folder exists.
+static MOVED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn warn_moved(text: String) {
+    say!("{text}");
+    MOVED.lock().unwrap_or_else(|e| e.into_inner()).push(text);
+}
+
+/// The warnings about folders moved aside, once.
+pub fn take_warnings() -> Vec<String> {
+    std::mem::take(&mut *MOVED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Creates `dir` with the restricted DACL, or adopts a trusted existing folder, or moves an
 /// untrusted one aside and creates a fresh one.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
@@ -89,11 +102,11 @@ fn prepare(dir: &Path, sd: PSECURITY_DESCRIPTOR) -> Result<(), String> {
                     dir.display()
                 )
             })?;
-            eprintln!(
+            warn_moved(format!(
                 "WARNING: {} {why}; it was moved to {} and a new private folder was created (your old rules are NOT loaded)",
                 dir.display(),
                 aside.display()
-            );
+            ));
             match apply(dir, sd)? {
                 Outcome::Ready => Ok(()),
                 Outcome::Untrusted(w) => {

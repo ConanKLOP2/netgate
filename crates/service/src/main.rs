@@ -3,6 +3,16 @@
 //!
 //! Safety: filters live in a *dynamic* WFP session, so they vanish if this process dies or is
 //! closed. The pipe only accepts SYSTEM and Administrators and rejects remote clients.
+/// A line on standard error that never panics: under the service control manager it goes to a
+/// file, and a full disk must not take a worker thread down.
+#[cfg(windows)]
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
@@ -15,7 +25,8 @@ const USAGE: &str = "usage (elevated):
   netgate-service run                 serve in this console
   netgate-service register            register the Windows service (starts on demand)
   netgate-service autostart on|off    start it with Windows, or only on demand
-  netgate-service unregister          stop and remove the Windows service";
+  netgate-service unregister          stop and remove the Windows service
+  netgate-service restore             register again after a removal that was rolled back";
 
 #[cfg(windows)]
 fn main() {
@@ -27,6 +38,7 @@ fn main() {
         ["service"] => winservice::dispatch(),
         ["register"] => winservice::register(),
         ["unregister"] => winservice::unregister(),
+        ["restore"] => winservice::restore(),
         ["autostart", "on"] => winservice::autostart(true),
         ["autostart", "off"] => winservice::autostart(false),
         _ => {

@@ -5,7 +5,7 @@
 //! opt-in), and registering again keeps the start type that was chosen. Stopping the service ends
 //! the process, which closes the dynamic WFP session and with it every filter.
 
-use crate::app;
+use crate::{app, secure_dir};
 use std::fs::OpenOptions;
 use std::os::windows::io::IntoRawHandle;
 use std::path::{Path, PathBuf};
@@ -49,6 +49,7 @@ fn last(what: &str, e: &windows::core::Error) -> String {
 
 /// Hands this process to the service control manager; returns when the service has stopped.
 pub fn dispatch() -> Result<(), String> {
+    abort_on_panic();
     let mut name: Vec<u16> = "netgate".encode_utf16().chain(Some(0)).collect();
     let table = [
         SERVICE_TABLE_ENTRYW {
@@ -107,7 +108,7 @@ fn report(handle: SERVICE_STATUS_HANDLE, state: SERVICE_STATUS_CURRENT_STATE, fa
     };
     // SAFETY: `handle` came from the registration; `status` is a complete structure.
     if let Err(e) = unsafe { SetServiceStatus(handle, &status) } {
-        eprintln!("warning: cannot report the service state: {e}");
+        say!("warning: cannot report the service state: {e}");
     }
 }
 
@@ -126,7 +127,7 @@ unsafe extern "system" fn service_main(_count: u32, _args: *mut PWSTR) {
     report(handle, SERVICE_START_PENDING, false);
     if let Err(e) = log_to_file() {
         // Nowhere to say it; the service still runs.
-        eprintln!("warning: no service log: {e}");
+        say!("warning: no service log: {e}");
     }
     std::thread::spawn(move || {
         let ready = tx.clone();
@@ -148,13 +149,13 @@ unsafe extern "system" fn service_main(_count: u32, _args: *mut PWSTR) {
                 if let Some(q) = quiesce.take() {
                     q();
                 }
-                eprintln!("netgate-service stopping; its filters go with the process");
+                say!("netgate-service stopping; its filters go with the process");
                 report(handle, SERVICE_STOPPED, false);
                 return;
             }
             Event::Ended(result) => {
                 if let Err(e) = &result {
-                    eprintln!("netgate-service: {e}");
+                    say!("netgate-service: {e}");
                 }
                 report(handle, SERVICE_STOPPED, result.is_err());
                 return;
@@ -178,7 +179,23 @@ fn log_to_file() -> Result<(), String> {
     // The handle is kept open for the life of the process.
     let raw = file.into_raw_handle();
     // SAFETY: `raw` is an open file handle that is never closed.
-    unsafe { SetStdHandle(STD_ERROR_HANDLE, HANDLE(raw)) }.map_err(|e| e.to_string())
+    unsafe { SetStdHandle(STD_ERROR_HANDLE, HANDLE(raw)) }.map_err(|e| e.to_string())?;
+    // Said before there was a log to say it in.
+    for warning in secure_dir::take_warnings() {
+        say!("{warning}");
+    }
+    Ok(())
+}
+
+/// A panic in any thread ends the process: a service that lost its serving or timer thread would
+/// look healthy while nothing could reach it. Its filters go with it and the service manager
+/// restarts it.
+fn abort_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        std::process::abort();
+    }));
 }
 
 /// A handle of the service control manager or of a service, closed on drop.
@@ -327,10 +344,11 @@ pub fn register() -> Result<(), String> {
         .map_err(|e| last("cannot create the service", &e))?
     };
     describe(&service)?;
+    note_autostart(false);
     if start_type(&service)? == SERVICE_AUTO_START {
         // Not a reason to undo an installation.
         if let Err(e) = start(&service) {
-            eprintln!("warning: {e}");
+            say!("warning: {e}");
         }
     }
     Ok(())
@@ -422,6 +440,40 @@ fn state(service: &Sc) -> Result<SERVICE_STATUS_CURRENT_STATE, String> {
     )
 }
 
+/// Left by `unregister` for a removal that is rolled back; any other registration deletes it.
+fn marker() -> Result<PathBuf, String> {
+    Ok(app::data_dir()?.join("autostart.before-removal"))
+}
+
+fn note_autostart(on: bool) {
+    let done = marker().and_then(|m| {
+        if on {
+            std::fs::write(&m, "").map_err(|e| e.to_string())
+        } else {
+            let _ = std::fs::remove_file(&m);
+            Ok(())
+        }
+    });
+    if let Err(e) = done {
+        say!("warning: cannot note the start type: {e}");
+    }
+}
+
+/// Registers again after a removal that Windows Installer rolled back, with the automatic start
+/// it had.
+pub fn restore() -> Result<(), String> {
+    let was_auto = marker().is_ok_and(|m| m.exists());
+    register()?;
+    if was_auto {
+        autostart(true)?;
+        let scm = manager(SC_MANAGER_CONNECT)?;
+        if let Some(service) = open(&scm)? {
+            start(&service)?;
+        }
+    }
+    Ok(())
+}
+
 /// Stops the service and removes its registration. Not registered is fine. The rules and logs
 /// stay.
 pub fn unregister() -> Result<(), String> {
@@ -429,20 +481,27 @@ pub fn unregister() -> Result<(), String> {
     let Some(service) = open(&scm)? else {
         return Ok(());
     };
+    note_autostart(start_type(&service)? == SERVICE_AUTO_START);
     let mut status = SERVICE_STATUS::default();
     // SAFETY: `status` is a valid out structure.
     if let Err(e) = unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } {
         if e.code() != ERROR_SERVICE_NOT_ACTIVE.to_hresult() {
             // Still deleted below: it then goes away when its process ends.
-            eprintln!("warning: cannot stop the service: {e}");
+            say!("warning: cannot stop the service: {e}");
         }
     }
     let since = Instant::now();
     while state(&service)? != SERVICE_STOPPED && since.elapsed() < STOP_WAIT {
         std::thread::sleep(Duration::from_millis(200));
     }
+    let stopped = state(&service)? == SERVICE_STOPPED;
     // SAFETY: `service` is open with delete access.
-    unsafe { DeleteService(service.0) }.map_err(|e| last("cannot remove the service", &e))
+    unsafe { DeleteService(service.0) }.map_err(|e| last("cannot remove the service", &e))?;
+    if stopped {
+        Ok(())
+    } else {
+        Err("the service did not stop: it and its filters stay until its process ends, then it is removed".into())
+    }
 }
 
 #[cfg(test)]

@@ -303,7 +303,7 @@ fn quarantine(path: &std::path::Path, why: &str) {
         .map_or(0, |d| d.as_secs());
     let bad = path.with_extension(format!("json.bad.{stamp}"));
     let kept = std::fs::rename(path, &bad).is_ok();
-    eprintln!(
+    say!(
         "WARNING: config not used ({why}); starting with the default config{}",
         if kept {
             format!(", the old file was kept as {}", bad.display())
@@ -369,7 +369,7 @@ fn load_config(path: &std::path::Path) -> Config {
         .map_or(0, |d| d.as_secs());
     let copy = path.with_extension(format!("json.unreadable.{stamp}"));
     let _ = std::fs::copy(path, &copy);
-    eprintln!(
+    say!(
         "WARNING: config could not be read ({}); starting with the default config, the file was left in place (copy: {})",
         last_io.unwrap_or_default(),
         copy.display()
@@ -396,7 +396,7 @@ fn load_apps(path: &std::path::Path) -> AppBook {
             .map_or(0, |d| d.as_secs());
         let bad = path.with_extension(format!("json.bad.{stamp}"));
         let kept = std::fs::rename(path, &bad).is_ok();
-        eprintln!(
+        say!(
             "WARNING: {} not used ({why}); tracking of programs without a rule is off and its list empty{}",
             path.display(),
             if kept {
@@ -437,7 +437,7 @@ fn spawn_app_sampler(ctl: Arc<Mutex<Controller<WfpEnforcer>>>) {
                 }
                 Err(e) => {
                     if !failing {
-                        eprintln!("warning: cannot read the connections: {e}");
+                        say!("warning: cannot read the connections: {e}");
                     }
                     failing = true;
                 }
@@ -486,7 +486,7 @@ fn spawn_timer(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, cfg_path: PathBuf, apps
                         .apps
                         .save_failed();
                     if !apps_failing {
-                        eprintln!("warning: could not save {}: {e}", apps_path.display());
+                        say!("warning: could not save {}: {e}", apps_path.display());
                     }
                     apps_failing = true;
                 }
@@ -533,7 +533,7 @@ impl LogFile {
                 // The folder is checked and, if need be, made again next time.
                 self.ready = false;
                 if !self.failing {
-                    eprintln!(
+                    say!(
                         "warning: could not write the log in {}: {e}",
                         self.dir.display()
                     );
@@ -565,7 +565,7 @@ pub fn run(listening: impl FnOnce(Quiesce)) -> Result<(), String> {
     }) {
         Ok(s) => Some(s),
         Err(e) => {
-            eprintln!("warning: no network events: {e}");
+            say!("warning: no network events: {e}");
             None
         }
     };
@@ -590,7 +590,7 @@ pub fn run(listening: impl FnOnce(Quiesce)) -> Result<(), String> {
         ctl.journal.started(wall_clock());
     }
     for w in ctl.startup(now()) {
-        eprintln!("warning: {w}");
+        say!("warning: {w}");
     }
     let ctl = Arc::new(Mutex::new(ctl));
 
@@ -661,7 +661,7 @@ fn spawn_pin_watch(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, wake: Receiver<()>)
                     .apply_pin_result(t, read, now());
                 for line in log {
                     if !said.contains(&line) {
-                        eprintln!("warning: {line}");
+                        say!("warning: {line}");
                     }
                     lines.insert(line);
                 }
@@ -722,14 +722,14 @@ fn serve(
             std::io::Error::last_os_error()
         ));
     }
-    eprintln!("netgate-service listening on {PIPE_NAME} (filters vanish when it stops)");
+    say!("netgate-service listening on {PIPE_NAME} (filters vanish when it stops)");
     listening();
 
     loop {
         // SAFETY: valid pipe handle; a client that connected early gives ERROR_PIPE_CONNECTED.
         if let Err(e) = unsafe { ConnectNamedPipe(pipe, None) } {
             if e.code() != ERROR_PIPE_CONNECTED.to_hresult() {
-                eprintln!("connect: {e}");
+                say!("connect: {e}");
                 // A client that connected and left between two clients (ERROR_NO_DATA) leaves
                 // the pipe in the closing state: without a disconnect every retry fails the same
                 // way and the service would spin without ever serving `panic` again.
