@@ -167,6 +167,20 @@ strings! {
     BlockButton => "Block this app", "Chặn ứng dụng này";
     AllowButton => "Allow this app", "Cho phép ứng dụng này";
     AddNote => "Allow rules only take effect in allow-list mode.", "Luật cho phép chỉ có hiệu lực ở chế độ allow-list.";
+    // Pinned programs
+    PinCheck => "Pin the file content (SHA-256)", "Ghim nội dung file (SHA-256)";
+    PinHelp => "The rule remembers what the file contains. An allow rule grants nothing once the file changes (also after a normal update) until you trust the new file. A block rule keeps working and warns. Renaming or moving a blocked program still escapes a block rule.", "Luật ghi nhớ nội dung file. Luật cho phép hết tác dụng khi file đổi (kể cả khi cập nhật bình thường) cho tới khi bạn tin cậy file mới. Luật chặn vẫn chạy và cảnh báo. Đổi tên hoặc chuyển chỗ chương trình vẫn thoát được luật chặn.";
+    PinHeading => "Pinned programs that do not match", "Chương trình đã ghim không khớp";
+    PinChanged => "Rule {0}: the program changed.", "Luật {0}: chương trình đã thay đổi.";
+    PinUnreadable => "Rule {0}: the program cannot be read.", "Luật {0}: không đọc được chương trình.";
+    PinStillAllowed => "Its permit could not be withdrawn yet.", "Chưa thu hồi được quyền cho phép.";
+    PinTrust => "Trust new file", "Tin file mới";
+    MsgPinAdded => "Rule {0} added and pinned", "Đã thêm và ghim luật {0}";
+    MsgPinNotGranted => "Rule {0} added, but NOT granted: the file does not match the pin", "Đã thêm luật {0} nhưng CHƯA cấp quyền: file không khớp mã ghim";
+    MsgPinMismatch => "Rule {0} added. Warning: the file does not match the pin", "Đã thêm luật {0}. Cảnh báo: file không khớp mã ghim";
+    MsgPinned => "Rule {0} now trusts the current file", "Luật {0} đã tin cậy file hiện tại";
+    MsgPinWithheld => "Some pinned allow rules were NOT granted: their program changed or cannot be read.", "Một số luật cho phép đã ghim KHÔNG được cấp quyền: chương trình đã đổi hoặc không đọc được.";
+    ErrCannotPin => "Cannot pin", "Không ghim được";
     // Mode panel
     ModeHeading => "Mode", "Chế độ";
     ModeBlockHelp => "Everything is allowed except apps with a block rule.", "Mọi thứ được phép, trừ các ứng dụng có luật chặn.";
@@ -273,7 +287,12 @@ pub fn localize_service(lang: Lang, raw: &str) -> Option<String> {
         Some(tr_fmt(lang, key, &[n]))
     };
     if r.starts_with("allow-list mode ON.") {
-        return Some(tr(lang, Key::MsgAllowOn).to_string());
+        let mut t = tr(lang, Key::MsgAllowOn).to_string();
+        if r.contains("NOT granted") {
+            t.push(' ');
+            t.push_str(tr(lang, Key::MsgPinWithheld));
+        }
+        return Some(t);
     }
     if r == "allow-list mode confirmed and kept" {
         return Some(tr(lang, Key::MsgAllowKept).to_string());
@@ -304,11 +323,28 @@ pub fn localize_service(lang: Lang, raw: &str) -> Option<String> {
         return Some(tr(lang, Key::MsgModeBlock).to_string());
     }
     if let Some(rest) = r.strip_prefix("rule ") {
-        if let Some(id) = rest.split(' ').next().filter(|s| digits(s).is_some()) {
-            if rest[id.len()..].starts_with(" NOT removed") {
-                return Some(tr_fmt(lang, Key::MsgRuleNotRemoved, &[id]));
+        let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let (id, tail) = rest.split_at(end);
+        if !id.is_empty() {
+            for (start, key) in [
+                (" NOT removed", Key::MsgRuleNotRemoved),
+                (" added, pinned to ", Key::MsgPinAdded),
+                (" added, but NOT granted", Key::MsgPinNotGranted),
+                (
+                    " added; WARNING: the file does not match",
+                    Key::MsgPinMismatch,
+                ),
+                (" pinned", Key::MsgPinned),
+                (": the file is unchanged", Key::MsgPinned),
+            ] {
+                if tail.starts_with(start) {
+                    return Some(tr_fmt(lang, key, &[id]));
+                }
             }
         }
+    }
+    if let Some(rest) = r.strip_prefix("cannot pin: ") {
+        return Some(format!("{}: {rest}", tr(lang, Key::ErrCannotPin)));
     }
     numbered("rule ", " added", Key::MsgRuleAdded)
         .or_else(|| numbered("rule ", " removed", Key::MsgRuleRemoved))
@@ -481,6 +517,32 @@ mod tests {
             describe_error(Lang::Vi, "no rule with id 4"),
             "Lỗi: Không có luật nào có mã 4"
         );
+    }
+
+    #[test]
+    fn pin_messages_are_translated() {
+        let vi = |m: &str| describe_info(Lang::Vi, m);
+        assert_eq!(vi("rule 3 added, pinned to ab12"), "Đã thêm và ghim luật 3");
+        assert!(
+            vi("rule 3 added, but NOT granted: the file does not match the pin")
+                .contains("CHƯA cấp quyền")
+        );
+        assert!(vi("rule 3 added; WARNING: the file does not match the pin").contains("Cảnh báo"));
+        assert_eq!(vi("rule 3 pinned: ab"), "Luật 3 đã tin cậy file hiện tại");
+        assert_eq!(
+            vi("rule 3 pinned to the new file: ab (was cd)"),
+            "Luật 3 đã tin cậy file hiện tại"
+        );
+        assert_eq!(
+            vi("rule 3: the file is unchanged, pin ab"),
+            "Luật 3 đã tin cậy file hiện tại"
+        );
+        assert!(describe_error(Lang::Vi, "cannot pin: gone").contains("Không ghim được: gone"));
+        assert!(
+            vi("allow-list mode ON. Run ... 1 pinned allow rule(s) NOT granted")
+                .contains("KHÔNG được cấp quyền")
+        );
+        assert_eq!(vi("rule 5 added"), "Đã thêm luật 5");
     }
 
     #[test]

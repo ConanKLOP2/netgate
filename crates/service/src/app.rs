@@ -3,8 +3,9 @@ use netgate_core::proto::{
 };
 use netgate_core::{Config, ConfigError, Direction, EventLog, Rule};
 use netgate_wfp::events::Subscription;
+use netgate_wfp::pinfile::{self, Fingerprint};
 use netgate_wfp::{Dir, Engine, Target};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::mem::ManuallyDrop;
@@ -218,6 +219,10 @@ impl Enforcer for WfpEnforcer {
         Ok(())
     }
 
+    fn digest(&mut self, path: &str) -> Result<String, String> {
+        netgate_wfp::pinfile::digest(path).map_err(|e| e.to_string())
+    }
+
     fn panic(&mut self) -> Result<usize, String> {
         // Forget the recorded ids only after the provider-wide removal succeeded: on a partial
         // failure they are all still needed by a retry (`leave_allow_list`, `unblock`).
@@ -387,7 +392,84 @@ pub fn run() -> Result<(), String> {
         });
     }
 
+    spawn_pin_watch(Arc::clone(&ctl));
+
     serve(&ctl, &path)
+}
+
+/// How often pinned programs are looked at. A replaced program keeps its permit for at most
+/// about this long (plus the time to read it).
+const PIN_CHECK_EVERY: Duration = Duration::from_secs(5);
+/// A program whose fingerprint did not change is still read again after this long.
+const PIN_REREAD_AFTER: Duration = Duration::from_secs(300);
+
+/// The last reading of one pinned program.
+struct Seen {
+    fingerprint: Fingerprint,
+    at: Instant,
+    digest: String,
+}
+
+/// The digest of `path`, from `cache` while the file's fingerprint stands. Failures are never
+/// cached.
+fn read_pinned(cache: &mut HashMap<String, Seen>, path: &str) -> Result<String, String> {
+    // Taken before the content: a write during the read changes it and forces another read.
+    let fingerprint = match pinfile::fingerprint(path) {
+        Ok(f) => f,
+        Err(e) => {
+            cache.remove(path);
+            return Err(e.to_string());
+        }
+    };
+    if let Some(s) = cache.get(path) {
+        if s.fingerprint == fingerprint && s.at.elapsed() < PIN_REREAD_AFTER {
+            return Ok(s.digest.clone());
+        }
+    }
+    cache.remove(path);
+    let digest = pinfile::digest(path).map_err(|e| e.to_string())?;
+    cache.insert(
+        path.to_string(),
+        Seen {
+            fingerprint,
+            at: Instant::now(),
+            digest: digest.clone(),
+        },
+    );
+    Ok(digest)
+}
+
+/// Watches pinned programs. Files are read without the controller lock, so a big or slow file
+/// never delays `panic`.
+fn spawn_pin_watch(ctl: Arc<Mutex<Controller<WfpEnforcer>>>) {
+    std::thread::spawn(move || {
+        let mut cache: HashMap<String, Seen> = HashMap::new();
+        // Lines printed in the last round: a failure that repeats is reported once.
+        let mut said: HashSet<String> = HashSet::new();
+        loop {
+            std::thread::sleep(PIN_CHECK_EVERY);
+            let targets = ctl
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pin_targets(now());
+            cache.retain(|path, _| targets.iter().any(|t| &t.path == path));
+            let mut lines = HashSet::new();
+            for t in &targets {
+                let read = read_pinned(&mut cache, &t.path);
+                let log = ctl
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .apply_pin_result(t, read, now());
+                for line in log {
+                    if !said.contains(&line) {
+                        eprintln!("warning: {line}");
+                    }
+                    lines.insert(line);
+                }
+            }
+            said = lines;
+        }
+    });
 }
 
 fn serve(ctl: &Mutex<Controller<WfpEnforcer>>, cfg_path: &std::path::Path) -> Result<(), String> {

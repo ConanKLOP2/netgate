@@ -2,7 +2,7 @@
 
 use netgate_core::client::call;
 use netgate_core::proto::{Request, Response};
-use netgate_core::{LoggedEvent, Mode, Rule};
+use netgate_core::{LoggedEvent, Mode, PinProblem, Rule};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -54,6 +54,13 @@ pub fn clamp_next(next: Instant, now: Instant, every: Duration) -> Instant {
 pub enum Cmd {
     Panic,
     Add(Rule),
+    /// Add a rule pinned to the file's current content.
+    AddPinned(Rule),
+    /// Trust the file of a pinned rule, if it still has the digest that was shown.
+    Pin {
+        id: u64,
+        expect: String,
+    },
     Remove(u64),
     SetMode {
         mode: Mode,
@@ -74,6 +81,7 @@ pub enum Msg {
         pending_secs: Option<u64>,
         /// See `Response::State`.
         warning: Option<String>,
+        pin_problems: Vec<PinProblem>,
     },
     Events(Vec<LoggedEvent>),
     /// The service restarted or we reconnected: sequence numbers start over, drop the old log.
@@ -130,6 +138,11 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool
                 let req = match cmd {
                     Cmd::Panic => Request::Panic,
                     Cmd::Add(rule) => Request::Add { rule },
+                    Cmd::AddPinned(rule) => Request::AddPinned { rule },
+                    Cmd::Pin { id, expect } => Request::Pin {
+                        id,
+                        expect: Some(expect),
+                    },
                     Cmd::Remove(id) => Request::Remove { id },
                     Cmd::SetMode { mode, confirm } => Request::SetMode { mode, confirm },
                     Cmd::Confirm => Request::ConfirmMode,
@@ -159,6 +172,7 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool
                     pending_secs,
                     instance,
                     warning,
+                    pin_problems,
                 }) => {
                     // A new connection or a restarted service (new instance id): sequence
                     // numbers start over, so the old log and cursor are dropped.
@@ -176,6 +190,7 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool
                             rules,
                             pending_secs,
                             warning,
+                            pin_problems,
                         })
                     {
                         return;

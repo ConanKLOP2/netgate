@@ -8,6 +8,8 @@ use std::io::Write;
 use std::path::Path;
 
 pub const CONFIG_VERSION: u32 = 1;
+/// Most rules that may carry a pin: each pinned file is read and hashed by the service.
+pub const MAX_PINNED: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +53,7 @@ pub enum ConfigError {
     Rule(u64, RuleError),
     DuplicateId(u64),
     NotFound(u64),
+    TooManyPins,
 }
 
 impl fmt::Display for ConfigError {
@@ -62,6 +65,7 @@ impl fmt::Display for ConfigError {
             Self::Rule(id, e) => write!(f, "rule {id}: {e}"),
             Self::DuplicateId(id) => write!(f, "duplicate rule id {id}"),
             Self::NotFound(id) => write!(f, "no rule with id {id}"),
+            Self::TooManyPins => write!(f, "at most {MAX_PINNED} rules can be pinned"),
         }
     }
 }
@@ -74,9 +78,16 @@ impl Config {
         let id = self.next_id;
         rule.id = id;
         rule.validate().map_err(|e| ConfigError::Rule(id, e))?;
+        if rule.pin.is_some() && self.pinned_count() >= MAX_PINNED {
+            return Err(ConfigError::TooManyPins);
+        }
         self.next_id = id.checked_add(1).ok_or(ConfigError::DuplicateId(id))?;
         self.rules.push(rule);
         Ok(id)
+    }
+
+    pub fn pinned_count(&self) -> usize {
+        self.rules.iter().filter(|r| r.pin.is_some()).count()
     }
 
     pub fn remove(&mut self, id: u64) -> Result<Rule, ConfigError> {
@@ -167,6 +178,7 @@ mod tests {
             action: RuleAction::Allow,
             scope: Scope::default(),
             expires_at: None,
+            pin: None,
         }
     }
 

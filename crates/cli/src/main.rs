@@ -4,6 +4,7 @@
 //! netgate add (--exe <path> | --service <name> | --package <family>) [--allow] [--out|--in|--both] [--minutes N]
 //!             [--proto tcp|udp|icmp] [--port N|A-B] [--addr A]... [--local-port N|A-B] [--local-addr A]...
 //! netgate remove <id>
+//! netgate pin <id> [sha256]    (trust what the rule's file contains now)
 //! netgate mode block_list | allow_list --yes   (allow_list can cut the network off, see README)
 //! netgate confirm                              (keep allow-list mode within 60 s)
 //! netgate export [file] [--force]    (rules as JSON, to stdout when no file)
@@ -12,7 +13,10 @@
 use netgate_core::client::call;
 use netgate_core::proto::{Request, Response, MAX_REQUEST};
 use netgate_core::transfer::{export_rules, import_rules, MAX_BYTES};
-use netgate_core::{AddrSpec, AppId, Config, Direction, Mode, Protocol, Rule, RuleAction, Scope};
+use netgate_core::{
+    AddrSpec, AppId, Config, Direction, Mode, PinKind, PinProblem, Protocol, Rule, RuleAction,
+    Scope, PIN_LEN,
+};
 use std::io::Read;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,7 +26,9 @@ const USAGE: &str = "usage:
   netgate add (--exe <path> | --service <name> | --package <family>) [--allow] [--out|--in|--both] [--minutes N]
               [--proto tcp|udp|icmp] [--port N|A-B] [--addr A]... [--local-port N|A-B] [--local-addr A]...
               (A = IP, CIDR block 10.0.0.0/8, or range 1.1.1.1-1.1.1.9; --addr and --local-addr may repeat)
+              [--pin]  (--exe only: an allow rule then grants nothing once the file's content changes)
   netgate remove <id>
+  netgate pin <id> [sha256]       (trust what the rule's file contains now)
   netgate mode block_list
   netgate mode allow_list --yes   (blocks everything except allowed apps; see README)
   netgate confirm                 (keep allow-list mode, within 60 s)
@@ -110,13 +116,31 @@ fn rule_line(r: &Rule, mode: Mode) -> String {
     let expires = r
         .expires_at
         .map_or("never".to_string(), |t| format!("unix {t}"));
+    let pinned = r.pin.as_ref().map_or(String::new(), |p| {
+        format!("  pinned {}", p.get(..12).unwrap_or(p))
+    });
     format!(
-        "{:>4}  {action} {:?} {app}{}{}  expires {expires}{inactive}",
+        "{:>4}  {action} {:?} {app}{}{}{pinned}  expires {expires}{inactive}",
         r.id,
         r.direction,
         if sc.is_empty() { "" } else { "  scope: " },
         sc,
     )
+}
+
+/// The extra line under a pinned rule whose file does not match; empty otherwise.
+fn pin_problem_line(id: u64, problems: &[PinProblem]) -> Option<String> {
+    let p = problems.iter().find(|p| p.id == id)?;
+    let what = match p.kind {
+        PinKind::Changed => format!("the program CHANGED, it is now {}", p.detail),
+        PinKind::Unreadable => format!("the program cannot be read: {}", p.detail),
+    };
+    let permit = if p.still_allowed {
+        " (its permit could NOT be withdrawn yet)"
+    } else {
+        ""
+    };
+    Some(format!("      ! {what}{permit}"))
 }
 
 fn parse(args: &[String]) -> Result<Request, String> {
@@ -127,6 +151,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
     let most = match args.first().map(String::as_str) {
         Some("status" | "list" | "panic" | "confirm") => 1,
         Some("remove" | "events") => 2,
+        Some("pin") => 3,
         Some("mode") if args.get(1).map(String::as_str) == Some("block_list") => 2,
         _ => usize::MAX,
     };
@@ -147,6 +172,19 @@ fn parse(args: &[String]) -> Result<Request, String> {
             let id = args.get(1).ok_or("remove needs an id")?;
             Ok(Request::Remove {
                 id: id.parse().map_err(|_| "id must be a number")?,
+            })
+        }
+        Some("pin") => {
+            let id = args.get(1).ok_or("pin needs an id")?;
+            let expect = args.get(2).cloned();
+            if let Some(d) = &expect {
+                if d.len() != PIN_LEN || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(netgate_core::RuleError::BadPin.to_string());
+                }
+            }
+            Ok(Request::Pin {
+                id: id.parse().map_err(|_| "id must be a number")?,
+                expect,
             })
         }
         Some("confirm") => Ok(Request::ConfirmMode),
@@ -171,6 +209,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
         Some("add") => {
             let (mut app, mut dir, mut minutes) = (None::<AppId>, Direction::Outbound, None::<u64>);
             let mut action = RuleAction::Block;
+            let mut pin = false;
             let (mut saw_allow, mut saw_block) = (false, false);
             let mut scope = Scope::default();
             let mut it = args[1..].iter();
@@ -198,6 +237,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
                         saw_block = true;
                         action = RuleAction::Block;
                     }
+                    "--pin" => pin = true,
                     "--out" => dir = Direction::Outbound,
                     "--in" => dir = Direction::Inbound,
                     "--both" => dir = Direction::Both,
@@ -242,6 +282,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 action,
                 scope: scope.clone(),
                 expires_at: None,
+                pin: None,
             };
             probe.validate().map_err(|e| e.to_string())?;
             if saw_allow && saw_block {
@@ -251,17 +292,22 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 Some(m) => Some(Rule::expiry_after_minutes(now, m).ok_or("--minutes too large")?),
                 None => None,
             };
-            Ok(Request::Add {
-                rule: Rule {
-                    id: 0,
-                    app: app
-                        .ok_or("add needs --exe <path>, --service <name> or --package <family>")?,
-                    direction: dir,
-                    action,
-                    scope,
-                    expires_at,
-                },
-            })
+            let rule = Rule {
+                id: 0,
+                app: app.ok_or("add needs --exe <path>, --service <name> or --package <family>")?,
+                direction: dir,
+                action,
+                scope,
+                expires_at,
+                pin: None,
+            };
+            if !pin {
+                Ok(Request::Add { rule })
+            } else if matches!(rule.app, AppId::Exe(_)) {
+                Ok(Request::AddPinned { rule })
+            } else {
+                Err(netgate_core::RuleError::PinNotExe.to_string())
+            }
         }
         _ => Err(USAGE.into()),
     }
@@ -405,11 +451,15 @@ fn main() {
             mode,
             rules,
             warning,
+            pin_problems,
             ..
         }) => {
             println!("mode: {mode:?}");
             for r in rules {
                 println!("{}", rule_line(&r, mode));
+                if let Some(l) = pin_problem_line(r.id, &pin_problems) {
+                    println!("{l}");
+                }
             }
             // The service says when the listed rules are not all enforced (start-up trouble).
             if let Some(w) = warning {
@@ -455,6 +505,57 @@ mod tests {
             Request::Add { rule } => Ok(rule.scope),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn pin_flag_and_command() {
+        assert!(matches!(
+            parse(&a(&["add", "--exe", r"C:\a.exe", "--pin"])),
+            Ok(Request::AddPinned { .. })
+        ));
+        assert!(parse(&a(&["add", "--service", "Dnscache", "--pin"])).is_err());
+        assert_eq!(
+            parse(&a(&["pin", "3"])),
+            Ok(Request::Pin {
+                id: 3,
+                expect: None
+            })
+        );
+        let d = "a".repeat(64);
+        assert_eq!(
+            parse(&a(&["pin", "3", &d])),
+            Ok(Request::Pin {
+                id: 3,
+                expect: Some(d.clone())
+            })
+        );
+        assert!(parse(&a(&["pin"])).is_err());
+        assert!(parse(&a(&["pin", "x"])).is_err());
+        assert!(parse(&a(&["pin", "3", "abc"])).is_err());
+        assert!(parse(&a(&["pin", "3", &d, "x"])).is_err());
+    }
+
+    #[test]
+    fn a_pin_and_its_problem_show_in_list() {
+        let r = Rule {
+            id: 7,
+            app: AppId::Exe(r"C:\a.exe".into()),
+            direction: Direction::Outbound,
+            action: RuleAction::Allow,
+            scope: Scope::default(),
+            expires_at: None,
+            pin: Some("0123456789abcdef".repeat(4)),
+        };
+        assert!(rule_line(&r, Mode::AllowList).contains("pinned 0123456789ab "));
+        let p = [PinProblem {
+            id: 7,
+            kind: PinKind::Changed,
+            detail: "f".repeat(64),
+            still_allowed: true,
+        }];
+        let line = pin_problem_line(7, &p).unwrap();
+        assert!(line.contains("CHANGED") && line.contains("NOT be withdrawn"));
+        assert_eq!(pin_problem_line(8, &p), None);
     }
 
     #[test]
@@ -517,6 +618,7 @@ mod tests {
             action: RuleAction::Allow,
             scope: Scope::default(),
             expires_at: None,
+            pin: None,
         };
         assert!(rule_line(&r, Mode::BlockList).contains("inactive"));
         assert!(!rule_line(&r, Mode::AllowList).contains("inactive"));

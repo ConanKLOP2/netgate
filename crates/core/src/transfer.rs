@@ -54,12 +54,17 @@ struct Envelope {
     rules: Vec<Value>,
 }
 
-/// Identity of a rule for duplicate detection: app, direction, action and scope (not id or expiry).
+/// Identity of a rule for duplicate detection: app, direction, action, scope and pin (not id or
+/// expiry). A pinned rule is not covered by an unpinned one, or by one trusting another file.
 /// Lower-cased because Windows paths and names are case-insensitive. ASCII only, like the check in
 /// the wfp layer (D32): Unicode lower-casing would fold U+212A (Kelvin sign) onto `k`, and a rule
 /// for a different file would then be skipped or rejected as a duplicate and never block it.
 pub fn rule_key(r: &Rule) -> String {
-    format!("{:?}|{:?}|{:?}|{:?}", r.app, r.direction, r.action, r.scope).to_ascii_lowercase()
+    format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}",
+        r.app, r.direction, r.action, r.scope, r.pin
+    )
+    .to_ascii_lowercase()
 }
 
 /// Pretty JSON of the rules only. Ids, mode and `next_id` are left out; expiry is exported as is.
@@ -162,6 +167,7 @@ mod tests {
             action: RuleAction::Block,
             scope: Scope::default(),
             expires_at: None,
+            pin: None,
         }
     }
 

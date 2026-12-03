@@ -14,7 +14,7 @@ bằng Windows Filtering Platform (WFP).
 - Chặn **một file exe** theo chiều ra, vào hoặc cả hai (IPv4 và IPv6), vĩnh viễn hoặc tạm thời (N phút).
 - Mọi filter thuộc provider và sublayer riêng của netgate, nên gỡ bỏ không đụng đến luật của Windows Firewall hay phần mềm khác.
 - Nút **panic** xóa toàn bộ filter của netgate. Filter nằm trong phiên WFP *dynamic*: dừng service hoặc khởi động lại máy là filter biến mất.
-- CLI `netgate` (`status`, `list`, `add`, `remove`, `mode`, `confirm`, `panic`, `events`, `export`, `import`) và giao diện egui (xem mục **Giao diện**).
+- CLI `netgate` (`status`, `list`, `add`, `remove`, `pin`, `mode`, `confirm`, `panic`, `events`, `export`, `import`) và giao diện egui (xem mục **Giao diện**).
 - Giao tiếp giữa CLI/giao diện và service qua named pipe cục bộ, chỉ SYSTEM và Administrators truy cập được. Không mở cổng TCP nào.
 
 ## Chưa làm / giới hạn thật
@@ -22,7 +22,7 @@ bằng Windows Filtering Platform (WFP).
 - Chế độ **allow-list** (chặn mặc định) mới được lập trình, **chưa chạy thử trên máy thật** (xem mục bên dưới).
 - Hộp hỏi "ứng dụng mới muốn ra mạng" chưa chặn trước được kết nối (WFP chỉ báo sự kiện sau khi đã quyết định).
 - Luật theo **service** (`--service`) và **gói UWP** (`--package`) đã được lập trình và kiểm tra phần tạo điều kiện lọc (SID dịch vụ khớp `sc.exe showsid`), nhưng **chưa chạy thử với WFP thật** (cần máy thật có quyền admin).
-- Luật theo **đường dẫn exe có thể bị vượt qua** bằng cách đổi tên hoặc thay file exe. Đây là hạn chế của cách làm này.
+- Luật theo **đường dẫn exe có thể bị vượt qua** bằng cách đổi tên, chuyển chỗ hoặc thay file exe. Ghim nội dung file (mục **Ghim nội dung file**) chặn được việc *thay* file đối với luật cho phép; không giữ được luật chặn khi chương trình bị đổi tên.
 - Bản build chưa ký số: Windows SmartScreen sẽ cảnh báo.
 
 ## Nhập và xuất danh sách luật
@@ -33,7 +33,7 @@ netgate import luat.json          # nhập luật từ file, chạy từ shell c
 ```
 
 Nhập là "được cả hoặc không gì cả": một luật sai thì cả file bị từ chối, luật trùng (cùng ứng dụng, chiều, hành động,
-phạm vi) được bỏ qua, luật đã hết hạn bị bỏ. File tối đa 1 MiB và 5000 luật; một lần nhập đi qua pipe trong một yêu cầu tối
+phạm vi, mã ghim) được bỏ qua, luật đã hết hạn bị bỏ. File tối đa 1 MiB và 5000 luật; một lần nhập đi qua pipe trong một yêu cầu tối
 đa 4 MiB (D17), nên đủ chỗ cho 5000 luật. Chi tiết: quyết định D8 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Phạm vi của luật chặn
@@ -56,6 +56,24 @@ netgate add --package Microsoft.WindowsStore_8wekyb3d8bbwe       # một gói UW
 địa chỉ IPv6 chỉ cho đường IPv6. `netgate list` hiển thị phạm vi của từng luật. Đã chạy thử trên máy thật: TCP + cổng đích
 và địa chỉ đơn (`scripts/e2e.ps1`); chưa thử: dải cổng, UDP, IPv6. Với luật chiều **vào**, `--port` là cổng của phía đối
 diện, không phải cổng đang nghe của máy. Xem quyết định D9 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## Ghim nội dung file (SHA-256)
+
+Tùy chọn, mặc định tắt, chỉ cho luật theo exe:
+
+```powershell
+netgate add --exe "C:\Path\App.exe" --allow --pin   # service tính SHA-256 của file và ghi vào luật
+netgate list                                          # luật đã ghim hiện 12 ký tự đầu của mã; file không khớp hiện dòng "!"
+netgate pin 3                                         # tin file hiện tại của luật 3 (sau khi bạn tự cập nhật chương trình)
+netgate pin 3 <sha256>                                # chỉ nhận nếu file vẫn đúng mã bạn đã xem
+```
+
+- **Luật cho phép** không cấp quyền gì khi file ở đường dẫn đó không còn đúng mã đã ghim (bị thay, được cập nhật, bị xóa, không đọc được). Quyền được trả lại khi file đúng trở lại, hoặc khi bạn `netgate pin`.
+- **Luật chặn** vẫn giữ nguyên bộ lọc và chỉ cảnh báo. Chương trình bị đổi tên hoặc chuyển chỗ vẫn thoát được luật chặn.
+- Service xem lại file khoảng 5 giây một lần, ngay trước khi cấp quyền, và đọc lại toàn bộ nội dung ít nhất mỗi 5 phút. File bị thay vẫn giữ được quyền trong khoảng đó.
+- Một luật cho phép **không ghim** của cùng chương trình vẫn cho phép nó.
+- Tối đa 256 luật ghim, file tối đa 512 MiB. Đây là so khớp nội dung, **không** kiểm tra chữ ký số.
+- Mới kiểm tra bằng test (không cần quyền admin); **chưa chạy với WFP thật**, kể cả việc kết nối đang mở có bị cắt khi thu hồi quyền hay không. Chi tiết: D38 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Chế độ allow-list (chặn mặc định)
 
@@ -81,6 +99,7 @@ Kết nối đầu tiên của một ứng dụng mới luôn thất bại (WFP 
 Chạy `netgate-ui.exe` **với quyền quản trị** (shortcut "netgate" trong Start menu do installer tạo đã tự xin quyền; không
 có quyền thì giao diện báo "access denied"). Giao diện có:
 
+- Ô **Ghim nội dung file** khi thêm luật; chương trình ghim không khớp hiện phía trên bảng luật, nút **Tin file mới** cần bấm hai lần.
 - Bảng luật, tab nhật ký kết nối (lọc, tạm dừng, thời gian theo giờ máy), danh sách ứng dụng mới thấy.
 - Thêm luật chặn hoặc cho phép (Enter gửi form); nút **Xóa** cần bấm hai lần; **PANIC** hỏi xác nhận và nói rõ sẽ xóa bao
   nhiêu luật (Enter xác nhận, Esc hủy).

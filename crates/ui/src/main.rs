@@ -11,7 +11,7 @@ mod worker;
 use eframe::egui;
 use i18n::{tr, tr_fmt, Key, Lang, LangSetting};
 use model::{LogBuffer, Notice, SeenApps};
-use netgate_core::{Direction, EventKind, Mode, Rule, RuleAction};
+use netgate_core::{Direction, EventKind, Mode, PinKind, PinProblem, Rule, RuleAction};
 use settings::Settings;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,6 +130,12 @@ struct App {
     minutes: String,
     /// Action of the rule being added.
     action: RuleAction,
+    /// Pin the rule being added to the file's content.
+    pin: bool,
+    /// Pinned rules whose file does not match, as last reported.
+    pin_problems: Vec<PinProblem>,
+    /// A "trust the new file" button armed by a first click: (rule id, digest shown, when).
+    pending_trust: Option<(u64, String, std::time::Instant)>,
     /// Seconds left to confirm allow-list mode as last reported by the service, and when that
     /// was received; counted down with the monotonic clock (a wall clock step cannot move it).
     pending: Option<(std::time::Instant, u64)>,
@@ -213,6 +219,9 @@ impl App {
             direction: Direction::Outbound,
             minutes: String::new(),
             action: RuleAction::Block,
+            pin: false,
+            pin_problems: Vec::new(),
+            pending_trust: None,
             pending: None,
             warning: None,
             confirm_open: false,
@@ -303,16 +312,20 @@ impl App {
                     self.rules.clear();
                     self.pending = None;
                     self.warning = None;
+                    self.pin_problems.clear();
+                    self.pending_trust = None;
                 }
                 Msg::State {
                     mode,
                     rules,
                     pending_secs,
                     warning,
+                    pin_problems,
                 } => {
                     self.mode = Some(mode);
                     self.rules = rules;
                     self.warning = warning;
+                    self.pin_problems = pin_problems;
                     self.awaiting_state = None;
                     // Count down locally between polls; the service stays the authority.
                     self.pending = pending_secs.map(|s| (std::time::Instant::now(), s));
@@ -338,6 +351,7 @@ impl App {
                     if std::mem::take(&mut self.adding) && r.is_ok() {
                         self.exe.clear();
                         self.minutes.clear();
+                        self.pin = false;
                     }
                     self.set_notice(match r {
                         Ok(m) => Notice::Info(m),
@@ -474,6 +488,9 @@ impl App {
                     .hint_text(tr(lang, Key::MinutesHint)),
             )
             .labelled_by(min_label.id);
+        ui.add_space(6.0);
+        ui.checkbox(&mut self.pin, tr(lang, Key::PinCheck))
+            .on_hover_text(tr(lang, Key::PinHelp));
         // Enter in either field submits (a text edit loses focus when Enter is pressed).
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter))
             && (exe_resp.lost_focus() || min_resp.lost_focus());
@@ -505,7 +522,11 @@ impl App {
         match rule {
             Ok(rule) => {
                 self.adding = true;
-                self.send(Cmd::Add(rule));
+                self.send(if self.pin {
+                    Cmd::AddPinned(rule)
+                } else {
+                    Cmd::Add(rule)
+                });
             }
             Err(k) => self.set_notice(Notice::Invalid(k)),
         }
@@ -712,7 +733,83 @@ impl App {
         }
     }
 
+    /// Pinned programs that do not match, above the rule table. "Trust" takes two clicks and
+    /// names the digest that was shown, so a file that changes in between is not accepted.
+    fn pin_panel(&mut self, ui: &mut egui::Ui) {
+        if self.pin_problems.is_empty() {
+            return;
+        }
+        let lang = self.lang;
+        let idle = self.can_act();
+        let mut arm = None;
+        let mut trust = None;
+        section(ui, self.t(Key::PinHeading), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("pin_scroll")
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    for p in &self.pin_problems {
+                        let path = self
+                            .rules
+                            .iter()
+                            .find(|r| r.id == p.id)
+                            .map_or_else(String::new, |r| model::app_label(&r.app, lang));
+                        let key = match p.kind {
+                            PinKind::Changed => Key::PinChanged,
+                            PinKind::Unreadable => Key::PinUnreadable,
+                        };
+                        let mut text = tr_fmt(lang, key, &[&p.id.to_string()]);
+                        if p.still_allowed {
+                            text.push(' ');
+                            text.push_str(tr(lang, Key::PinStillAllowed));
+                        }
+                        ui.horizontal(|ui| {
+                            if p.kind == PinKind::Changed {
+                                let armed =
+                                    self.pending_trust.as_ref().is_some_and(|(id, d, at)| {
+                                        *id == p.id
+                                            && *d == p.detail
+                                            && at.elapsed().as_secs() < REMOVE_ARM_SECS
+                                    });
+                                let mut b = egui::Button::new(if armed {
+                                    on_fill(tr(lang, Key::RemoveConfirm))
+                                } else {
+                                    egui::RichText::new(tr(lang, Key::PinTrust))
+                                });
+                                if armed {
+                                    b = b.fill(RED_FILL);
+                                }
+                                if ui.add_enabled(idle, b).clicked() {
+                                    if armed {
+                                        trust = Some((p.id, p.detail.clone()));
+                                    } else {
+                                        arm = Some((p.id, p.detail.clone()));
+                                    }
+                                }
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("{text}  {path}")).color(red(ui)),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(format!("{text}\n{path}\n{}", p.detail));
+                        });
+                    }
+                });
+        });
+        ui.add_space(8.0);
+        if let Some((id, d)) = arm {
+            self.pending_trust = Some((id, d, std::time::Instant::now()));
+        }
+        if let Some((id, expect)) = trust {
+            self.pending_trust = None;
+            self.send(Cmd::Pin { id, expect });
+        }
+    }
+
     fn rules_tab(&mut self, ui: &mut egui::Ui) {
+        self.pin_panel(ui);
         let now = now_secs();
         section(ui, self.t(Key::RulesHeading), |ui| {
             if self.rules.is_empty() {
@@ -760,8 +857,16 @@ impl App {
                         ui.horizontal(|ui| {
                             sized(ui, [w_id, row_h], egui::Label::new(r.id.to_string()));
                             let app = model::app_label(&r.app, lang);
-                            sized(ui, [w_app, row_h], egui::Label::new(&app).truncate())
-                                .on_hover_text(&app);
+                            let hover = match &r.pin {
+                                Some(p) => format!("{app}\nSHA-256: {p}"),
+                                None => app.clone(),
+                            };
+                            let mut name = egui::RichText::new(&app);
+                            if self.pin_problems.iter().any(|p| p.id == r.id) {
+                                name = name.color(red(ui));
+                            }
+                            sized(ui, [w_app, row_h], egui::Label::new(name).truncate())
+                                .on_hover_text(hover);
                             sized(
                                 ui,
                                 [w_dir, row_h],
@@ -1088,6 +1193,7 @@ impl App {
         // while the allow-list confirmation countdown is shown.
         let every = if self.pending.is_some()
             || self.pending_remove.is_some()
+            || self.pending_trust.is_some()
             || self.awaiting_state.is_some()
         {
             1
@@ -1264,6 +1370,7 @@ mod render_tests {
             action,
             scope: netgate_core::Scope::default(),
             expires_at,
+            pin: None,
         }
     }
 
@@ -1501,6 +1608,34 @@ mod render_tests {
         let mut a = app(Lang::Vi);
         a.link = Link::Down("access denied: run this from an elevated shell".into());
         check("disconnected_vi_min", a, MIN);
+    }
+
+    fn with_pin_problems(lang: Lang) -> App {
+        let mut a = connected(lang);
+        a.pin_problems = vec![
+            PinProblem {
+                id: 4,
+                kind: PinKind::Changed,
+                detail: "ab".repeat(32),
+                still_allowed: true,
+            },
+            PinProblem {
+                id: 2,
+                kind: PinKind::Unreadable,
+                detail: "The system cannot find the file specified.".into(),
+                still_allowed: false,
+            },
+        ];
+        a
+    }
+
+    #[test]
+    fn pin_problems_fit_and_only_a_changed_file_can_be_trusted() {
+        check("pin_problems", with_pin_problems(Lang::En), BIG);
+        check("pin_problems_vi_min", with_pin_problems(Lang::Vi), MIN);
+        let mut h = harness(BIG, with_pin_problems(Lang::En));
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_label("Trust new file").count(), 1);
     }
 
     #[test]

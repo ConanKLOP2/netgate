@@ -327,6 +327,7 @@ pub fn build_rule(
         action,
         scope: Scope::default(),
         expires_at,
+        pin: None,
     })
 }
 
