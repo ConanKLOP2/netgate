@@ -164,6 +164,8 @@ struct App {
     wake: Option<egui::Context>,
     /// Windows shows the icon right now.
     icon_up: bool,
+    /// Windows refused it at the last try.
+    icon_missing: bool,
     /// The window is hidden behind the icon.
     hidden: bool,
     /// Just shown again: not to be hidden until it has been seen not minimised.
@@ -287,6 +289,7 @@ impl App {
             tray: None,
             wake: None,
             icon_up: false,
+            icon_missing: false,
             hidden: false,
             restoring: false,
             notifier: Notifier::default(),
@@ -410,6 +413,7 @@ impl App {
         if !self.tray_wanted {
             self.tray = None;
             self.icon_up = false;
+            self.icon_missing = false;
             return;
         }
         let Some(ctx) = self.wake.clone() else {
@@ -451,6 +455,9 @@ impl App {
 
     /// What was done with the icon since the last time.
     fn tray_events(&mut self, ctx: &egui::Context) {
+        if let Some(there) = self.tray.as_ref().and_then(Tray::icon) {
+            self.icon_state(ctx, there);
+        }
         let got: Vec<TrayEvent> = self
             .tray
             .as_ref()
@@ -461,22 +468,17 @@ impl App {
         }
     }
 
+    fn icon_state(&mut self, ctx: &egui::Context, there: bool) {
+        self.icon_up = there;
+        self.icon_missing = !there;
+        // Never leave a window that nothing can bring back.
+        if !there && self.hidden {
+            self.show_window(ctx);
+        }
+    }
+
     fn tray_event(&mut self, ctx: &egui::Context, event: TrayEvent) {
         match event {
-            TrayEvent::Present(there) => {
-                self.icon_up = there;
-                if !there {
-                    // Never leave a window that nothing can bring back.
-                    if self.hidden {
-                        self.show_window(ctx);
-                    }
-                    self.set_notice(Notice::ServiceError(tr_fmt(
-                        self.lang,
-                        Key::TrayFailed,
-                        &["Shell_NotifyIcon"],
-                    )));
-                }
-            }
             TrayEvent::Open => self.show_window(ctx),
             TrayEvent::ShowBlocked => {
                 self.show_window(ctx);
@@ -520,6 +522,10 @@ impl App {
             self.tray_wanted = tray;
             self.apply_tray();
             self.save_settings();
+        }
+        if self.icon_missing {
+            let text = tr_fmt(self.lang, Key::TrayFailed, &["Shell_NotifyIcon"]);
+            ui.colored_label(red(ui), text);
         }
         let mut notify = self.notify_wanted;
         let help = self.t(Key::NotifyHelp);
@@ -2842,17 +2848,17 @@ mod render_tests {
         let ctx = egui::Context::default();
         a.hide_when_minimised(&ctx, true);
         assert!(!a.hidden);
-        a.tray_event(&ctx, TrayEvent::Present(true));
+        a.icon_state(&ctx, true);
         a.hide_when_minimised(&ctx, true);
         assert!(a.hidden);
         // Explorer lost the icon: the window comes back and stays.
-        a.tray_event(&ctx, TrayEvent::Present(false));
-        assert!(!a.hidden);
+        a.icon_state(&ctx, false);
+        assert!(!a.hidden && a.icon_missing && a.notice.is_none());
         a.hide_when_minimised(&ctx, false);
         a.hide_when_minimised(&ctx, true);
         assert!(!a.hidden);
         // Shown again, it is not hidden before it has been seen restored.
-        a.tray_event(&ctx, TrayEvent::Present(true));
+        a.icon_state(&ctx, true);
         a.hide_when_minimised(&ctx, true);
         a.tray_event(&ctx, TrayEvent::Open);
         a.hide_when_minimised(&ctx, true);

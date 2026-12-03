@@ -6,18 +6,22 @@
 //! real clicks. Nothing changes without a further click inside the elevated window or its menu.
 //! Ending the thread does not depend on a message getting through.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 
 /// Most events waiting for the app; more are dropped.
 const WAITING: usize = 16;
+/// Whether the icon is there, as the tray thread last found. Not an event: a full queue must not
+/// lose it.
+const ICON_UNKNOWN: u8 = 0;
+const ICON_UP: u8 = 1;
+const ICON_MISSING: u8 = 2;
 
 /// What the user did with the icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     Open,
-    /// Whether the icon is there: Windows may refuse it for a while (no taskbar yet). Without it
-    /// the window must stay visible.
-    Present(bool),
     /// The balloon was clicked, or the menu entry for the last blocked program chosen.
     ShowBlocked,
     Exit,
@@ -40,6 +44,7 @@ enum Command {
 pub struct Tray {
     commands: Sender<Command>,
     pub events: Receiver<TrayEvent>,
+    icon: Arc<AtomicU8>,
     #[cfg(windows)]
     window: win::Window,
 }
@@ -51,10 +56,13 @@ impl Tray {
         {
             let (commands, from_app) = std::sync::mpsc::channel();
             let (to_app, events) = std::sync::mpsc::sync_channel(WAITING);
-            let window = win::Window::start(labels, from_app, to_app, Box::new(wake))?;
+            let icon = Arc::new(AtomicU8::new(ICON_UNKNOWN));
+            let window =
+                win::Window::start(labels, from_app, to_app, Box::new(wake), Arc::clone(&icon))?;
             Ok(Self {
                 commands,
                 events,
+                icon,
                 window,
             })
         }
@@ -62,6 +70,16 @@ impl Tray {
         {
             let _ = (labels, wake);
             Err("no notification area on this system".to_string())
+        }
+    }
+
+    /// Whether the icon is there; `None` before the first try. Windows may refuse it for a while
+    /// (no taskbar yet), and without it the window must stay visible.
+    pub fn icon(&self) -> Option<bool> {
+        match self.icon.load(Ordering::SeqCst) {
+            ICON_UP => Some(true),
+            ICON_MISSING => Some(false),
+            _ => None,
         }
     }
 
@@ -100,9 +118,9 @@ fn fill(buffer: &mut [u16], text: &str) {
 
 #[cfg(windows)]
 mod win {
-    use super::{fill, Command, Labels, TrayEvent};
+    use super::{fill, Command, Labels, TrayEvent, ICON_MISSING, ICON_UP};
     use std::cell::RefCell;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::mpsc::{channel, Receiver, Sender, SyncSender};
     use std::sync::Arc;
     use std::thread::JoinHandle;
@@ -146,6 +164,8 @@ mod win {
         wake: Box<dyn Fn() + Send>,
         /// Set when the app drops the icon.
         quit: Arc<AtomicBool>,
+        /// See `Tray::icon`.
+        icon: Arc<AtomicU8>,
         /// Explorer broadcasts this when its taskbar is made anew.
         taskbar_created: u32,
     }
@@ -178,12 +198,13 @@ mod win {
             commands: Receiver<Command>,
             events: SyncSender<TrayEvent>,
             wake: Box<dyn Fn() + Send>,
+            icon: Arc<AtomicU8>,
         ) -> Result<Self, String> {
             let (ready, started) = channel();
             let quit = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&quit);
             let thread = std::thread::spawn(move || {
-                run(labels, commands, events, wake, flag, &ready);
+                run(labels, commands, events, wake, (flag, icon), &ready);
             });
             match started.recv() {
                 Ok(Ok(handle)) => Ok(Self {
@@ -253,8 +274,16 @@ mod win {
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
+    fn delete_icon(window: HWND) {
+        let data = icon_data(window);
+        // SAFETY: `data` names our icon; deleting one that is not there only fails.
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
+    }
+
     /// Adds the icon, or leaves a timer that tries again, and tells the app which it is.
     fn place_icon(window: HWND) {
+        // A refusal can come although the icon went in (a busy Explorer timing out): start over.
+        delete_icon(window);
         let there = add_icon(window);
         // SAFETY: our own window; a timer of the same id is replaced, a missing one is no harm.
         unsafe {
@@ -264,7 +293,14 @@ mod win {
                 SetTimer(Some(window), RETRY, RETRY_EVERY_MS, None);
             }
         }
-        report(TrayEvent::Present(there));
+        STATE.with(|s| {
+            if let Some(s) = s.borrow().as_ref() {
+                let now = if there { ICON_UP } else { ICON_MISSING };
+                if s.icon.swap(now, Ordering::SeqCst) != now {
+                    (s.wake)();
+                }
+            }
+        });
     }
 
     fn quitting() -> bool {
@@ -280,7 +316,7 @@ mod win {
         commands: Receiver<Command>,
         events: SyncSender<TrayEvent>,
         wake: Box<dyn Fn() + Send>,
-        quit: Arc<AtomicBool>,
+        (quit, icon): (Arc<AtomicBool>, Arc<AtomicU8>),
         ready: &Sender<Result<isize, String>>,
     ) {
         let window = match create() {
@@ -303,6 +339,7 @@ mod win {
                 events,
                 wake,
                 quit,
+                icon,
                 taskbar_created,
             });
         });
@@ -455,16 +492,14 @@ mod win {
                 }
                 true
             }
-            WM_TIMER => {
+            WM_TIMER if wparam.0 == RETRY => {
                 place_icon(window);
                 true
             }
             // Only dropping the icon ends it: a request to close from outside is ignored.
             WM_CLOSE => true,
             WM_DESTROY => {
-                let data = icon_data(window);
-                // SAFETY: `data` names our icon.
-                let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
+                delete_icon(window);
                 // SAFETY: ends this thread's message loop.
                 unsafe { PostQuitMessage(0) };
                 true
@@ -476,10 +511,6 @@ mod win {
                         .is_some_and(|s| s.taskbar_created == m && m != 0)
                 });
                 if again {
-                    let data = icon_data(window);
-                    // The message also comes while the icon still exists: start over.
-                    // SAFETY: `data` names our icon.
-                    let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
                     place_icon(window);
                 }
                 again
