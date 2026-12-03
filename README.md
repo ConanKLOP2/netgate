@@ -14,7 +14,7 @@ bằng Windows Filtering Platform (WFP).
 - Chặn **một file exe** theo chiều ra, vào hoặc cả hai (IPv4 và IPv6), vĩnh viễn hoặc tạm thời (N phút).
 - Mọi filter thuộc provider và sublayer riêng của netgate, nên gỡ bỏ không đụng đến luật của Windows Firewall hay phần mềm khác.
 - Nút **panic** xóa toàn bộ filter của netgate. Filter nằm trong phiên WFP *dynamic*: dừng service hoặc khởi động lại máy là filter biến mất.
-- CLI `netgate` (`status`, `list`, `add`, `remove`, `pin`, `apps`, `group`, `mode`, `confirm`, `panic`, `events`, `export`, `import`) và giao diện egui (xem mục **Giao diện**).
+- CLI `netgate` (`status`, `list`, `add`, `remove`, `pin`, `apps`, `group`, `blocklist`, `mode`, `confirm`, `panic`, `events`, `export`, `import`) và giao diện egui (xem mục **Giao diện**).
 - Giao tiếp giữa CLI/giao diện và service qua named pipe cục bộ, chỉ SYSTEM và Administrators truy cập được. Không mở cổng TCP nào.
 
 ## Chưa làm / giới hạn thật
@@ -93,6 +93,25 @@ netgate group remove games --yes # xóa mọi luật trong nhóm
 - Lịch ghi sẵn độ lệch so với UTC lúc tạo (mặc định của máy, hoặc `--utc-offset +07:00`), vì người dùng thường đổi được múi giờ Windows. Đổi lại, lịch **không theo giờ mùa hè**. Giờ được xét theo đồng hồ hệ thống (đổi đồng hồ cần quyền).
 - Service xét lại mỗi giây. Thêm hoặc gỡ bộ lọc thất bại thì được báo trong `netgate status` và thử lại.
 - Mới kiểm bằng test; **chưa chạy với WFP thật**, kể cả việc kết nối đang mở có bị cắt khi khung giờ bắt đầu hay không. Chi tiết: D40 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## Blocklist địa chỉ
+
+Chặn **mọi ứng dụng** kết nối tới/từ các địa chỉ trong một danh sách (IP, khối CIDR hoặc dải, mỗi dòng một mục; `#` và `;` là chú thích). Mặc định không có danh sách nào.
+
+```powershell
+netgate blocklist update ads https://example.com/list.txt                       # chỉ xem: SHA-256, số địa chỉ thêm/bớt
+netgate blocklist update ads https://example.com/list.txt --sha256 <hex> --yes  # áp dụng đúng nội dung vừa xem
+netgate blocklist list
+netgate blocklist off ads
+netgate blocklist remove ads --yes
+```
+
+- Tải bằng chính CLI (không phải service), **chỉ HTTPS**, kiểm chứng chỉ của Windows. SHA-256 bảo đảm nội dung áp dụng là nội dung đã xem; **không** kiểm chữ ký số của danh sách.
+- Không tự cập nhật: muốn mới thì chạy lại `update`.
+- Để danh sách không cắt mạng: địa chỉ nội bộ, loopback, link-local, multicast bị bỏ qua; mục rộng hơn /8 (IPv4) hoặc /16 (IPv6) bị bỏ qua; danh sách phủ quá một phần tư IPv4 (hoặc một phần tám vùng IPv6 công cộng `2000::/3`) bị từ chối. Blocklist **không chặn kết nối đi ra tới cổng 53**, nên phân giải tên thường vẫn chạy kể cả khi danh sách chứa máy chủ DNS đang dùng (DNS mã hóa DoH/DoT tới máy chủ nằm trong danh sách thì vẫn bị chặn; chiều vào bị chặn ở mọi cổng); loopback và địa chỉ nội bộ không chặn được. DHCP unicast tới máy chủ có địa chỉ công cộng nằm trong danh sách vẫn bị chặn.
+- Tối đa 2 MiB và 10000 mục mỗi danh sách; mọi luật cộng lại tối đa 20000 địa chỉ. `netgate export` không xuất blocklist (tải lại từ nguồn). Danh sách tên miền (kể cả dạng file hosts) không dùng được: WFP lọc theo địa chỉ.
+- Thay danh sách: luật mới có hiệu lực trước khi gỡ luật cũ; nếu một luật mới lỗi thì giữ nguyên danh sách cũ.
+- Mới kiểm bằng test; **chưa chạy với WFP thật và chưa tải thử từ máy chủ HTTPS thật**. Chi tiết: D41 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Ứng dụng chưa có luật
 

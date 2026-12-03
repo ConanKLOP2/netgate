@@ -81,6 +81,8 @@ fn app_args(rule: &Rule) -> Result<(Target, Dir), String> {
         netgate_core::AppId::Exe(p) => Target::Exe(p.clone()),
         netgate_core::AppId::Service(n) => Target::Service(n.clone()),
         netgate_core::AppId::Package(n) => Target::Package(n.clone()),
+        // The wfp layer only ever blocks given remote addresses with this one.
+        netgate_core::AppId::Any => Target::Any,
     };
     let dir = match rule.direction {
         Direction::Outbound => Dir::Outbound,
@@ -772,6 +774,13 @@ fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocklist_rule_targets_every_application() {
+        let entries = ["1.2.3.4".parse().unwrap()];
+        let rule = netgate_core::blocklist::rules_for("bl.x", &entries).remove(0);
+        assert_eq!(app_args(&rule), Ok((Target::Any, Dir::Both)));
+    }
 
     #[test]
     fn a_missing_or_unusable_program_list_gives_an_empty_one_that_is_off() {

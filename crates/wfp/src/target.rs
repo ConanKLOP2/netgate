@@ -4,7 +4,10 @@
 //! * exe: `FWPM_CONDITION_ALE_APP_ID` with the blob from `FwpmGetAppIdFromFileName0`;
 //! * service: `FWPM_CONDITION_ALE_USER_ID` with a security descriptor whose DACL grants
 //!   `FWP_ACTRL_MATCH_FILTER` to the service SID (the engine reads "access granted" as "matches");
-//! * package: `FWPM_CONDITION_ALE_PACKAGE_ID` with the package SID derived from the family name.
+//! * package: `FWPM_CONDITION_ALE_PACKAGE_ID` with the package SID derived from the family name;
+//! * every application: NO condition. Only a block of given remote addresses may use it (a filter
+//!   with neither an application nor an address condition would stop all traffic), which the
+//!   filter plan in the crate root enforces.
 //!
 //! A [`Prepared`] value owns everything its condition points at, so it must outlive every
 //! `FwpmFilterAdd0` that uses the condition.
@@ -25,6 +28,9 @@ pub enum Target {
     Exe(String),
     Service(String),
     Package(String),
+    /// Every application: only accepted by [`crate::Engine::block`], and only with remote
+    /// addresses in the scope.
+    Any,
 }
 
 /// A WFP application id blob (from `FwpmGetAppIdFromFileName0`), freed on drop.
@@ -65,12 +71,14 @@ pub(crate) enum Prepared {
     Exe(AppIdBlob),
     Service(ServiceSd),
     Package(PackageSid),
+    Any,
 }
 
 impl Prepared {
-    /// The condition that selects this application. The pointers inside stay valid as long as
-    /// `self` lives and is not moved out of the `Box`/allocation it owns (the blob header is boxed).
-    pub(crate) fn condition(&self) -> FWPM_FILTER_CONDITION0 {
+    /// The condition that selects this application, `None` for every application. The pointers
+    /// inside stay valid as long as `self` lives and is not moved out of the `Box`/allocation it
+    /// owns (the blob header is boxed).
+    pub(crate) fn condition(&self) -> Option<FWPM_FILTER_CONDITION0> {
         let mut c = FWPM_FILTER_CONDITION0 {
             matchType: FWP_MATCH_EQUAL,
             ..Default::default()
@@ -91,8 +99,9 @@ impl Prepared {
                 c.conditionValue.r#type = FWP_SID;
                 c.conditionValue.Anonymous.sid = p.0 .0.cast();
             }
+            Self::Any => return None,
         }
-        c
+        Some(c)
     }
 }
 
@@ -219,6 +228,8 @@ pub(crate) fn prepare(target: &Target) -> Result<(String, Prepared), WfpError> {
                 Prepared::Package(package_sid(name)?),
             ))
         }
+        // Nothing to resolve; the name only appears in filter names.
+        Target::Any => Ok(("every application".to_string(), Prepared::Any)),
     }
 }
 
@@ -277,10 +288,18 @@ mod tests {
         assert!(sd.blob.size > 8);
         let p = package_sid("Microsoft.WindowsStore_8wekyb3d8bbwe").unwrap();
         assert!(!p.0 .0.is_null());
-        let c = Prepared::Package(p).condition();
+        let c = Prepared::Package(p).condition().unwrap();
         assert_eq!(c.fieldKey, FWPM_CONDITION_ALE_PACKAGE_ID);
-        let c = Prepared::Service(sd).condition();
+        let c = Prepared::Service(sd).condition().unwrap();
         assert_eq!(c.fieldKey, FWPM_CONDITION_ALE_USER_ID);
+    }
+
+    #[test]
+    fn every_application_resolves_to_no_condition_and_a_readable_name() {
+        crate::check_target(&Target::Any).unwrap();
+        let (name, app) = prepare(&Target::Any).unwrap();
+        assert_eq!(name, "every application");
+        assert!(app.condition().is_none());
     }
 
     #[test]

@@ -15,11 +15,17 @@
 //! netgate apps [--ignored]           (programs without a rule that were noticed; not a complete list)
 //! netgate apps on | off | clear      (noticing is off by default and never creates a rule)
 //! netgate apps ignore <path> | unignore <path>
+//! netgate blocklist update <name> <https-url | file> [--sha256 HEX] [--yes]
+//!                                              (shows the change; --yes with --sha256 applies it)
+//! netgate blocklist list | on <name> | off <name> | remove <name> --yes
+
+mod fetch;
+mod lists;
 
 use netgate_core::client::call;
 use netgate_core::discovery::SeenProgram;
 use netgate_core::proto::{Request, Response, MAX_REQUEST};
-use netgate_core::transfer::{export_rules, import_rules, MAX_BYTES};
+use netgate_core::transfer::{export_rules, import_rules, is_blocklist_rule, MAX_BYTES};
 use netgate_core::{
     is_deceptive, safe_path, valid_group, AddrSpec, AppId, Config, Direction, Mode, PinKind,
     PinProblem, Protocol, Rule, RuleAction, RuleError, Schedule, ScheduleError, Scope, ALL_DAYS,
@@ -54,7 +60,14 @@ const USAGE: &str = "usage:
   netgate apps [--ignored]        (programs without a rule that were noticed; not a complete list)
   netgate apps on | off | clear   (noticing them is off by default; it never creates a rule)
   netgate apps ignore <path>      (hide a listed program; it stays without a rule)
-  netgate apps unignore <path>";
+  netgate apps unignore <path>
+  netgate blocklist update <name> <https-url | file> [--sha256 HEX] [--yes]
+              (blocks the addresses of a list for EVERY application; one address, CIDR block or range
+               per line. Without --yes it only shows the change and prints the command that applies
+               it; --yes needs the --sha256 shown. Only https:// is downloaded)
+  netgate blocklist list
+  netgate blocklist on <name> | off <name>
+  netgate blocklist remove <name> --yes   (deletes the list)";
 
 /// Printed (exit code 2, service not contacted) when `mode allow_list` comes without `--yes`.
 const ALLOW_LIST_WARNING: &str = "WARNING: allow-list mode blocks ALL network traffic except loopback, DHCP, DNS, ICMPv6
@@ -90,6 +103,11 @@ fn parse_addr(flag: &str, v: &str) -> Result<AddrSpec, String> {
     v.parse().map_err(|e| format!("{flag}: {e}"))
 }
 
+/// Longest address list written out in full in `list` output.
+const ADDRS_IN_FULL: usize = 5;
+/// Addresses shown of a longer list.
+const ADDRS_SHOWN: usize = 3;
+
 /// Short text for the scope in `list` output; empty for the default scope.
 fn scope_text(s: &Scope) -> String {
     let mut parts = Vec::new();
@@ -110,8 +128,14 @@ fn scope_text(s: &Scope) -> String {
     }
     for (label, list) in [("addr", &s.remote_addr), ("local-addr", &s.local_addr)] {
         if !list.is_empty() {
-            let items: Vec<String> = list.iter().map(ToString::to_string).collect();
-            parts.push(format!("{label} {}", items.join(",")));
+            let long = list.len() > ADDRS_IN_FULL;
+            let shown = if long { ADDRS_SHOWN } else { list.len() };
+            let items: Vec<String> = list.iter().take(shown).map(ToString::to_string).collect();
+            parts.push(if long {
+                format!("{label} ({} entries) {},...", list.len(), items.join(","))
+            } else {
+                format!("{label} {}", items.join(","))
+            });
         }
     }
     parts.join(" ")
@@ -307,6 +331,7 @@ fn rule_line(r: &Rule, mode: Mode, disabled: &[String], switched_off: &[u64]) ->
         AppId::Exe(p) => format!("exe {p}"),
         AppId::Package(n) => format!("package {n}"),
         AppId::Service(n) => format!("service {n}"),
+        AppId::Any => "any application".to_string(),
     };
     let expires = r
         .expires_at
@@ -470,6 +495,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
         }
         Some("confirm") => Ok(Request::ConfirmMode),
         Some("group") => parse_group(args),
+        // `blocklist update` is not one request and never comes here (see `main`).
+        Some("blocklist") => lists::parse_command(args),
         Some("apps") => {
             let path = |what: &str| {
                 args.get(2)
@@ -695,6 +722,12 @@ fn export(args: &[String]) {
         Ok(t) => t + "\n",
         Err(e) => die(format!("cannot export: {e}")),
     };
+    let lists = cfg.rules.iter().filter(|r| is_blocklist_rule(r)).count();
+    if lists > 0 {
+        eprintln!(
+            "note: {lists} blocklist rule(s) are not exported; load the lists again with `netgate blocklist update`"
+        );
+    }
     match file {
         None => print!("{text}"),
         Some(f) => {
@@ -710,7 +743,7 @@ fn export(args: &[String]) {
                 .open(f)
                 .and_then(|mut h| std::io::Write::write_all(&mut h, text.as_bytes()));
             match res {
-                Ok(()) => println!("exported {} rule(s) to {f}", cfg.rules.len()),
+                Ok(()) => println!("exported {} rule(s) to {f}", cfg.rules.len() - lists),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     die(format!("{f} exists, use --force to overwrite"))
                 }
@@ -758,6 +791,19 @@ fn import(args: &[String]) -> Request {
     }
 }
 
+/// `netgate blocklist update ...`: reads the list, shows the change and, with `--yes`, applies it.
+fn blocklist_update(args: &[String]) {
+    let opts = match lists::parse_update(args) {
+        Ok(o) => o,
+        Err(m) => {
+            eprintln!("{m}");
+            std::process::exit(2);
+        }
+    };
+    lists::run_update(&opts, lists::read_source, call, &mut std::io::stdout())
+        .unwrap_or_else(|m| die(m));
+}
+
 fn main() {
     // `args()` panics on a non-Unicode argument, and a lossy copy would name a different file
     // (U+FFFD): refuse it.
@@ -773,6 +819,11 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("export") {
         return export(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("blocklist")
+        && args.get(1).map(String::as_str) == Some("update")
+    {
+        return blocklist_update(&args[2..]);
     }
     let req = if args.first().map(String::as_str) == Some("import") {
         import(&args[1..])
@@ -796,9 +847,11 @@ fn main() {
             switched_off,
             ..
         }) => {
-            // `list` and `group list` send the same request.
+            // `list`, `group list` and `blocklist list` send the same request.
             if args.first().map(String::as_str) == Some("group") {
                 println!("{}", groups_text(&rules, &disabled_groups));
+            } else if args.first().map(String::as_str) == Some("blocklist") {
+                println!("{}", lists::lists_text(&rules, &disabled_groups));
             } else {
                 println!("mode: {mode:?}");
                 for r in rules {
@@ -1473,6 +1526,36 @@ mod tests {
             scope_text(&s),
             "tcp port 80 local-port 8000-8100 addr 1.2.3.4,10.0.0.0/8"
         );
+    }
+
+    #[test]
+    fn list_shows_any_application_and_shortens_long_address_lists() {
+        let entries: Vec<AddrSpec> = (1..=64)
+            .map(|i| format!("11.0.0.{i}").parse().unwrap())
+            .collect();
+        let rules = netgate_core::blocklist::rules_for("bl.ads", &entries);
+        let line = rule_line(&rules[0], Mode::BlockList, &[], &[]);
+        assert!(
+            line.contains(
+                "block Both any application  scope: addr (64 entries) 11.0.0.1,11.0.0.2,11.0.0.3,...  group bl.ads"
+            ),
+            "{line}"
+        );
+        let short = Scope {
+            local_addr: entries[..ADDRS_IN_FULL].to_vec(),
+            ..Scope::default()
+        };
+        assert_eq!(
+            scope_text(&short),
+            "local-addr 11.0.0.1,11.0.0.2,11.0.0.3,11.0.0.4,11.0.0.5"
+        );
+    }
+
+    #[test]
+    fn blocklist_commands_go_through_parse() {
+        assert_eq!(parse(&a(&["blocklist", "list"])), Ok(Request::List));
+        assert!(parse(&a(&["blocklist"])).is_err());
+        assert!(USAGE.contains("netgate blocklist update <name> <https-url | file>"));
     }
 
     #[test]

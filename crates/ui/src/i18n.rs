@@ -153,6 +153,11 @@ strings! {
     ActionAllow => "Allow", "Cho phép";
     AppPackage => "package: {0}", "gói: {0}";
     AppService => "service: {0}", "dịch vụ: {0}";
+    AppAny => "Any application", "Mọi ứng dụng";
+    AppAnyCount => "Any application ({0})", "Mọi ứng dụng ({0})";
+    AddressOne => "1 address", "1 địa chỉ";
+    AddressMany => "{0} addresses", "{0} địa chỉ";
+    AddressMore => "and {0} more", "và {0} địa chỉ nữa";
     RemPermanent => "permanent", "vĩnh viễn";
     RemExpired => "expired", "đã hết hạn";
     RemMinutes => "{0} min left", "còn {0} phút";
@@ -197,7 +202,15 @@ strings! {
     GroupRemoveName => "Remove group {0}", "Xóa nhóm {0}";
     GroupSureName => "Sure? group {0}", "Chắc chắn? nhóm {0}";
     GroupCount => "{0} ({1} rule(s))", "{0} ({1} luật)";
-    ErrGroupInvalid => "A group name has at most 64 letters without accents, digits, '.', '_' or '-' (no spaces)", "Tên nhóm gồm tối đa 64 chữ không dấu, chữ số, '.', '_' hoặc '-' (không có khoảng trắng)";
+    BlocklistRow => "Blocklist ({1}): {0}", "Danh sách chặn ({1}): {0}";
+    BlocklistPrograms => "program rules: {0}", "luật theo chương trình: {0}";
+    BlocklistHidden => "{0} blocklist rule(s) hidden (see Groups). Update: netgate blocklist update", "Ẩn {0} luật danh sách chặn (xem Nhóm). Cập nhật: netgate blocklist update";
+    MsgGroupReplaced => "Group {0} replaced: {1} new rule(s), {2} old one(s) removed", "Đã thay nhóm {0}: {1} luật mới, đã xóa {2} luật cũ";
+    MsgGroupOldKept => "{0} old rule(s) could NOT be removed (try again)", "{0} luật cũ CHƯA xóa được (hãy thử lại)";
+    MsgGroupNotReplaced => "Group {0} NOT replaced: {1}", "CHƯA thay được nhóm {0}: {1}";
+    MsgNothingChanged => "nothing was changed", "không có gì thay đổi";
+    MsgGroupNewStuck => "{0} new rule(s) could not be removed again and stay", "{0} luật mới không gỡ lại được và vẫn còn";
+    ErrGroupInvalid =>"A group name has at most 64 letters without accents, digits, '.', '_' or '-' (no spaces)", "Tên nhóm gồm tối đa 64 chữ không dấu, chữ số, '.', '_' hoặc '-' (không có khoảng trắng)";
     ErrScheduleDays => "Choose at least one day", "Hãy chọn ít nhất một ngày";
     ErrScheduleTime => "Write both hours as HH:MM, for example 08:00 and 17:30 (24:00 only as the end)", "Hãy ghi cả hai giờ theo dạng HH:MM, ví dụ 08:00 và 17:30 (24:00 chỉ dùng cho giờ kết thúc)";
     ErrScheduleEmpty => "The start and the end must differ", "Giờ bắt đầu và giờ kết thúc phải khác nhau";
@@ -409,6 +422,12 @@ fn group_message(lang: Lang, r: &str) -> Option<String> {
         let (n, tail) = rest.split_once(after)?;
         Some((tr_fmt(lang, key, &[name, digits(n)?]), tail.to_string()))
     };
+    if let Some(rest) = rest.strip_prefix(" replaced: ") {
+        return group_replaced(lang, name, rest);
+    }
+    if let Some(rest) = rest.strip_prefix(" not replaced: ") {
+        return group_not_replaced(lang, name, rest);
+    }
     if let Some(rest) = rest.strip_prefix(": ") {
         let (mut text, tail) = counted(rest, Key::MsgGroupRemoved, " rule(s) removed")?;
         if tail.is_empty() {
@@ -433,6 +452,41 @@ fn group_message(lang: Lang, r: &str) -> Option<String> {
         text.push_str(&rule_tail(lang, tail.strip_prefix("; ")?));
     }
     Some(text)
+}
+
+/// `N rule(s), M old one(s) removed[; K old rule(s) could NOT be removed (try again)]`.
+fn group_replaced(lang: Lang, name: &str, rest: &str) -> Option<String> {
+    let (new, rest) = rest.split_once(" rule(s), ")?;
+    let (old, tail) = rest.split_once(" old one(s) removed")?;
+    let mut text = tr_fmt(
+        lang,
+        Key::MsgGroupReplaced,
+        &[name, digits(new)?, digits(old)?],
+    );
+    if !tail.is_empty() {
+        let kept = tail
+            .strip_prefix("; ")?
+            .strip_suffix(" old rule(s) could NOT be removed (try again)")?;
+        text.push_str("; ");
+        text.push_str(&tr_fmt(lang, Key::MsgGroupOldKept, &[digits(kept)?]));
+    }
+    Some(text)
+}
+
+/// `<why>; <what is left>`: the reason is translated when it is a known message.
+fn group_not_replaced(lang: Lang, name: &str, rest: &str) -> Option<String> {
+    // The reason may hold "; " itself, what is left never does.
+    let (why, left) = rest.rsplit_once("; ")?;
+    let left = if left == "nothing was changed" {
+        tr(lang, Key::MsgNothingChanged).to_string()
+    } else {
+        let n = left.strip_suffix(" new rule(s) could not be removed again and stay")?;
+        tr_fmt(lang, Key::MsgGroupNewStuck, &[digits(n)?])
+    };
+    let why = localize_service(lang, why).unwrap_or_else(|| why.to_string());
+    // The reason goes in last: it is the service's text and may look like a placeholder.
+    let text = tr_fmt(lang, Key::MsgGroupNotReplaced, &[name, &why]);
+    Some(format!("{text}; {left}"))
 }
 
 /// Translates a message the service produces (`netgate_core::proto`), when it is a known one.
@@ -598,7 +652,7 @@ mod tests {
     #[test]
     fn placeholders_match_between_languages() {
         for &key in Key::ALL {
-            for n in 0..3 {
+            for n in 0..4 {
                 let p = format!("{{{n}}}");
                 assert_eq!(
                     tr(Lang::En, key).contains(&p),
@@ -766,12 +820,17 @@ mod tests {
     /// An enforcer that touches nothing, to get the real wording of the controller's replies.
     #[derive(Default)]
     struct Fake {
+        fail_block: bool,
         fail_unblock: bool,
     }
 
     impl netgate_core::proto::Enforcer for Fake {
         fn block(&mut self, _: &netgate_core::Rule) -> Result<(), String> {
-            Ok(())
+            if self.fail_block {
+                Err("boom; again".into())
+            } else {
+                Ok(())
+            }
         }
         fn allow(&mut self, _: &netgate_core::Rule) -> Result<(), String> {
             Ok(())
@@ -857,6 +916,66 @@ mod tests {
             describe_error(Lang::Vi, &m),
             "Lỗi: Không có luật nào thuộc nhóm games"
         );
+    }
+
+    #[test]
+    fn blocklist_replacement_messages_of_the_real_controller_are_translated() {
+        use netgate_core::proto::{Controller, Request, Response};
+        let mut c = Controller::new(netgate_core::config::Config::default(), Fake::default());
+        let replace = |c: &mut Controller<Fake>, addr: &str| {
+            let entries = [addr.parse().expect("address")];
+            let req = Request::GroupReplace {
+                name: "bl.x".into(),
+                rules: netgate_core::blocklist::rules_for("bl.x", &entries),
+            };
+            match c.handle(req, 0).0 {
+                Response::Ok { message } => (true, message),
+                Response::Error { message } => (false, message),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (ok, m) = replace(&mut c, "1.2.3.4");
+        assert!(ok, "{m}");
+        assert_eq!(
+            describe_info(Lang::Vi, &m),
+            "Đã thay nhóm bl.x: 1 luật mới, đã xóa 0 luật cũ"
+        );
+        assert_eq!(
+            describe_info(Lang::En, &m),
+            "Group bl.x replaced: 1 new rule(s), 0 old one(s) removed"
+        );
+
+        c.enforcer.fail_block = true;
+        let (ok, m) = replace(&mut c, "5.6.7.8");
+        assert!(!ok, "{m}");
+        assert_eq!(
+            describe_error(Lang::Vi, &m),
+            "Lỗi: CHƯA thay được nhóm bl.x: Không áp dụng được: boom; again; không có gì thay đổi"
+        );
+
+        c.enforcer.fail_block = false;
+        c.enforcer.fail_unblock = true;
+        let (ok, m) = replace(&mut c, "5.6.7.8");
+        assert!(!ok, "{m}");
+        assert_eq!(
+            describe_error(Lang::Vi, &m),
+            "Lỗi: Đã thay nhóm bl.x: 1 luật mới, đã xóa 0 luật cũ; 1 luật cũ CHƯA xóa được (hãy thử lại)"
+        );
+        // The wording for new rules that cannot be taken back (needs a list of two rules).
+        assert_eq!(
+            describe_info(
+                Lang::En,
+                "group bl.x not replaced: odd {1}; 2 new rule(s) could not be removed again and stay"
+            ),
+            "Group bl.x NOT replaced: odd {1}; 2 new rule(s) could not be removed again and stay"
+        );
+        for raw in [
+            "group bl.x replaced: some rule(s), 0 old one(s) removed",
+            "group bl.x not replaced: why",
+            "group bl.x not replaced: why; something new",
+        ] {
+            assert_eq!(localize_service(Lang::Vi, raw), None, "{raw}");
+        }
     }
 
     #[test]

@@ -5,9 +5,11 @@
 //! is a pinned allow rule. For those the controller remembers what is installed and
 //! [`Controller::reconcile`] adds or removes filters; a failure is kept and retried.
 
-use crate::config::{Mode, MAX_DISABLED_GROUPS};
+use crate::blocklist::{covers_too_much, ListError, GROUP_PREFIX};
+use crate::config::{address_count, Mode, MAX_DISABLED_GROUPS, MAX_TOTAL_ADDRS};
 use crate::proto::{Controller, Enforcer, Response};
-use crate::rule::{Rule, RuleAction};
+use crate::rule::{valid_group, AppId, Rule, RuleAction};
+use crate::transfer::MAX_RULES;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Longest pause between two tries to install the filters of a rule that keeps failing.
@@ -330,6 +332,124 @@ impl<E: Enforcer> Controller<E> {
             Some(f) => (Response::err(format!("{message}; {f}")), was == enabled),
             None => (Response::ok(message), was == enabled),
         }
+    }
+
+    /// `GroupReplace`: see the request.
+    pub(crate) fn group_replace(
+        &mut self,
+        name: &str,
+        rules: Vec<Rule>,
+        now: u64,
+    ) -> (Response, bool) {
+        if let Err(why) = self.check_replacement(name, &rules) {
+            return (Response::err(why), false);
+        }
+        let old = self.cfg.group_members(name);
+        let saved_next_id = self.cfg.next_id;
+        let mut added = Vec::new();
+        for rule in rules {
+            match self.add_rule(rule, false, now) {
+                Ok(id) => added.push(id),
+                Err(e) => {
+                    let stuck = self.drop_rules(&added);
+                    if stuck == 0 {
+                        self.cfg.next_id = saved_next_id;
+                    }
+                    let left = if stuck == 0 {
+                        "nothing was changed".to_string()
+                    } else {
+                        format!("{stuck} new rule(s) could not be removed again and stay")
+                    };
+                    return (
+                        Response::err(format!("group {name} not replaced: {e}; {left}")),
+                        stuck > 0,
+                    );
+                }
+            }
+        }
+        let stuck = self.drop_rules(&old);
+        self.cfg.prune_groups();
+        let message = format!(
+            "group {name} replaced: {} rule(s), {} old one(s) removed",
+            added.len(),
+            old.len() - stuck
+        );
+        if stuck > 0 {
+            return (
+                Response::err(format!(
+                    "{message}; {stuck} old rule(s) could NOT be removed (try again)"
+                )),
+                true,
+            );
+        }
+        (Response::ok(message), true)
+    }
+
+    fn check_replacement(&self, name: &str, rules: &[Rule]) -> Result<(), String> {
+        if !name.starts_with(GROUP_PREFIX) || !valid_group(name) {
+            return Err(format!(
+                "a blocklist group is called {GROUP_PREFIX}<name> (letters, digits, . _ -)"
+            ));
+        }
+        if rules.is_empty() {
+            return Err("no rules given: use group remove to drop a list".into());
+        }
+        if self.cfg.rules.len().saturating_add(rules.len()) > MAX_RULES {
+            return Err(format!(
+                "at most {MAX_RULES} rules, counting old and new while the list is replaced"
+            ));
+        }
+        let ours = |r: &Rule| {
+            matches!(r.app, AppId::Any)
+                && r.group
+                    .as_deref()
+                    .is_some_and(|g| g.eq_ignore_ascii_case(name))
+        };
+        if !rules.iter().all(|r| ours(r) && r.expires_at.is_none()) {
+            return Err("every rule of a blocklist blocks addresses for every application, in that group, without an end".into());
+        }
+        let members = self.cfg.group_members(name);
+        if !self
+            .cfg
+            .rules
+            .iter()
+            .filter(|r| members.contains(&r.id))
+            .all(|r| matches!(r.app, AppId::Any))
+        {
+            return Err(format!(
+                "group {name} holds other rules too: it is not replaced"
+            ));
+        }
+        let others = self.cfg.rules.iter().filter(|r| !members.contains(&r.id));
+        if address_count(others).saturating_add(address_count(rules)) > MAX_TOTAL_ADDRS {
+            return Err(format!(
+                "the rules may name at most {MAX_TOTAL_ADDRS} addresses together: this list does not fit"
+            ));
+        }
+        if covers_too_much(rules.iter().flat_map(|r| &r.scope.remote_addr)) {
+            return Err(ListError::CoversTooMuch.to_string());
+        }
+        Ok(())
+    }
+
+    /// Removes rules, filters first. Returns how many stay because a delete failed.
+    fn drop_rules(&mut self, ids: &[u64]) -> usize {
+        let mut stuck = 0;
+        for id in ids {
+            match self.enforcer.unblock(*id) {
+                Ok(()) => {
+                    let _ = self.cfg.remove(*id);
+                    self.pins.forget(*id);
+                    self.filters.forget(*id);
+                }
+                Err(e) => {
+                    self.filters
+                        .damaged(*id, &format!("could not delete its filters: {e}"));
+                    stuck += 1;
+                }
+            }
+        }
+        stuck
     }
 
     /// `GroupRemove`: remove every rule of a group; one whose filters stay is kept.
@@ -692,6 +812,120 @@ mod tests {
         // Every failing rule gets its turn although only three fail per round.
         c.tick(MONDAY + 8 * 3600 + 1);
         assert_eq!(c.filters.failed.len(), 5);
+    }
+
+    fn list(addrs: &[&str]) -> Vec<Rule> {
+        let entries: Vec<_> = addrs.iter().map(|a| a.parse().unwrap()).collect();
+        crate::blocklist::rules_for("bl.x", &entries)
+    }
+
+    fn replace(c: &mut Controller<Fake>, rules: Vec<Rule>) -> (Response, bool) {
+        c.handle(
+            Request::GroupReplace {
+                name: "bl.x".into(),
+                rules,
+            },
+            0,
+        )
+    }
+
+    #[test]
+    fn a_blocklist_is_created_and_replaced() {
+        let mut c = ctl();
+        let (resp, changed) = replace(&mut c, list(&["1.2.3.4"]));
+        assert!(changed && matches!(resp, Response::Ok { .. }), "{resp:?}");
+        let (resp, _) = replace(&mut c, list(&["5.6.7.8", "2001:db8::1"]));
+        assert!(matches!(resp, Response::Ok { .. }), "{resp:?}");
+        assert_eq!(c.cfg.rules.len(), 2);
+        assert_eq!(
+            c.enforcer.live.iter().copied().collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_the_old_list() {
+        let mut c = ctl();
+        replace(&mut c, list(&["1.2.3.4"]));
+        c.enforcer.fail_block = true;
+        let (resp, changed) = replace(&mut c, list(&["5.6.7.8"]));
+        assert!(
+            !changed && matches!(resp, Response::Error { .. }),
+            "{resp:?}"
+        );
+        assert_eq!(c.cfg.rules.len(), 1);
+        assert_eq!(c.cfg.next_id, 2);
+        assert!(c.enforcer.live.contains(&1));
+    }
+
+    #[test]
+    fn a_replaced_list_stays_switched_off_if_it_was() {
+        let mut c = ctl();
+        replace(&mut c, list(&["1.2.3.4"]));
+        c.handle(
+            Request::GroupSet {
+                name: "bl.x".into(),
+                enabled: false,
+            },
+            0,
+        );
+        replace(&mut c, list(&["5.6.7.8"]));
+        assert!(c.enforcer.live.is_empty());
+        assert!(c.cfg.is_group_disabled("bl.x"));
+    }
+
+    #[test]
+    fn all_rules_together_name_a_bounded_number_of_addresses() {
+        let big = |from: u32, n: u32| {
+            let entries: Vec<crate::addr::AddrSpec> = (from..from + n)
+                .map(|i| crate::addr::AddrSpec::Single(std::net::Ipv4Addr::from(i).into()))
+                .collect();
+            crate::blocklist::rules_for("bl.x", &entries)
+        };
+        let mut c = ctl();
+        let (resp, _) = replace(&mut c, big(0x0B00_0000, 10_000));
+        assert!(matches!(resp, Response::Ok { .. }), "{resp:?}");
+        // Replacing a full list by another full one fits: the old one does not count.
+        let (resp, _) = replace(&mut c, big(0x0C00_0000, 10_000));
+        assert!(matches!(resp, Response::Ok { .. }), "{resp:?}");
+        let (resp, changed) = replace(&mut c, big(0x0D00_0000, MAX_TOTAL_ADDRS as u32 + 1));
+        assert!(!changed && matches!(resp, Response::Error { .. }));
+        let mut extra = big(0x0E00_0000, 10_001);
+        for r in &mut extra {
+            r.group = None;
+        }
+        let (resp, changed) = c.handle(Request::Import { rules: extra }, 0);
+        assert!(
+            !changed && matches!(resp, Response::Error { .. }),
+            "{resp:?}"
+        );
+        // Importing what is there already adds nothing, so it is not over the limit.
+        let again = c.cfg.rules.clone();
+        let (resp, _) = c.handle(Request::Import { rules: again }, 0);
+        assert!(matches!(resp, Response::Ok { .. }), "{resp:?}");
+        let reply = serde_json::to_string(&c.handle(Request::List, 0).0).unwrap();
+        assert!(reply.len() < crate::proto::MAX_REPLY);
+    }
+
+    #[test]
+    fn only_blocklist_rules_replace_only_a_blocklist() {
+        let mut c = ctl();
+        let (resp, _) = replace(&mut c, vec![grouped(r"C:\a.exe", "bl.x")]);
+        assert!(matches!(resp, Response::Error { .. }));
+        let (resp, _) = replace(&mut c, Vec::new());
+        assert!(matches!(resp, Response::Error { .. }));
+        add(&mut c, grouped(r"C:\a.exe", "bl.x"), 0);
+        let (resp, changed) = replace(&mut c, list(&["1.2.3.4"]));
+        assert!(!changed && matches!(resp, Response::Error { .. }));
+        let (resp, _) = c.handle(
+            Request::GroupReplace {
+                name: "games".into(),
+                rules: list(&["1.2.3.4"]),
+            },
+            0,
+        );
+        assert!(matches!(resp, Response::Error { .. }));
+        assert_eq!(c.cfg.rules.len(), 1);
     }
 
     #[test]

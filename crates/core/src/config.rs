@@ -10,6 +10,17 @@ use std::path::Path;
 pub const CONFIG_VERSION: u32 = 1;
 /// Most rules that may carry a pin: each pinned file is read and hashed by the service.
 pub const MAX_PINNED: usize = 256;
+/// Most addresses all rules together may name: the whole rule list travels in one reply.
+pub const MAX_TOTAL_ADDRS: usize = 20_000;
+
+/// Addresses named by the rules.
+pub fn address_count<'a>(rules: impl IntoIterator<Item = &'a Rule>) -> usize {
+    rules
+        .into_iter()
+        .map(|r| r.scope.remote_addr.len() + r.scope.local_addr.len())
+        .sum()
+}
+
 /// Most groups that can be switched off at once.
 pub const MAX_DISABLED_GROUPS: usize = 64;
 
