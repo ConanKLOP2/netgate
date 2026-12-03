@@ -90,6 +90,12 @@ pub enum Request {
     GroupRemove {
         name: String,
     },
+    /// Put a new set of address rules in the place of a blocklist group (or create it): the new
+    /// rules are in force before the old ones go, and nothing changes if one of them fails.
+    GroupReplace {
+        name: String,
+        rules: Vec<Rule>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,7 +442,7 @@ impl<E: Enforcer> Controller<E> {
     ///
     /// `verified`: the pin was taken from the file in this very request. Any other pin (sent by
     /// a client, imported) grants nothing until the periodic check has read the file.
-    fn add_rule(&mut self, rule: Rule, verified: bool, now: u64) -> Result<u64, String> {
+    pub(crate) fn add_rule(&mut self, rule: Rule, verified: bool, now: u64) -> Result<u64, String> {
         if let Some(why) = unsupported(&rule) {
             return Err(why.to_string());
         }
@@ -991,6 +997,11 @@ impl<E: Enforcer> Controller<E> {
             }
             Request::GroupRemove { name } => {
                 let (r, c) = self.group_remove(&name);
+                changed |= c;
+                r
+            }
+            Request::GroupReplace { name, rules } => {
+                let (r, c) = self.group_replace(&name, rules, now);
                 changed |= c;
                 r
             }

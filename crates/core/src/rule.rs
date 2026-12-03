@@ -1,6 +1,7 @@
 //! Rule model and validation.
 
 use crate::addr::{deserialize_addr_list, AddrError, AddrSpec, MAX_ADDRS};
+use crate::blocklist::{refused, Refused};
 use crate::path::{validate_exe_path, PathError};
 use crate::schedule::{Schedule, ScheduleError};
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,8 @@ pub enum AppId {
     Package(String),
     /// Windows service name (resolved to a service SID by the wfp layer).
     Service(String),
+    /// Every application: only for blocking given remote addresses (see `blocklist`).
+    Any,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +190,11 @@ pub enum RuleError {
     /// Only an exe rule has a file to pin.
     PinNotExe,
     Schedule(ScheduleError),
+    /// A rule for every application may only block.
+    AnyAllows,
+    /// ... and only given addresses.
+    AnyWithoutAddress,
+    AnyAddress(AddrSpec, Refused),
 }
 
 impl fmt::Display for RuleError {
@@ -201,6 +209,13 @@ impl fmt::Display for RuleError {
             Self::BadPin => write!(f, "a pin is {PIN_LEN} hex digits (SHA-256)"),
             Self::PinNotExe => write!(f, "only an exe rule can be pinned to a file"),
             Self::Schedule(e) => write!(f, "schedule: {e}"),
+            Self::AnyAllows => write!(f, "a rule for every application can only block"),
+            Self::AnyWithoutAddress => {
+                write!(f, "a rule for every application needs remote addresses")
+            }
+            Self::AnyAddress(a, why) => {
+                write!(f, "{a} cannot be blocked for every application: it {why}")
+            }
             Self::TooManyAddrs => write!(f, "at most {MAX_ADDRS} addresses per list"),
         }
     }
@@ -223,6 +238,21 @@ impl Rule {
             AppId::Package(n) if !valid_name(n) => return Err(RuleError::BadName("package")),
             AppId::Service(n) if !valid_name(n) => return Err(RuleError::BadName("service")),
             _ => {}
+        }
+        if matches!(self.app, AppId::Any) {
+            if self.action != RuleAction::Block {
+                return Err(RuleError::AnyAllows);
+            }
+            if self.scope.remote_addr.is_empty() {
+                return Err(RuleError::AnyWithoutAddress);
+            }
+            for a in &self.scope.remote_addr {
+                // The canonical form (a mapped address is the IPv4 address it names).
+                let a: AddrSpec = a.to_string().parse().map_err(RuleError::Addr)?;
+                if let Some(why) = refused(&a) {
+                    return Err(RuleError::AnyAddress(a, why));
+                }
+            }
         }
         if self.group.as_deref().is_some_and(|g| !valid_group(g)) {
             return Err(RuleError::BadName("group"));
