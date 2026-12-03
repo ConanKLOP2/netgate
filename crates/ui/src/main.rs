@@ -3,6 +3,7 @@
 // Release builds are a GUI program: without this Windows opens a console window next to the UI.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod elevate;
 mod i18n;
 mod model;
 mod notify;
@@ -2378,6 +2379,10 @@ fn install_fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args().nth(1).as_deref() == Some(elevate::FLAG) {
+        elevate::relaunch();
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("netgate")
