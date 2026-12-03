@@ -5,7 +5,9 @@
 
 mod i18n;
 mod model;
+mod notify;
 mod settings;
+mod tray;
 mod worker;
 
 use eframe::egui;
@@ -14,11 +16,13 @@ use model::{LogBuffer, Notice, ScheduleForm, SeenApps, ServiceApps, ServiceStats
 use netgate_core::{
     is_deceptive, safe_path, Direction, EventKind, Mode, PinKind, PinProblem, Rule, RuleAction,
 };
+use notify::{Blocked, Notifier, Refusal, ALLOW_MINUTES};
 use settings::Settings;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tray::{Tray, TrayEvent};
 use worker::{Cmd, Msg, Worker};
 
 /// Background of filled buttons; the text on them is always white (readable on both themes).
@@ -151,6 +155,22 @@ struct App {
     /// Shared with the worker: true while the statistics tab is open.
     stats_shown: Arc<AtomicBool>,
     tab: Tab,
+    /// The user wants the notification area icon, and notifications through it.
+    tray_wanted: bool,
+    notify_wanted: bool,
+    /// The icon itself; `None` while off, when Windows refused it, and in tests.
+    tray: Option<Tray>,
+    /// How to wake the app from another thread; `None` in tests, which get no icon.
+    wake: Option<egui::Context>,
+    /// The window is hidden behind the icon.
+    hidden: bool,
+    /// Just shown again: not to be hidden until it has been seen not minimised.
+    restoring: bool,
+    notifier: Notifier,
+    /// The program last reported as blocked.
+    last_blocked: Option<Blocked>,
+    /// The program the "blocked" dialog is about; fixed while it is open.
+    blocked_dialog: Option<Option<Blocked>>,
     filter: String,
     exe: String,
     direction: Direction,
@@ -214,10 +234,10 @@ impl App {
         apply_style(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let settings_path = settings::settings_path();
-        let setting = settings_path
+        let stored = settings_path
             .as_deref()
-            .map_or_else(Settings::default, Settings::load)
-            .language;
+            .map_or_else(Settings::default, Settings::load);
+        let setting = stored.language;
         let system_lang = i18n::system_lang();
         let idle = Arc::new(AtomicBool::new(false));
         let stats_shown = Arc::new(AtomicBool::new(false));
@@ -228,6 +248,10 @@ impl App {
         );
         let mut app = Self::with_worker(worker, setting, system_lang, settings_path, idle);
         app.stats_shown = stats_shown;
+        app.wake = Some(cc.egui_ctx.clone());
+        app.tray_wanted = stored.tray;
+        app.notify_wanted = stored.notify;
+        app.apply_tray();
         app
     }
 
@@ -256,6 +280,15 @@ impl App {
             log_file: None,
             stats_shown: Arc::new(AtomicBool::new(false)),
             tab: Tab::Rules,
+            tray_wanted: false,
+            notify_wanted: false,
+            tray: None,
+            wake: None,
+            hidden: false,
+            restoring: false,
+            notifier: Notifier::default(),
+            last_blocked: None,
+            blocked_dialog: None,
             filter: String::new(),
             exe: String::new(),
             direction: Direction::Outbound,
@@ -343,9 +376,203 @@ impl App {
     fn set_language(&mut self, setting: LangSetting) {
         self.setting = setting;
         self.lang = setting.resolve(self.system_lang);
+        if let Some(tray) = &self.tray {
+            tray.set_labels(self.tray_labels());
+        }
+        self.save_settings();
+    }
+
+    fn save_settings(&self) {
         if let Some(path) = &self.settings_path {
             // A failed save only means the choice is not remembered; nothing to tell the user.
-            let _ = Settings { language: setting }.save(path);
+            let _ = Settings {
+                language: self.setting,
+                tray: self.tray_wanted,
+                notify: self.notify_wanted,
+            }
+            .save(path);
+        }
+    }
+
+    fn tray_labels(&self) -> tray::Labels {
+        tray::Labels {
+            open: self.t(Key::TrayMenuOpen).to_string(),
+            blocked: self.t(Key::TrayMenuBlocked).to_string(),
+            exit: self.t(Key::TrayMenuExit).to_string(),
+        }
+    }
+
+    /// Creates or removes the icon to match the setting.
+    fn apply_tray(&mut self) {
+        if !self.tray_wanted {
+            self.tray = None;
+            return;
+        }
+        let Some(ctx) = self.wake.clone() else {
+            return;
+        };
+        if self.tray.is_none() {
+            match Tray::start(self.tray_labels(), move || ctx.request_repaint()) {
+                Ok(t) => self.tray = Some(t),
+                Err(e) => self.set_notice(Notice::ServiceError(tr_fmt(
+                    self.lang,
+                    Key::TrayFailed,
+                    &[&e],
+                ))),
+            }
+        }
+    }
+
+    /// A program was blocked for want of a rule: remember it and, if asked to, say so.
+    fn report_blocked(&mut self, blocked: Blocked) {
+        if let Some(tray) = self.tray.as_ref().filter(|_| self.notify_wanted) {
+            let shown = safe_path(&blocked.path);
+            tray.balloon(
+                self.t(Key::BalloonTitle).to_string(),
+                tr_fmt(
+                    self.lang,
+                    Key::BalloonText,
+                    &[model::file_name_of_shown(&shown)],
+                ),
+            );
+        }
+        self.last_blocked = Some(blocked);
+    }
+
+    /// What was done with the icon since the last time.
+    fn tray_events(&mut self, ctx: &egui::Context) {
+        let got: Vec<TrayEvent> = self
+            .tray
+            .as_ref()
+            .map(|t| t.events.try_iter().collect())
+            .unwrap_or_default();
+        for event in got {
+            match event {
+                TrayEvent::Open => self.show_window(ctx),
+                TrayEvent::ShowBlocked => {
+                    self.show_window(ctx);
+                    if self.blocked_dialog.is_none() {
+                        self.blocked_dialog = Some(self.last_blocked.clone());
+                    }
+                }
+                TrayEvent::Exit => {
+                    // Shown first: closing may have a question to ask.
+                    self.show_window(ctx);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
+        self.restoring = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Hides a window that was minimised while there is an icon to bring it back.
+    fn hide_when_minimised(&mut self, ctx: &egui::Context, minimised: bool) {
+        if !minimised {
+            self.restoring = false;
+        } else if self.tray.is_some() && !self.hidden && !self.restoring {
+            self.hidden = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+    }
+
+    fn tray_checks(&mut self, ui: &mut egui::Ui) {
+        let mut tray = self.tray_wanted;
+        if ui
+            .checkbox(&mut tray, self.t(Key::TrayCheck))
+            .on_hover_text(self.t(Key::TrayHelp))
+            .changed()
+        {
+            self.tray_wanted = tray;
+            self.apply_tray();
+            self.save_settings();
+        }
+        let mut notify = self.notify_wanted;
+        let help = self.t(Key::NotifyHelp);
+        if ui
+            .add_enabled(
+                self.tray_wanted,
+                egui::Checkbox::new(&mut notify, self.t(Key::NotifyCheck)),
+            )
+            .on_hover_text(help)
+            .on_disabled_hover_text(help)
+            .changed()
+        {
+            self.notify_wanted = notify;
+            self.save_settings();
+        }
+    }
+
+    /// About the program a notification named; allowing it takes a click here.
+    fn blocked_window(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.blocked_dialog.clone() else {
+            return;
+        };
+        let lang = self.lang;
+        let mut open = true;
+        let mut allow = false;
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Window::new(tr(lang, Key::BlockedTitle))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                let Some(b) = &target else {
+                    ui.label(tr(lang, Key::BlockedNone));
+                    close |= ui.button(tr(lang, Key::Close)).clicked();
+                    return;
+                };
+                ui.add(egui::Label::new(egui::RichText::new(safe_path(&b.path)).strong()).wrap());
+                if let Some(ip) = b.remote {
+                    let peer = std::net::SocketAddr::new(ip, b.remote_port).to_string();
+                    ui.label(tr_fmt(lang, Key::BlockedPeer, &[&peer]));
+                }
+                ui.add_space(8.0);
+                let no = match notify::refusal(&b.path) {
+                    Some(Refusal::Deceptive) => Some(Key::BlockedDeceptive),
+                    Some(Refusal::ServiceHost) => Some(Key::BlockedHost),
+                    None if notify::has_rule(&self.rules, &b.path, now_secs()) => {
+                        Some(Key::BlockedRuled)
+                    }
+                    None if self.mode == Some(Mode::BlockList) => Some(Key::BlockedNotAllowList),
+                    None => None,
+                };
+                if let Some(k) = no {
+                    ui.colored_label(red(ui), tr(lang, k));
+                }
+                ui.horizontal(|ui| {
+                    if no.is_none() {
+                        let text = tr_fmt(lang, Key::AllowFor, &[&ALLOW_MINUTES.to_string()]);
+                        let ok = self.can_act() && self.mode == Some(Mode::AllowList);
+                        allow = ui.add_enabled(ok, egui::Button::new(text)).clicked();
+                    }
+                    close |= ui.button(tr(lang, Key::Close)).clicked();
+                });
+            });
+        if allow {
+            if let Some(Some(b)) = &self.blocked_dialog {
+                match model::build_rule(
+                    &b.path,
+                    Direction::Outbound,
+                    RuleAction::Allow,
+                    Some(ALLOW_MINUTES),
+                    now_secs(),
+                ) {
+                    Ok(rule) => self.send(Cmd::Add(rule)),
+                    Err(k) => self.set_notice(Notice::Invalid(k)),
+                }
+            }
+        }
+        if allow || close || !open {
+            self.blocked_dialog = None;
         }
     }
 
@@ -403,6 +630,9 @@ impl App {
                     for e in &events {
                         self.seen.record(e);
                         self.log.push(model::event_to_row(e, offset));
+                        if let Some(b) = self.notifier.consider(e, &self.rules, now_secs()) {
+                            self.report_blocked(b);
+                        }
                     }
                 }
                 Msg::LogReset => {
@@ -1282,6 +1512,7 @@ impl App {
         let lang = self.lang;
         section(ui, self.t(Key::LogHeading), |ui| {
             self.log_file_check(ui);
+            self.tray_checks(ui);
             ui.horizontal(|ui| {
                 ui.label(tr(lang, Key::FilterLabel));
                 ui.add(
@@ -1937,8 +2168,11 @@ impl eframe::App for App {
     // A minimised or hidden window only runs `logic`, so the close request must be caught here too.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // A minimised window runs only this: keep the worker's flag right and its channel empty.
-        self.set_idle(ctx.input(|i| i.viewport().minimized.unwrap_or(false)));
+        let minimised = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.set_idle(minimised || self.hidden);
         self.drain();
+        self.tray_events(ctx);
+        self.hide_when_minimised(ctx, minimised);
         self.tell_stats_shown();
         if self.intercept_close(ctx) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1975,6 +2209,7 @@ impl App {
         self.confirm_dialog(&ctx);
         self.panic_dialog(&ctx);
         self.close_guard(&ctx);
+        self.blocked_window(&ctx);
 
         let margin = egui::Margin::symmetric(14, 10);
         egui::Panel::top("top")
@@ -2470,6 +2705,100 @@ mod render_tests {
     fn answered(h: &mut Harness<'static, App>) {
         h.state_mut().in_flight.set(0);
         h.run_steps(2);
+    }
+
+    fn dialog(lang: Lang, path: &str) -> App {
+        let mut a = connected(lang);
+        a.mode = Some(Mode::AllowList);
+        a.blocked_dialog = Some(Some(Blocked {
+            path: path.into(),
+            remote: Some("2001:db8::1".parse().unwrap()),
+            remote_port: 443,
+        }));
+        a
+    }
+
+    #[test]
+    fn the_blocked_dialog_and_the_icon_boxes_fit_in_both_languages_and_sizes() {
+        for lang in [Lang::En, Lang::Vi] {
+            for (n, size) in [("big", BIG), ("min", MIN)] {
+                let p = format!(r"C:\Tools\{}\app.exe", "long folder name ".repeat(12));
+                check(&format!("blocked_{lang:?}_{n}"), dialog(lang, &p), size);
+                let mut a = connected(lang);
+                a.tab = Tab::Log;
+                a.tray_wanted = true;
+                let mut h = harness(size, a);
+                h.run_steps(3);
+                for k in [Key::TrayCheck, Key::NotifyCheck] {
+                    let r = h.get_by_label(tr(lang, k)).rect();
+                    assert!(r.max.x <= size.x && r.max.y <= size.y, "{r:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn allowing_a_blocked_program_takes_a_click_and_ends_by_itself() {
+        let (worker, _tx, cmds) = worker::detached();
+        let mut a = dialog(Lang::En, r"C:\Tools\new.exe");
+        a.worker = worker;
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        assert!(cmds.try_recv().is_err());
+        press(&mut h, "Allow outbound for 10 minutes");
+        match cmds.try_recv() {
+            Ok(Cmd::Add(r)) => {
+                assert_eq!(r.action, RuleAction::Allow);
+                assert_eq!(r.direction, Direction::Outbound);
+                let left = r.expires_at.unwrap() - now_secs();
+                assert!((590..=600).contains(&left), "{left}");
+            }
+            _ => panic!("no rule was sent"),
+        }
+        assert!(h.state().blocked_dialog.is_none());
+    }
+
+    #[test]
+    fn no_allow_button_where_it_would_mislead() {
+        let label = "Allow outbound for 10 minutes";
+        let mut block_list = dialog(Lang::En, r"C:\Tools\new.exe");
+        block_list.mode = Some(Mode::BlockList);
+        for a in [
+            block_list,
+            dialog(Lang::En, r"C:\Windows\System32\svchost.exe"),
+            dialog(Lang::En, "C:\\Tools\\a\u{202e}.exe"),
+            // Has a rule already.
+            dialog(Lang::En, r"C:\Tools\ngtest-curl.exe"),
+        ] {
+            let mut h = harness(BIG, a);
+            h.run_steps(3);
+            assert!(h.query_by_label(label).is_none());
+        }
+    }
+
+    #[test]
+    fn without_the_icon_a_blocked_program_is_only_remembered() {
+        let (worker, tx, _cmds) = worker::detached();
+        let mut a = connected(Lang::En);
+        a.worker = worker;
+        tx.send(Msg::Events(vec![netgate_core::LoggedEvent {
+            seq: 1,
+            event: netgate_core::NetEvent {
+                time: now_secs(),
+                kind: EventKind::Drop,
+                app: Some(r"C:\Tools\new.exe".into()),
+                protocol: 6,
+                remote: None,
+                remote_port: 443,
+                local_port: 0,
+                filter_id: None,
+            },
+            cause: Some(netgate_core::Cause::NoRule),
+        }]))
+        .unwrap();
+        a.drain();
+        assert_eq!(a.last_blocked.as_ref().unwrap().path, r"C:\Tools\new.exe");
+        assert!(a.blocked_dialog.is_none() && a.tray.is_none() && !a.hidden);
     }
 
     #[test]
