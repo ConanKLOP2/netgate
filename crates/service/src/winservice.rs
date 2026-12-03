@@ -5,7 +5,7 @@
 //! opt-in), and registering again keeps the start type that was chosen. Stopping the service ends
 //! the process, which closes the dynamic WFP session and with it every filter.
 
-use crate::{app, secure_dir};
+use crate::app;
 use std::fs::OpenOptions;
 use std::os::windows::io::IntoRawHandle;
 use std::path::{Path, PathBuf};
@@ -179,12 +179,7 @@ fn log_to_file() -> Result<(), String> {
     // The handle is kept open for the life of the process.
     let raw = file.into_raw_handle();
     // SAFETY: `raw` is an open file handle that is never closed.
-    unsafe { SetStdHandle(STD_ERROR_HANDLE, HANDLE(raw)) }.map_err(|e| e.to_string())?;
-    // Said before there was a log to say it in.
-    for warning in secure_dir::take_warnings() {
-        say!("{warning}");
-    }
-    Ok(())
+    unsafe { SetStdHandle(STD_ERROR_HANDLE, HANDLE(raw)) }.map_err(|e| e.to_string())
 }
 
 /// A panic in any thread ends the process: a service that lost its serving or timer thread would
@@ -479,6 +474,8 @@ pub fn restore() -> Result<(), String> {
 pub fn unregister() -> Result<(), String> {
     let scm = manager(SC_MANAGER_CONNECT)?;
     let Some(service) = open(&scm)? else {
+        // Nothing to bring back if this removal is rolled back.
+        note_autostart(false);
         return Ok(());
     };
     note_autostart(start_type(&service)? == SERVICE_AUTO_START);

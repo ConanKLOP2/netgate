@@ -44,17 +44,19 @@ enum Outcome {
     Untrusted(String),
 }
 
-/// Warnings printed so far, for a log that is opened only after the folder exists.
-static MOVED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-fn warn_moved(text: String) {
+/// Says it and writes it into `service.log` of the new folder: the process that moves the old one
+/// may be the installer's, whose standard error nobody reads, and later ones find nothing wrong.
+fn warn_moved(dir: &Path, text: &str) {
     say!("{text}");
-    MOVED.lock().unwrap_or_else(|e| e.into_inner()).push(text);
-}
-
-/// The warnings about folders moved aside, once.
-pub fn take_warnings() -> Vec<String> {
-    std::mem::take(&mut *MOVED.lock().unwrap_or_else(|e| e.into_inner()))
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("service.log"));
+    if let Err(e) =
+        log.and_then(|mut f| std::io::Write::write_all(&mut f, format!("{text}\n").as_bytes()))
+    {
+        say!("warning: cannot note that in the new folder: {e}");
+    }
 }
 
 /// Creates `dir` with the restricted DACL, or adopts a trusted existing folder, or moves an
@@ -102,16 +104,20 @@ fn prepare(dir: &Path, sd: PSECURITY_DESCRIPTOR) -> Result<(), String> {
                     dir.display()
                 )
             })?;
-            warn_moved(format!(
+            let warning = format!(
                 "WARNING: {} {why}; it was moved to {} and a new private folder was created (your old rules are NOT loaded)",
                 dir.display(),
                 aside.display()
-            ));
+            );
             match apply(dir, sd)? {
-                Outcome::Ready => Ok(()),
-                Outcome::Untrusted(w) => {
-                    Err(format!("{} {w} right after it was created", dir.display()))
+                Outcome::Ready => {
+                    warn_moved(dir, &warning);
+                    Ok(())
                 }
+                Outcome::Untrusted(w) => Err(format!(
+                    "{warning}; then {} {w} right after it was created",
+                    dir.display()
+                )),
             }
         }
     }
