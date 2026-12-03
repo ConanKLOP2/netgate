@@ -66,6 +66,11 @@ impl EventLog {
         newer.take(limit).cloned().collect()
     }
 
+    /// Sequence number of the newest event so far (0 before the first).
+    pub fn last_seq(&self) -> u64 {
+        self.next
+    }
+
     pub fn clear(&mut self) {
         self.items.clear();
     }

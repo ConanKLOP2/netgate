@@ -2,6 +2,7 @@
 //! applies requests to the config through an [`Enforcer`]. No Windows dependency.
 
 use crate::config::{Config, Mode, MAX_PINNED};
+use crate::discovery::{AppBook, SeenProgram};
 use crate::events::{EventLog, LoggedEvent};
 use crate::pin::{PinProblem, Pins};
 use crate::rule::{AppId, Rule, RuleAction};
@@ -64,6 +65,21 @@ pub enum Request {
     Events {
         after: u64,
     },
+    /// Programs without a rule that were noticed (see `discovery`).
+    Apps,
+    /// Turn collecting them on or off. Off by default; it never creates a rule.
+    AppsTrack {
+        on: bool,
+    },
+    /// Hide a listed program. It stays without a rule.
+    AppsIgnore {
+        path: String,
+    },
+    AppsUnignore {
+        path: String,
+    },
+    /// Forget the listed programs.
+    AppsClear,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +108,14 @@ pub enum Response {
     },
     Events {
         events: Vec<LoggedEvent>,
+    },
+    Apps {
+        tracking: bool,
+        apps: Vec<SeenProgram>,
+        ignored: Vec<String>,
+        /// Programs dropped from the list because it was full.
+        evicted: u64,
+        mode: Mode,
     },
     Error {
         message: String,
@@ -183,6 +207,10 @@ pub struct Controller<E: Enforcer> {
     startup_issue: Option<String>,
     /// Verdict and filter state of every pinned rule.
     pub(crate) pins: Pins,
+    /// Programs without a rule. The service loads and saves it.
+    pub apps: AppBook,
+    /// Sequence number of the last event moved into `apps`.
+    pub(crate) events_read: u64,
 }
 
 /// What this version can actually enforce. Everything else is refused, never silently stored.
@@ -205,6 +233,8 @@ impl<E: Enforcer> Controller<E> {
             panic_failed: false,
             startup_issue: None,
             pins: Pins::default(),
+            apps: AppBook::default(),
+            events_read: 0,
         }
     }
 
@@ -303,6 +333,7 @@ impl<E: Enforcer> Controller<E> {
     /// Revert an unconfirmed allow-list mode, remove expired rules (and their filters).
     /// Returns true when the config changed.
     pub fn tick(&mut self, now: u64) -> bool {
+        self.collect_events();
         let mut mode_changed = false;
         if self.pending_until.is_some_and(|d| now >= d) {
             match self.leave_allow_mode() {
@@ -845,6 +876,20 @@ impl<E: Enforcer> Controller<E> {
                     .map(|l| l.since(after, 500))
                     .unwrap_or_default(),
             },
+            Request::Apps => self.apps_reply(now),
+            Request::AppsTrack { on } => self.set_tracking(on),
+            Request::AppsIgnore { path } => match self.apps.ignore(&path) {
+                Ok(()) => Response::ok("ignored"),
+                Err(e) => Response::err(e),
+            },
+            Request::AppsUnignore { path } => match self.apps.unignore(&path) {
+                Ok(()) => Response::ok("no longer ignored"),
+                Err(e) => Response::err(e),
+            },
+            Request::AppsClear => {
+                self.apps.clear();
+                Response::ok("list of programs cleared")
+            }
             Request::Panic => {
                 let (r, c) = self.panic_all();
                 changed |= c;
