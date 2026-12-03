@@ -8,8 +8,13 @@
 use crate::config::{Mode, MAX_DISABLED_GROUPS};
 use crate::proto::{Controller, Enforcer, Response};
 use crate::rule::{Rule, RuleAction};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+/// Longest pause between two tries to install the filters of a rule that keeps failing.
+const MAX_BACKOFF_SECS: u64 = 60;
+/// Most failed installations in one round: each can take as long as a path that does not answer,
+/// while `panic` and the revert timer wait for the controller.
+const FAILURES_PER_ROUND: usize = 3;
 /// Most rules named in the warning text.
 const NAMED_IN_SUMMARY: usize = 8;
 
@@ -28,6 +33,8 @@ pub(crate) struct Filters {
     state: HashMap<u64, Installed>,
     /// Rules whose last change failed, with the reason.
     failed: BTreeMap<u64, String>,
+    /// For rules whose installation failed: when to try again, and the pause used.
+    wait: HashMap<u64, (u64, u64)>,
 }
 
 impl Filters {
@@ -39,7 +46,31 @@ impl Filters {
         self.state.insert(id, s);
         if s != Installed::Unsure {
             self.failed.remove(&id);
+            self.wait.remove(&id);
         }
+    }
+
+    /// A delete of the rule's filters failed part way: whatever is left has to be rebuilt.
+    pub(crate) fn damaged(&mut self, id: u64, why: &str) {
+        self.fail(id, format!("rule {id}: {why}"));
+    }
+
+    fn install_failed(&mut self, id: u64, why: String, now: u64) {
+        let pause = self
+            .wait
+            .get(&id)
+            .map_or(1, |(_, p)| p.saturating_mul(2).min(MAX_BACKOFF_SECS));
+        self.wait.insert(id, (now.saturating_add(pause), pause));
+        self.fail(id, why);
+    }
+
+    fn waiting(&self, id: u64, now: u64) -> bool {
+        self.wait.get(&id).is_some_and(|(at, _)| now < *at)
+    }
+
+    /// The user asked for something: try at once.
+    pub(crate) fn try_now(&mut self, id: u64) {
+        self.wait.remove(&id);
     }
 
     fn fail(&mut self, id: u64, why: String) {
@@ -59,12 +90,14 @@ impl Filters {
     pub(crate) fn forget(&mut self, id: u64) {
         self.state.remove(&id);
         self.failed.remove(&id);
+        self.wait.remove(&id);
     }
 
     pub(crate) fn retain(&mut self, rules: &[Rule]) {
-        self.state.retain(|id, _| rules.iter().any(|r| r.id == *id));
-        self.failed
-            .retain(|id, _| rules.iter().any(|r| r.id == *id));
+        let ids: HashSet<u64> = rules.iter().map(|r| r.id).collect();
+        self.state.retain(|id, _| ids.contains(id));
+        self.failed.retain(|id, _| ids.contains(id));
+        self.wait.retain(|id, _| ids.contains(id));
     }
 
     pub(crate) fn summary(&self) -> Option<String> {
@@ -136,7 +169,7 @@ impl<E: Enforcer> Controller<E> {
             .cfg
             .rules
             .iter()
-            .find(|r| r.id == id && managed(r))?
+            .find(|r| r.id == id && (managed(r) || self.filters.of(id) == Installed::Unsure))?
             .clone();
         // An expired rule belongs to `tick`.
         if rule.is_expired(now) {
@@ -174,6 +207,9 @@ impl<E: Enforcer> Controller<E> {
                 "rule {id}: not installed, the last panic did not finish"
             ));
         }
+        if self.filters.waiting(id, now) {
+            return None;
+        }
         // Start from nothing: a failed change may have left some of the filters.
         let done = self.enforcer.unblock(id).and_then(|()| match rule.action {
             RuleAction::Block => self.enforcer.block(&rule),
@@ -186,24 +222,41 @@ impl<E: Enforcer> Controller<E> {
             }
             Err(e) => {
                 let why = format!("rule {id}: could not install its filters: {e}");
-                self.filters.fail(id, why.clone());
+                self.filters.install_failed(id, why.clone(), now);
                 Some(why)
             }
         }
     }
 
-    /// Reconciles every managed rule. Returns the failures.
+    /// Reconciles every rule whose filters differ from what is wanted. Returns the failures.
     pub(crate) fn reconcile_all(&mut self, now: u64) -> Vec<String> {
-        let ids: Vec<u64> = self
+        // One pass over the rules; only those with something to do are looked at again.
+        let due: Vec<u64> = self
             .cfg
             .rules
             .iter()
-            .filter(|r| managed(r))
+            .filter(|r| {
+                let have = self.filters.of(r.id);
+                if have == Installed::Unsure {
+                    !self.filters.waiting(r.id, now) || !self.wanted(r, now)
+                } else if !managed(r) {
+                    false
+                } else {
+                    self.wanted(r, now) != (have == Installed::Filters)
+                }
+            })
             .map(|r| r.id)
             .collect();
-        ids.into_iter()
-            .filter_map(|id| self.reconcile(id, now))
-            .collect()
+        let mut failures = Vec::new();
+        for id in due {
+            if let Some(f) = self.reconcile(id, now) {
+                failures.push(f);
+                if failures.len() >= FAILURES_PER_ROUND {
+                    break;
+                }
+            }
+        }
+        failures
     }
 
     /// Allow-list filters were just installed for `granted`.
@@ -237,7 +290,10 @@ impl<E: Enforcer> Controller<E> {
         }
         let failures: Vec<String> = members
             .iter()
-            .filter_map(|id| self.reconcile(*id, now))
+            .filter_map(|id| {
+                self.filters.try_now(*id);
+                self.reconcile(*id, now)
+            })
             .collect();
         let word = if enabled { "on" } else { "off" };
         let message = format!("group {name} {word}: {} rule(s)", members.len());
@@ -264,7 +320,11 @@ impl<E: Enforcer> Controller<E> {
                         removed += 1;
                     }
                 }
-                Err(e) => kept = Some(format!("rule {id}: {e}")),
+                Err(e) => {
+                    self.filters
+                        .damaged(*id, &format!("could not delete its filters: {e}"));
+                    kept = Some(format!("rule {id}: {e}"));
+                }
             }
         }
         self.cfg.prune_groups();
@@ -504,6 +564,59 @@ mod tests {
         c.tick(MONDAY + 8 * 3600 + 1);
         assert!(c.enforcer.live.contains(&1));
         assert!(c.filters.summary().is_none());
+    }
+
+    #[test]
+    fn a_remove_that_fails_part_way_rebuilds_the_filters() {
+        for rule in [exe_rule(r"C:\a.exe"), grouped(r"C:\a.exe", "g")] {
+            let mut c = ctl();
+            add(&mut c, rule, 0);
+            c.enforcer.partial_unblock = true;
+            let (resp, _) = c.handle(Request::Remove { id: 1 }, 1);
+            assert!(matches!(resp, Response::Error { .. }));
+            assert!(c.enforcer.live.is_empty());
+            c.enforcer.partial_unblock = false;
+            c.tick(2);
+            assert!(c.enforcer.live.contains(&1), "the rule is still listed");
+            assert!(c.filters.summary().is_none());
+        }
+    }
+
+    #[test]
+    fn a_failing_installation_is_tried_less_and_less_often() {
+        let mut c = ctl();
+        add(&mut c, scheduled(RuleAction::Block), MONDAY);
+        c.enforcer.fail_block = true;
+        let open = MONDAY + 8 * 3600;
+        for s in 0..120 {
+            c.tick(open + s);
+        }
+        assert!(c.enforcer.block_calls <= 9, "{}", c.enforcer.block_calls);
+        c.enforcer.fail_block = false;
+        c.tick(open + 200);
+        assert!(c.enforcer.live.contains(&1));
+    }
+
+    #[test]
+    fn panic_does_not_wait_for_installations() {
+        let mut c = ctl();
+        add(&mut c, scheduled(RuleAction::Block), MONDAY);
+        c.handle(Request::Panic, MONDAY + 8 * 3600);
+        assert_eq!(c.enforcer.block_calls, 0);
+    }
+
+    #[test]
+    fn a_rule_added_while_switched_off_has_its_target_checked() {
+        let mut c = ctl();
+        c.enforcer.fail_check = true;
+        let (resp, changed) = c.handle(
+            Request::Add {
+                rule: scheduled(RuleAction::Block),
+            },
+            MONDAY,
+        );
+        assert!(!changed && matches!(resp, Response::Error { .. }));
+        assert!(c.cfg.rules.is_empty());
     }
 
     #[test]

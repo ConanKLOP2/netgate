@@ -795,6 +795,9 @@ mod tests {
         fn digest(&mut self, _: &str) -> Result<String, String> {
             Err("no files here".into())
         }
+        fn check(&mut self, _: &netgate_core::Rule) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     #[test]

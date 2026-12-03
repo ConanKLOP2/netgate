@@ -202,6 +202,9 @@ pub trait Enforcer {
     /// SHA-256 (lower-case hex) of the program file at an exe rule's path. Only called while
     /// handling the requests [`Controller::path_to_read`] names a file for.
     fn digest(&mut self, path: &str) -> Result<String, String>;
+    /// Whether the rule's application can be resolved, without adding a filter: for a rule that
+    /// is stored while it is switched off.
+    fn check(&mut self, rule: &Rule) -> Result<(), String>;
 }
 
 pub struct Controller<E: Enforcer> {
@@ -386,6 +389,15 @@ impl<E: Enforcer> Controller<E> {
     /// Revert an unconfirmed allow-list mode, remove expired rules (and their filters).
     /// Returns true when the config changed.
     pub fn tick(&mut self, now: u64) -> bool {
+        let changed = self.expire(now);
+        // Schedules open and close here; failures are retried here.
+        let _ = self.reconcile_all(now);
+        changed
+    }
+
+    /// [`Self::tick`] without installing anything: what `panic` runs, so that it never waits
+    /// for a rule whose path does not answer.
+    fn expire(&mut self, now: u64) -> bool {
         self.collect_events(now);
         let mut mode_changed = false;
         if self.pending_until.is_some_and(|d| now >= d) {
@@ -416,8 +428,6 @@ impl<E: Enforcer> Controller<E> {
         self.pins.retain(&self.cfg.rules);
         self.filters.retain(&self.cfg.rules);
         let pruned = self.cfg.prune_groups();
-        // Schedules open and close here; failures are retried here.
-        let _ = self.reconcile_all(now);
         self.cfg.rules.len() != before || mode_changed || pruned
     }
 
@@ -441,7 +451,11 @@ impl<E: Enforcer> Controller<E> {
             return Err("rule vanished".to_string());
         };
         let applied = if !self.wanted(&r, now) {
-            Ok(())
+            if self.switched_on(&r, now) {
+                Ok(())
+            } else {
+                self.enforcer.check(&r)
+            }
         } else {
             let done = match r.action {
                 RuleAction::Block => self.enforcer.block(&r),
@@ -598,6 +612,8 @@ impl<E: Enforcer> Controller<E> {
                             self.filters.forget(*id);
                             let _ = self.cfg.remove(*id);
                         } else {
+                            self.filters
+                                .damaged(*id, "its filters could not be deleted");
                             stuck += 1;
                         }
                     }
@@ -853,7 +869,11 @@ impl<E: Enforcer> Controller<E> {
 
     /// Returns the response and whether the config must be saved (use [`Self::config_to_save`]).
     pub fn handle(&mut self, req: Request, now: u64) -> (Response, bool) {
-        let mut changed = self.tick(now);
+        let mut changed = if req == Request::Panic {
+            self.expire(now)
+        } else {
+            self.tick(now)
+        };
         let resp = match req {
             Request::Status => Response::ok(self.status(now)),
             Request::List => Response::State {
@@ -918,9 +938,14 @@ impl<E: Enforcer> Controller<E> {
                             }
                             Err(e) => Response::err(e.to_string()),
                         },
-                        Err(e) => Response::err(format!(
-                            "rule {id} NOT removed, its filter could not be deleted (try again): {e}"
-                        )),
+                        Err(e) => {
+                            // Some filters may be gone already: rebuilt by the next round.
+                            self.filters
+                                .damaged(id, &format!("could not delete its filters: {e}"));
+                            Response::err(format!(
+                                "rule {id} NOT removed, its filter could not be deleted (try again): {e}"
+                            ))
+                        }
                     }
                 }
             }
@@ -1008,6 +1033,10 @@ pub(crate) mod tests {
         fail_leave: bool,
         pub(crate) fail_panic: bool,
         pub(crate) fail_unblock: bool,
+        /// `unblock` deletes the filters and still reports a failure.
+        pub(crate) partial_unblock: bool,
+        pub(crate) fail_check: bool,
+        pub(crate) block_calls: u32,
         /// True while block-all and the fixed permits are installed.
         in_allow: bool,
         enter_calls: u32,
@@ -1017,6 +1046,7 @@ pub(crate) mod tests {
     }
     impl Enforcer for Fake {
         fn block(&mut self, r: &Rule) -> Result<(), String> {
+            self.block_calls += 1;
             if self.fail_block {
                 return Err("boom".into());
             }
@@ -1033,6 +1063,10 @@ pub(crate) mod tests {
             Ok(())
         }
         fn unblock(&mut self, id: u64) -> Result<(), String> {
+            if self.partial_unblock {
+                self.live.remove(&id);
+                return Err("unblock failed part way".into());
+            }
             if self.fail_unblock {
                 return Err("unblock failed".into());
             }
@@ -1063,6 +1097,13 @@ pub(crate) mod tests {
                 self.live.remove(&id);
             }
             Ok(())
+        }
+        fn check(&mut self, _: &Rule) -> Result<(), String> {
+            if self.fail_check {
+                Err("no such file".into())
+            } else {
+                Ok(())
+            }
         }
         fn digest(&mut self, path: &str) -> Result<String, String> {
             self.files
@@ -1818,6 +1859,9 @@ pub(crate) mod tests {
             }
             fn digest(&mut self, _: &str) -> Result<String, String> {
                 Err("unused".into())
+            }
+            fn check(&mut self, _: &Rule) -> Result<(), String> {
+                Ok(())
             }
         }
         let mut c = Controller::new(Config::default(), Flaky(BTreeSet::new(), 0));

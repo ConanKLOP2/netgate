@@ -222,6 +222,11 @@ impl Enforcer for WfpEnforcer {
         Ok(())
     }
 
+    fn check(&mut self, rule: &Rule) -> Result<(), String> {
+        let (target, _) = app_args(rule)?;
+        netgate_wfp::check_target(&target).map_err(|e| e.to_string())
+    }
+
     fn digest(&mut self, path: &str) -> Result<String, String> {
         match self.prepared.take() {
             Some((p, read)) if p == path => read,
