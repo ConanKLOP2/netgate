@@ -193,6 +193,18 @@ Trong tab **Log** của giao diện, mặc định cả hai đều tắt:
 - Netgate phải đang chạy thì mới có thông báo (giao diện chạy quyền admin; chưa có tự khởi động cùng Windows).
 - Đã thử trên máy thật: thu nhỏ, mở lại từ biểu tượng, cửa sổ khi bấm thông báo (gửi message thẳng vào cửa sổ, giao diện **không** chạy quyền admin, service không chạy). **Chưa thử:** thông báo hiện thật khi có kết nối bị chặn, và biểu tượng khi giao diện chạy quyền admin. Chi tiết: D43 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
+## Khóa giao diện bằng mật khẩu
+
+Tùy chọn, **mặc định tắt**. Đặt, đổi hoặc gỡ mật khẩu (4 đến 128 ký tự) bằng nút **Khóa bằng mật khẩu...** trong tab **Log**; đổi và gỡ cần mật khẩu hiện tại.
+
+- **Đây không phải ranh giới bảo mật.** Nó chỉ ngăn người khác thao tác trên cửa sổ đang mở: mọi quản trị viên vẫn dùng được `netgate.exe` hoặc xóa tệp mật khẩu.
+- Khi đã đặt mật khẩu, giao diện khóa lúc khởi động, khi thu nhỏ hoặc ẩn vào khay, sau 5 phút không có thao tác trong cửa sổ, và khi bấm **Khóa ngay**.
+- Đang khóa: vẫn xem được luật, nhật ký, thống kê và đổi ngôn ngữ; có thể tắt (không bật) biểu tượng khay và thông báo; không lệnh nào được gửi tới service, **trừ PANIC**. Vì nút **Giữ** của allow-list cũng bị khóa, không mở khóa kịp trong 60 giây thì service tự quay về block-list.
+- Đặt mật khẩu **lần đầu** chỉ được khi giao diện đang kết nối với service (service tạo và bảo vệ thư mục lưu). Nhiều cửa sổ netgate dùng chung mật khẩu: cửa sổ đang chạy đọc lại tệp vài giây một lần và trước mỗi lệnh, thấy mật khẩu mới hoặc đã đổi thì khóa, thấy tệp đã bị gỡ thì mở khóa.
+- Nhập sai thì phải chờ lâu dần (1, 2, 4... tối đa 30 giây; khởi động lại giao diện thì đếm lại).
+- Lưu ở `%ProgramData%\netgate\ui-lock.json` (thư mục chỉ quản trị viên ghi được, do service tạo): chỉ có muối và mã PBKDF2-HMAC-SHA256 (600000 vòng). Quên mật khẩu hoặc tệp hỏng: xóa tệp bằng PowerShell quản trị, rồi bấm **Mở khóa** / **Kiểm tra lại** hoặc mở lại giao diện.
+- Mới kiểm bằng test không cần cửa sổ; **chưa thử trên cửa sổ thật** với thư mục ProgramData thật.
+
 ## Kiểm thử
 
 ```powershell
@@ -215,6 +227,19 @@ cargo build --release
 
 Chi tiết cài đặt và gỡ cài đặt: [docs/INSTALL.md](docs/INSTALL.md). Thiết kế: [docs/DESIGN.md](docs/DESIGN.md).
 Quyết định: [docs/DECISIONS.md](docs/DECISIONS.md). Quy tắc làm việc: [AGENTS.md](AGENTS.md).
+
+## Bộ cài MSI và service Windows
+
+Bản phát hành có file `.msi`: cài vào `%ProgramFiles%\netgate` và đăng ký service **netgate**. Sau khi cài, không có
+gì tự chạy; bạn tự bật (PowerShell quyền admin):
+
+```powershell
+Start-Service netgate
+& "$env:ProgramFiles\netgate\netgate-service.exe" autostart on
+```
+
+Dừng service là mọi filter của netgate biến mất. Gỡ bộ cài giữ lại luật và nhật ký trong `%ProgramData%\netgate`. Bản
+phát hành chỉ được ký số khi kho mã có chứng chỉ; netgate không kèm chứng chỉ nào. Chi tiết: `docs/INSTALL.md`.
 
 ## Cấu trúc
 
