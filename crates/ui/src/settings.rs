@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct Settings {
     pub language: LangSetting,
+    /// Show an icon in the notification area; minimising then hides the window. Default false.
+    pub tray: bool,
+    /// Notify when a program is blocked for want of a rule (needs the icon). Default false.
+    pub notify: bool,
 }
 
 impl Settings {
@@ -103,6 +107,8 @@ mod tests {
         let path = dir.join("netgate").join("ui.json");
         let s = Settings {
             language: LangSetting::Vi,
+            tray: true,
+            notify: true,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -115,6 +121,7 @@ mod tests {
         // Overwrite keeps working.
         Settings {
             language: LangSetting::En,
+            ..Settings::default()
         }
         .save(&path)
         .unwrap();

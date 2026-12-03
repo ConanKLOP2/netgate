@@ -443,3 +443,13 @@ Proposals 7 (log file) and 8.
 - The log file is off by default (it records destinations of drops, and of allows where audited). `logs\` under the private data folder; JSON lines; repeats within a write are counted; at most 4000 waiting connection lines plus 200 for changes (the service's own revert and rule expiry included); 5 MiB per file, 4 older files; a file held open makes rotation fail without costing older files. Only the timer thread writes, outside the controller lock; lines that cannot be written are dropped. Switching it on or off is itself logged. Anyone's program can flood it, so it is not an audit record.
 - Not verified: that the filter id of a real drop event matches the id returned when the filter was added (the documented behaviour).
 Reverse: revert the PR; remove `log_to_file` from the config and delete the `logs` folder.
+
+## D43 - Round 7, step 5b: notification area icon and blocked-program notices
+
+Proposal 7.
+- Both are UI settings, off by default. The window is hidden only while Windows shows the icon; a refused icon is retried and brings the window back. The thread ends by a flag, not by a message that can be crowded out; a close request to its window from outside is ignored. The icon lives on its own thread with a hidden top-level window (`Shell_NotifyIconW`, no new dependency). Minimising hides the window while the icon exists; closing still exits.
+- The UI is elevated, so the callback message and `TaskbarCreated` are allowed through the integrity filter. Any program of the user can post them; they can only show the window or menu, or open the dialog about the last reported program.
+- Only drops with cause `no_rule` (allow-list block-all) are reported: a block rule is working as asked. Fresh events only (60 s); once per program per 10 minutes and once per 15 s overall, because any program causes drops (which also means one program with many paths can crowd out others).
+- A balloon cannot carry buttons reliably, so allowing is two steps: the click opens a dialog that stays about that program, and "allow outbound for 10 minutes" is a rule with an expiry. Not offered for `svchost.exe`, deceptive paths, programs with a pinned rule (a plain allow would get around the pin) or an unscoped outbound allow rule in force, or outside allow-list mode. Inbound drops are not distinguished (events carry no direction); the rule is outbound only.
+- Checked on a real window with posted messages, unelevated, without a service: hide, restore, balloon-click dialog, exit while hidden. Not verified: a real balloon from a real drop, and the elevated case.
+Reverse: revert the PR; `tray` and `notify` in `ui.json` are then ignored.

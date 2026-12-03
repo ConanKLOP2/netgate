@@ -184,6 +184,15 @@ có quyền thì giao diện báo "access denied"). Giao diện có:
 - Mất kết nối: banner có hướng dẫn, các nút bị khóa, số liệu cũ bị xóa. Menu **Ngôn ngữ** (Tự động, English, Tiếng Việt).
 - Không có icon khay hệ thống (D4, D6).
 
+## Biểu tượng khay và thông báo
+
+Trong tab **Log** của giao diện, mặc định cả hai đều tắt:
+
+- **Biểu tượng ở khay hệ thống:** thu nhỏ sẽ ẩn cửa sổ; bấm biểu tượng để mở lại; menu có Mở, Chương trình bị chặn gần nhất, Thoát. Đóng cửa sổ vẫn thoát netgate.
+- **Thông báo khi một chương trình bị chặn:** chỉ trong chế độ allow-list, cho chương trình chưa có luật; mỗi chương trình tối đa một lần trong 10 phút, tất cả cộng lại tối đa một lần trong 15 giây. Bấm thông báo mở cửa sổ hỏi; **cho phép chiều ra 10 phút** cần thêm một cú bấm trong cửa sổ đó, hết giờ luật tự gỡ. Không có nút này cho `svchost.exe`, đường dẫn có ký tự ẩn và chương trình có luật ghim nội dung. Vì có giới hạn tần suất, một chương trình liên tục đổi đường dẫn có thể làm lỡ thông báo của chương trình khác; tab Log và Thống kê vẫn đầy đủ.
+- Netgate phải đang chạy thì mới có thông báo (giao diện chạy quyền admin; chưa có tự khởi động cùng Windows).
+- Đã thử trên máy thật: thu nhỏ, mở lại từ biểu tượng, cửa sổ khi bấm thông báo (gửi message thẳng vào cửa sổ, giao diện **không** chạy quyền admin, service không chạy). **Chưa thử:** thông báo hiện thật khi có kết nối bị chặn, và biểu tượng khi giao diện chạy quyền admin. Chi tiết: D43 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+
 ## Kiểm thử
 
 ```powershell
