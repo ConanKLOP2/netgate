@@ -417,19 +417,26 @@ impl App {
     fn watch_lock(&mut self, ctx: &egui::Context, fresh_input: bool) {
         let now = Instant::now();
         let away = self.hidden || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        // A window that comes back reads the password file before its first input acts.
-        if std::mem::replace(&mut self.was_away, away) && !away {
+        // A window that leaves or comes back reads the password file at once: on return, before
+        // its first input acts.
+        if std::mem::replace(&mut self.was_away, away) != away {
             self.lock.refresh();
         } else {
             self.lock.refresh_if_due(now);
         }
         // Judged before this pass's input is counted: the click that ends a long absence must
         // find the window locked.
-        if away || self.lock.idle_expired(now) {
+        let leaving = away || self.lock.idle_expired(now);
+        if leaving && self.lock.has_password() && !self.lock.is_locked() {
             self.lock_now(ctx);
         } else if self.lock.is_locked() {
-            // Locked by what the file says now.
+            // Locked already, or by what the file says now. The file is not read again here:
+            // this runs on every pass for as long as the window stays away or idle.
             self.drop_changes(ctx);
+            if leaving {
+                lock::wipe(&mut self.unlock_input);
+                forget_fields(ctx, &[UNLOCK_FIELD]);
+            }
         } else {
             self.unlock_error = None;
             lock::wipe(&mut self.unlock_input);
