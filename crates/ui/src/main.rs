@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod i18n;
+mod lock;
 mod model;
 mod notify;
 mod settings;
@@ -12,6 +13,7 @@ mod worker;
 
 use eframe::egui;
 use i18n::{tr, tr_fmt, Key, Lang, LangSetting};
+use lock::{Lock, LockError};
 use model::{LogBuffer, Notice, ScheduleForm, SeenApps, ServiceApps, ServiceStats};
 use netgate_core::{
     is_deceptive, safe_path, Direction, EventKind, Mode, PinKind, PinProblem, Rule, RuleAction,
@@ -21,7 +23,7 @@ use settings::Settings;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tray::{Tray, TrayEvent};
 use worker::{Cmd, Msg, Worker};
 
@@ -29,6 +31,11 @@ use worker::{Cmd, Msg, Worker};
 const RED_FILL: egui::Color32 = egui::Color32::from_rgb(176, 32, 32);
 const GREEN_FILL: egui::Color32 = egui::Color32::from_rgb(30, 120, 50);
 const GREY: egui::Color32 = egui::Color32::from_rgb(140, 140, 140);
+/// Height of the first row of the top bar (the PANIC button).
+const TOP_ROW_HEIGHT: f32 = 40.0;
+/// Ids of the password fields, so that what egui keeps about them (undo history) can be dropped.
+const UNLOCK_FIELD: &str = "lock_unlock";
+const FORM_FIELDS: [&str; 3] = ["lock_current", "lock_new", "lock_repeat"];
 
 /// Text colours that keep their contrast on the dark and on the light theme.
 fn red(ui: &egui::Ui) -> egui::Color32 {
@@ -230,6 +237,14 @@ struct App {
     settings_path: Option<PathBuf>,
     /// Shared with the worker: true while the window is minimised (it then polls slowly).
     idle: Arc<AtomicBool>,
+    /// The optional password lock; disabled unless `new` (or a test) opens a record.
+    lock: Lock,
+    /// What is typed into the unlock field.
+    unlock_input: String,
+    /// Why the last try to unlock failed.
+    unlock_error: Option<LockError>,
+    /// The password dialog, while open.
+    lock_form: Option<lock::Form>,
 }
 
 impl App {
@@ -256,6 +271,7 @@ impl App {
         app.tray_wanted = stored.tray;
         app.notify_wanted = stored.notify;
         app.apply_tray();
+        app.lock = Lock::open(lock::default_path());
         app
     }
 
@@ -325,6 +341,10 @@ impl App {
             lang: setting.resolve(system_lang),
             settings_path,
             idle,
+            lock: Lock::disabled(),
+            unlock_input: String::new(),
+            unlock_error: None,
+            lock_form: None,
         }
     }
 
@@ -343,7 +363,12 @@ impl App {
         tr(self.lang, key)
     }
 
+    /// The only way a command reaches the service. While the window is locked everything but
+    /// PANIC, the way back to a working network, is dropped here.
     fn send(&self, cmd: Cmd) {
+        if self.lock.is_locked() && !matches!(cmd, Cmd::Panic) {
+            return;
+        }
         if matches!(
             cmd,
             Cmd::SetMode {
@@ -374,9 +399,208 @@ impl App {
                 .is_none_or(|t| t.elapsed().as_secs() >= SETTLE_SECS)
     }
 
-    /// Row and list buttons: nothing in flight and a live link (their data is stale otherwise).
+    /// Row and list buttons: nothing in flight, a live link (their data is stale otherwise) and
+    /// the window not locked.
     fn can_act(&self) -> bool {
-        self.idle() && self.link_up()
+        self.idle() && self.link_up() && !self.lock.is_locked()
+    }
+
+    /// Locks when the window is out of sight or has seen no input for too long. `fresh_input` is
+    /// set in a pass with its own input events (without one egui still shows the previous ones).
+    fn watch_lock(&mut self, ctx: &egui::Context, fresh_input: bool) {
+        let now = Instant::now();
+        let away = self.hidden || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        // Judged before this pass's input is counted: the click that ends a long absence must
+        // find the window locked.
+        if away || self.lock.idle_expired(now) {
+            self.lock_now(ctx);
+        }
+        if fresh_input && ctx.input(|i| i.events.iter().any(lock::is_user_input)) {
+            self.lock.note_input(now);
+        }
+    }
+
+    /// Locks (if there is a password) and drops everything that was half done: typed passwords,
+    /// armed second clicks and the dialogs that would change something.
+    fn lock_now(&mut self, ctx: &egui::Context) {
+        self.lock.lock_now();
+        if !self.lock.is_locked() {
+            return;
+        }
+        self.pending_remove = None;
+        self.pending_group_remove = None;
+        self.pending_trust = None;
+        self.pending_allow = None;
+        self.confirm_open = false;
+        self.confirm_understood = false;
+        self.lock_form = None;
+        lock::wipe(&mut self.unlock_input);
+        forget_fields(ctx, &FORM_FIELDS);
+        forget_fields(ctx, &[UNLOCK_FIELD]);
+    }
+
+    fn try_unlock(&mut self, ctx: &egui::Context) {
+        match self.lock.unlock(&self.unlock_input, Instant::now()) {
+            Ok(()) => self.unlock_error = None,
+            // Not tried yet: what was typed is kept for when the wait is over.
+            Err(e @ LockError::Wait(_)) => {
+                self.unlock_error = Some(e);
+                return;
+            }
+            Err(e) => self.unlock_error = Some(e),
+        }
+        lock::wipe(&mut self.unlock_input);
+        forget_fields(ctx, &[UNLOCK_FIELD]);
+    }
+
+    /// The notice of a locked window, with the way to unlock it.
+    fn lock_banner(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let wait = self.lock.wait_left(Instant::now()).map(lock::whole_secs);
+        if wait.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        let mut go = false;
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let title = egui::RichText::new(tr(lang, Key::LockedBanner)).strong();
+                ui.add(egui::Label::new(title.color(red(ui))).wrap());
+                if let Some(why) = self.lock.broken() {
+                    let path = self
+                        .lock
+                        .path()
+                        .map_or_else(String::new, |p| safe_path(&p.display().to_string()));
+                    let text = tr_fmt(lang, Key::LockBroken, &[&path, why]);
+                    ui.add(egui::Label::new(text).wrap());
+                    go = ui.button(tr(lang, Key::LockCheckAgain)).clicked();
+                    return;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let label = ui.label(tr(lang, Key::LockPassword));
+                    let field = ui
+                        .add(password_field(&mut self.unlock_input, UNLOCK_FIELD))
+                        .labelled_by(label.id);
+                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let button = egui::Button::new(tr(lang, Key::LockUnlock));
+                    go = ui.add_enabled(wait.is_none(), button).clicked() || enter;
+                    if enter {
+                        // Ready for the next try.
+                        field.request_focus();
+                    }
+                    let text = match (wait, &self.unlock_error) {
+                        (Some(s), _) => Some(lock_error_text(lang, &LockError::Wait(s))),
+                        (None, Some(LockError::Wait(_)) | None) => None,
+                        (None, Some(e)) => Some(lock_error_text(lang, e)),
+                    };
+                    if let Some(text) = text {
+                        ui.colored_label(red(ui), text);
+                    }
+                });
+            });
+        if go {
+            self.try_unlock(ui.ctx());
+        }
+    }
+
+    /// Setting, changing and removing the password.
+    fn lock_dialog(&mut self, ctx: &egui::Context) {
+        if self.lock.is_locked() {
+            self.lock_form = None;
+        }
+        let Some(mut form) = self.lock_form.take() else {
+            return;
+        };
+        let lang = self.lang;
+        let has = self.lock.has_password();
+        let path = self
+            .lock
+            .path()
+            .map_or_else(|| "ui-lock.json".into(), |p| p.display().to_string());
+        let wait = self.lock.wait_left(Instant::now()).map(lock::whole_secs);
+        if wait.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        let mut open = true;
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let (mut set, mut remove) = (false, false);
+        egui::Window::new(tr(lang, Key::LockTitle))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                let help = tr_fmt(lang, Key::LockHelp, &[&safe_path(&path)]);
+                ui.add(egui::Label::new(egui::RichText::new(help).small()).wrap());
+                ui.add_space(6.0);
+                egui::Grid::new("lock_grid").num_columns(2).show(ui, |ui| {
+                    let fields = [
+                        (Key::LockCurrent, &mut form.current, FORM_FIELDS[0], has),
+                        (Key::LockNew, &mut form.new, FORM_FIELDS[1], true),
+                        (Key::LockRepeat, &mut form.repeat, FORM_FIELDS[2], true),
+                    ];
+                    for (key, text, id, shown) in fields {
+                        if !shown {
+                            continue;
+                        }
+                        let label = ui.label(tr(lang, key));
+                        ui.add(password_field(text, id)).labelled_by(label.id);
+                        ui.end_row();
+                    }
+                });
+                let error = match (&form.error, wait) {
+                    (Some(LockError::Wait(_) | LockError::Wrong), Some(s)) => {
+                        Some(lock_error_text(lang, &LockError::Wait(s)))
+                    }
+                    (Some(LockError::Wait(_)), None) | (None, _) => None,
+                    (Some(e), _) => Some(lock_error_text(lang, e)),
+                };
+                if let Some(text) = error {
+                    ui.add(egui::Label::new(egui::RichText::new(text).color(red(ui))).wrap());
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let key = if has { Key::LockChange } else { Key::LockSet };
+                    set = ui.button(tr(lang, key)).clicked();
+                    if has {
+                        remove = ui.button(tr(lang, Key::LockRemove)).clicked();
+                    }
+                    cancel |= ui.button(tr(lang, Key::Close)).clicked();
+                });
+            });
+        if cancel || !open {
+            // Dropping the form wipes it.
+            forget_fields(ctx, &FORM_FIELDS);
+            return;
+        }
+        if !set && !remove {
+            self.lock_form = Some(form);
+            return;
+        }
+        let now = Instant::now();
+        let done = if set {
+            self.lock
+                .set(&form.current, &form.new, &form.repeat, now)
+                .map(|()| Key::LockSaved)
+        } else {
+            self.lock
+                .remove(&form.current, now)
+                .map(|()| Key::LockRemoved)
+        };
+        if !matches!(done, Err(LockError::Wait(_))) {
+            form.wipe();
+            forget_fields(ctx, &FORM_FIELDS);
+        }
+        match done {
+            Ok(k) => self.set_notice(Notice::Info(tr(lang, k).into())),
+            Err(e) => {
+                form.error = Some(e);
+                self.lock_form = Some(form);
+            }
+        }
     }
 
     fn set_language(&mut self, setting: LangSetting) {
@@ -513,10 +737,17 @@ impl App {
     }
 
     fn tray_checks(&mut self, ui: &mut egui::Ui) {
+        // A locked window lets these be switched off, not on.
+        let locked = self.lock.is_locked();
         let mut tray = self.tray_wanted;
+        let help = self.t(Key::TrayHelp);
         if ui
-            .checkbox(&mut tray, self.t(Key::TrayCheck))
-            .on_hover_text(self.t(Key::TrayHelp))
+            .add_enabled(
+                !locked || self.tray_wanted,
+                egui::Checkbox::new(&mut tray, self.t(Key::TrayCheck)),
+            )
+            .on_hover_text(help)
+            .on_disabled_hover_text(help)
             .changed()
         {
             self.tray_wanted = tray;
@@ -531,7 +762,7 @@ impl App {
         let help = self.t(Key::NotifyHelp);
         if ui
             .add_enabled(
-                self.tray_wanted,
+                self.tray_wanted && (!locked || self.notify_wanted),
                 egui::Checkbox::new(&mut notify, self.t(Key::NotifyCheck)),
             )
             .on_hover_text(help)
@@ -584,6 +815,8 @@ impl App {
                 };
                 if let Some(k) = no {
                     ui.colored_label(red(ui), tr(lang, k));
+                } else if self.lock.is_locked() {
+                    ui.colored_label(red(ui), tr(lang, Key::LockedBanner));
                 }
                 // The dialog stays about its program; a later one is only offered.
                 if let Some(l) = self.last_blocked.as_ref().filter(|l| l.path != b.path) {
@@ -715,8 +948,12 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         // The PANIC/language block is laid out first, right to left, so it always keeps its width;
-        // the status text then fills (and truncates within) whatever is left on the left.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // the status text then fills (and truncates within) whatever is left on the left. The row
+        // has a fixed height: a centred layout would take all of the panel's last height, and the
+        // lines below it would then make the panel grow with every frame.
+        let row = egui::vec2(ui.available_width(), TOP_ROW_HEIGHT);
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        ui.allocate_ui_with_layout(row, layout, |ui| {
             let panic = egui::Button::new(
                 egui::RichText::new(self.t(Key::Panic))
                     .size(22.0)
@@ -724,7 +961,7 @@ impl App {
                     .color(egui::Color32::WHITE),
             )
             .fill(egui::Color32::from_rgb(200, 30, 30))
-            .min_size(egui::vec2(140.0, 40.0));
+            .min_size(egui::vec2(140.0, TOP_ROW_HEIGHT));
             let up = self.link_up();
             if ui
                 .add_enabled(up, panic)
@@ -736,6 +973,12 @@ impl App {
             }
             ui.add_space(8.0);
             self.language_menu(ui);
+            if self.lock.has_password()
+                && !self.lock.is_locked()
+                && ui.button(self.t(Key::LockNow)).clicked()
+            {
+                self.lock_now(ui.ctx());
+            }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let (color, status) = match &self.link {
                     Link::Connecting => (GREY, self.t(Key::StatusConnecting).to_string()),
@@ -764,6 +1007,10 @@ impl App {
                 }
             });
         });
+        if self.lock.is_locked() {
+            ui.add_space(4.0);
+            self.lock_banner(ui);
+        }
         // A result that went wrong (a failed PANIC, a refused change) stays until the next result
         // replaces it: it must not disappear before the user has read it.
         if self.notice.as_ref().is_some_and(|n| !n.is_error())
@@ -1017,6 +1264,7 @@ impl App {
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        self.confirm_open &= !self.lock.is_locked();
         if !self.confirm_open {
             return;
         }
@@ -1494,10 +1742,11 @@ impl App {
                                 b = b.fill(RED_FILL);
                             }
                             let resp = ui.add_enabled(idle, b);
+                            let enabled = resp.enabled();
                             resp.widget_info(|| {
                                 egui::WidgetInfo::labeled(
                                     egui::Role::Button,
-                                    true,
+                                    enabled,
                                     format!(
                                         "{} {} {}",
                                         tr(
@@ -1558,7 +1807,14 @@ impl App {
     fn log_tab(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         section(ui, self.t(Key::LogHeading), |ui| {
-            self.log_file_check(ui);
+            ui.horizontal_wrapped(|ui| {
+                self.log_file_check(ui);
+                let locked = self.lock.is_locked();
+                let button = egui::Button::new(tr(lang, Key::LockSettings));
+                if ui.add_enabled(!locked, button).clicked() {
+                    self.lock_form = Some(lock::Form::default());
+                }
+            });
             self.tray_checks(ui);
             ui.horizontal(|ui| {
                 ui.label(tr(lang, Key::FilterLabel));
@@ -2105,6 +2361,38 @@ fn stats_program(ui: &mut egui::Ui, path: Option<&str>, size: [f32; 2], lang: La
     sized(ui, size, egui::Label::new(name).truncate()).on_hover_text(hover);
 }
 
+/// A masked one-line field for a password.
+fn password_field<'a>(text: &'a mut String, id: &str) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(text)
+        .id(egui::Id::unique(id))
+        .password(true)
+        .char_limit(lock::MAX_CHARS)
+        .desired_width(220.0)
+}
+
+/// Drops what egui keeps about password fields: their undo history holds earlier contents.
+fn forget_fields(ctx: &egui::Context, ids: &[&str]) {
+    ctx.data_mut(|d| {
+        for id in ids {
+            d.remove::<egui::text_edit::TextEditState>(egui::Id::unique(id));
+        }
+    });
+}
+
+fn lock_error_text(lang: Lang, e: &LockError) -> String {
+    let (min, max) = (lock::MIN_CHARS.to_string(), lock::MAX_CHARS.to_string());
+    match e {
+        LockError::Length => tr_fmt(lang, Key::LockErrLength, &[&min, &max]),
+        LockError::Mismatch => tr(lang, Key::LockErrMismatch).into(),
+        LockError::Wrong => tr(lang, Key::LockErrWrong).into(),
+        LockError::Wait(s) => tr_fmt(lang, Key::LockErrWait, &[&s.to_string()]),
+        LockError::Locked => tr(lang, Key::LockErrLocked).into(),
+        LockError::Unavailable => tr(lang, Key::LockErrUnavailable).into(),
+        LockError::NoFolder(p) => tr_fmt(lang, Key::LockErrNoFolder, &[p]),
+        LockError::Failed(why) => tr_fmt(lang, Key::LockErrFailed, &[why]),
+    }
+}
+
 /// Something the user chose on a log row (applied after the table is drawn).
 enum LogAction {
     Block(String),
@@ -2220,6 +2508,8 @@ impl eframe::App for App {
         self.drain();
         self.tray_events(ctx);
         self.hide_when_minimised(ctx, minimised);
+        // No input is counted here: while only `logic` runs egui still holds the last pass's.
+        self.watch_lock(ctx, false);
         self.tell_stats_shown();
         if self.intercept_close(ctx) {
             // Hidden or minimised, the question must be seen.
@@ -2253,7 +2543,9 @@ impl App {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(every));
         let ctx = ui.ctx().clone();
+        self.watch_lock(&ctx, true);
         self.confirm_dialog(&ctx);
+        self.lock_dialog(&ctx);
         self.panic_dialog(&ctx);
         self.close_guard(&ctx);
         self.blocked_window(&ctx);
@@ -2529,6 +2821,345 @@ mod render_tests {
             std::fs::create_dir_all(&dir).expect("snapshot dir");
             img.save(std::path::Path::new(&dir).join(format!("{name}.png")))
                 .expect("save png");
+        }
+    }
+
+    /// `connected` with a password "open sesame" in a private folder; locked like a fresh start.
+    fn locked(lang: Lang, name: &str) -> (App, lock::TestDir) {
+        let dir = lock::TestDir::new(name);
+        let mut l = Lock::open_for_test(dir.file());
+        l.set("", "open sesame", "open sesame", Instant::now())
+            .expect("set");
+        let mut a = connected(lang);
+        a.lock = Lock::open_for_test(dir.file());
+        assert!(a.lock.is_locked());
+        (a, dir)
+    }
+
+    fn type_into(h: &mut Harness<'static, App>, label: &str, text: &str) {
+        h.get_by_label(label).focus();
+        h.run_steps(2);
+        h.event(egui::Event::Text(text.into()));
+        h.run_steps(2);
+    }
+
+    #[test]
+    fn tests_start_without_a_lock() {
+        let a = app(Lang::En);
+        assert!(a.lock.path().is_none() && !a.lock.has_password() && !a.lock.is_locked());
+    }
+
+    #[test]
+    fn a_locked_window_sends_nothing_but_panic() {
+        let (mut a, _dir) = locked(Lang::En, "send");
+        let (worker, _tx, cmds) = worker::detached();
+        a.worker = worker;
+        assert!(a.idle() && !a.can_act());
+        let one = rule(0, r"C:\a.exe", RuleAction::Block, None);
+        for c in [
+            Cmd::Add(one.clone()),
+            Cmd::AddPinned(one),
+            Cmd::Pin {
+                id: 1,
+                expect: String::new(),
+            },
+            Cmd::Remove(1),
+            Cmd::GroupSet {
+                name: "g".into(),
+                enabled: false,
+            },
+            Cmd::GroupRemove("g".into()),
+            Cmd::SetMode {
+                mode: Mode::AllowList,
+                confirm: true,
+            },
+            Cmd::Confirm,
+            Cmd::AppsTrack(true),
+            Cmd::AppsIgnore("a".into()),
+            Cmd::AppsUnignore("a".into()),
+            Cmd::AppsClear,
+            Cmd::StatsClear,
+            Cmd::LogFile(true),
+        ] {
+            a.send(c);
+        }
+        assert!(cmds.try_recv().is_err());
+        assert!(a.idle() && !a.enabling.get(), "nothing is waited for");
+        a.send(Cmd::Panic);
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::Panic)));
+    }
+
+    #[test]
+    fn panic_and_viewing_work_while_locked() {
+        let (mut a, _dir) = locked(Lang::En, "panic");
+        let (worker, _tx, cmds) = worker::detached();
+        a.worker = worker;
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        let remove = h.query_all_by_label_contains("Remove 1 ").next().unwrap();
+        assert!(remove.accesskit_node().is_disabled());
+        assert!(h.query_by_label("Lock now").is_none());
+        press(&mut h, "Log");
+        assert!(h
+            .get_by_label("Password lock...")
+            .accesskit_node()
+            .is_disabled());
+        assert!(h
+            .get_by_label(tr(Lang::En, Key::TrayCheck))
+            .accesskit_node()
+            .is_disabled());
+        press(&mut h, "PANIC");
+        press(&mut h, "PANIC now");
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::Panic)));
+        assert!(cmds.try_recv().is_err());
+        assert!(h.state().lock.is_locked());
+    }
+
+    #[test]
+    fn the_password_unlocks_and_enter_works() {
+        let (a, _dir) = locked(Lang::En, "unlock");
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        type_into(&mut h, "Password:", "not it");
+        press(&mut h, "Unlock");
+        assert!(h.state().lock.is_locked());
+        assert_eq!(h.state().unlock_error, Some(LockError::Wrong));
+        assert!(h.state().unlock_input.is_empty());
+        assert!(h.get_by_label("Unlock").accesskit_node().is_disabled());
+        // A new lock object, as after the wait.
+        let path = h.state().lock.path().unwrap().to_path_buf();
+        h.state_mut().lock = Lock::open_for_test(path);
+        h.run_steps(2);
+        type_into(&mut h, "Password:", "open sesame");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert!(!h.state().lock.is_locked());
+        assert!(h.state().unlock_input.is_empty() && h.state().unlock_error.is_none());
+        assert!(h.query_by_label("Unlock").is_none());
+        assert!(h.state().can_act());
+    }
+
+    /// An unlocked window with a password and every change armed or open.
+    fn armed(name: &str) -> (App, lock::TestDir) {
+        let (mut a, dir) = locked(Lang::En, name);
+        a.lock
+            .unlock("open sesame", Instant::now())
+            .expect("unlock");
+        let at = Instant::now();
+        a.pending_remove = Some((1, at));
+        a.pending_group_remove = Some(("g".into(), at));
+        a.pending_trust = Some((4, "ab".into(), at));
+        a.pending_allow = Some((TOOL.into(), at));
+        a.confirm_open = true;
+        a.confirm_understood = true;
+        a.lock_form = Some(lock::Form::default());
+        a.unlock_input = "typed".into();
+        (a, dir)
+    }
+
+    fn assert_disarmed(a: &App) {
+        assert!(a.lock.is_locked());
+        assert!(a.pending_remove.is_none() && a.pending_group_remove.is_none());
+        assert!(a.pending_trust.is_none() && a.pending_allow.is_none());
+        assert!(!a.confirm_open && !a.confirm_understood);
+        assert!(a.lock_form.is_none() && a.unlock_input.is_empty());
+    }
+
+    #[test]
+    fn lock_now_takes_back_everything_half_done() {
+        let (mut a, _dir) = armed("now");
+        a.lock_form = None;
+        a.confirm_open = false;
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        h.state_mut().confirm_open = true;
+        h.state_mut().unlock_input = "typed".into();
+        press(&mut h, "Lock now");
+        assert_disarmed(h.state());
+        assert!(h.query_by_label("Unlock").is_some());
+    }
+
+    #[test]
+    fn minimising_hiding_and_idling_lock() {
+        let ctx = egui::Context::default();
+        let (mut a, _dir) = armed("hidden");
+        a.watch_lock(&ctx, false);
+        assert!(!a.lock.is_locked(), "in sight and just used");
+        a.hidden = true;
+        a.watch_lock(&ctx, false);
+        assert_disarmed(&a);
+
+        let (mut a, _dir) = armed("minimised");
+        a.icon_up = false;
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .minimized = Some(true);
+        let _ = ctx.run_logic(&input, |ctx| a.watch_lock(ctx, false));
+        assert_disarmed(&a);
+
+        let (mut a, _dir) = armed("idle");
+        a.lock.idle_after = std::time::Duration::ZERO;
+        let mut h = harness(BIG, a);
+        h.run_steps(1);
+        assert_disarmed(h.state());
+    }
+
+    #[test]
+    fn without_a_password_nothing_locks() {
+        let ctx = egui::Context::default();
+        let mut a = connected(Lang::En);
+        a.lock.idle_after = std::time::Duration::ZERO;
+        a.pending_remove = Some((1, Instant::now()));
+        a.hidden = true;
+        a.watch_lock(&ctx, false);
+        assert!(!a.lock.is_locked() && a.pending_remove.is_some() && a.can_act());
+    }
+
+    #[test]
+    fn locking_stops_an_open_blocked_dialog_from_allowing() {
+        let (mut a, _dir) = locked(Lang::En, "blocked");
+        a.mode = Some(Mode::AllowList);
+        a.blocked_dialog = dialog(Lang::En, r"C:\Tools\new.exe").blocked_dialog;
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        let allow = h.get_by_label("Allow outbound for 10 minutes");
+        assert!(allow.accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn the_password_is_set_and_removed_in_the_dialog() {
+        let dir = lock::TestDir::new("dialog");
+        let mut a = connected(Lang::En);
+        a.tab = Tab::Log;
+        a.lock = Lock::open_for_test(dir.file());
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        press(&mut h, "Password lock...");
+        type_into(&mut h, "New password:", "abcd");
+        type_into(&mut h, "Repeat it:", "abce");
+        press(&mut h, "Set password");
+        let form = h.state().lock_form.as_ref().unwrap();
+        assert_eq!(form.error, Some(LockError::Mismatch));
+        assert!(form.new.is_empty() && form.repeat.is_empty());
+        type_into(&mut h, "New password:", "abcd");
+        type_into(&mut h, "Repeat it:", "abcd");
+        press(&mut h, "Set password");
+        assert!(h.state().lock_form.is_none() && dir.file().exists());
+        assert!(!h.state().lock.is_locked());
+        assert!(h.query_by_label("Lock now").is_some());
+        press(&mut h, "Password lock...");
+        type_into(&mut h, "Current password:", "abcd");
+        press(&mut h, "Remove password");
+        assert!(h.state().lock_form.is_none() && !dir.file().exists());
+        assert!(h.query_by_label("Lock now").is_none());
+    }
+
+    #[test]
+    fn a_password_that_cannot_be_saved_is_reported() {
+        let dir = lock::TestDir::new("unsaved");
+        let mut a = connected(Lang::En);
+        a.lock = Lock::open_for_test(dir.0.join("missing").join("ui-lock.json"));
+        a.lock_form = Some(lock::Form {
+            current: String::new(),
+            new: "abcd".into(),
+            repeat: "abcd".into(),
+            error: None,
+        });
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        press(&mut h, "Set password");
+        let form = h.state().lock_form.as_ref().unwrap();
+        assert!(matches!(form.error, Some(LockError::NoFolder(_))));
+        assert!(h.query_by_label_contains("does not exist").is_some());
+    }
+
+    /// PANIC stays at the top and the tabs stay in the upper half, however many frames pass.
+    fn assert_top_bar_stays_small(h: &mut Harness<'static, App>, lang: Lang, what: &str) {
+        h.run_steps(3);
+        let early = h.get_by_label(tr(lang, Key::TabStats)).rect();
+        h.run_steps(20);
+        let panic = h.get_by_label(tr(lang, Key::Panic)).rect();
+        assert!(panic.max.y <= 70.0, "{what}: {panic:?}");
+        let tab = h.get_by_label(tr(lang, Key::TabStats)).rect();
+        assert_eq!(tab, early, "{what}");
+        assert!(tab.max.y <= MIN.y - 60.0, "{what}: {tab:?}");
+    }
+
+    #[test]
+    fn lines_under_the_top_row_do_not_make_the_top_bar_grow() {
+        for lang in [Lang::En, Lang::Vi] {
+            let mut a = connected(lang);
+            a.warning = Some("a rule was not applied".into());
+            a.set_notice(Notice::Info("done".into()));
+            a.awaiting_state = Some(Instant::now());
+            assert_top_bar_stays_small(&mut harness(MIN, a), lang, "notices");
+
+            let (a, dir) = locked(lang, &format!("top-{lang:?}"));
+            assert_top_bar_stays_small(&mut harness(MIN, a), lang, "locked");
+
+            std::fs::write(dir.file(), b"junk").unwrap();
+            let mut a = connected(lang);
+            a.lock = Lock::open_for_test(dir.file());
+            a.link = Link::Down("service is not running".into());
+            assert_top_bar_stays_small(&mut harness(MIN, a), lang, "broken");
+        }
+    }
+
+    #[test]
+    fn the_lock_screens_fit_in_both_languages_and_sizes() {
+        for lang in [Lang::En, Lang::Vi] {
+            for (n, size) in [("big", BIG), ("min", MIN)] {
+                let (mut a, dir) = locked(lang, &format!("fit-{lang:?}-{n}"));
+                a.unlock_error = Some(LockError::Wrong);
+                a.tab = Tab::Log;
+                a.tray_wanted = true;
+                check(&format!("locked_{lang:?}_{n}"), a, size);
+
+                let mut a = connected(lang);
+                std::fs::write(dir.file(), b"junk").unwrap();
+                a.lock = Lock::open_for_test(dir.file());
+                a.link = Link::Down("service is not running".into());
+                check(&format!("lock_broken_{lang:?}_{n}"), a, size);
+
+                // The unlocked window with a password: the top bar button and the full dialog.
+                std::fs::remove_file(dir.file()).unwrap();
+                let mut l = Lock::open_for_test(dir.file());
+                l.set("", "abcd", "abcd", Instant::now()).expect("set");
+                let mut a = connected(lang);
+                a.tab = Tab::Log;
+                a.lock = l;
+                a.lock_form = Some(lock::Form {
+                    current: String::new(),
+                    new: String::new(),
+                    repeat: String::new(),
+                    error: Some(LockError::Failed("Access is denied. (os error 5)".into())),
+                });
+                let mut h = harness(size, a);
+                h.run_steps(3);
+                for k in [
+                    Key::LockChange,
+                    Key::LockRemove,
+                    Key::Close,
+                    Key::LockNow,
+                    Key::LockSettings,
+                ] {
+                    let r = h.get_by_label(tr(lang, k)).rect();
+                    assert!(
+                        r.min.x >= 0.0 && r.min.y >= 0.0 && r.max.x <= size.x && r.max.y <= size.y,
+                        "{k:?} {r:?}"
+                    );
+                }
+                if let Ok(out) = std::env::var("NETGATE_UI_SNAPSHOTS") {
+                    let img = h.render().expect("render");
+                    std::fs::create_dir_all(&out).expect("snapshot dir");
+                    let name = format!("lock_dialog_{lang:?}_{n}.png");
+                    img.save(std::path::Path::new(&out).join(name))
+                        .expect("save png");
+                }
+            }
         }
     }
 
