@@ -434,3 +434,12 @@ Proposal 6.
 - Domain lists are not supported (WFP filters addresses).
 - Not verified: real WFP filters without an application condition, and a download from a real HTTPS server.
 Reverse: revert the PR; remove rules with `"kind": "any"` from the config first.
+
+## D42 - Round 7, step 5a: statistics and log file
+
+Proposals 7 (log file) and 8.
+- The controller looks at new WFP events before anything changes filters and attributes each drop by run-time filter id: block-all of allow-list mode (`no_rule`), a netgate rule, or other. An event whose filter is already gone counts as other.
+- Statistics are in memory only, per program path, at most 300 (the one seen longest ago makes room), with counts of what was missed or dropped. No byte counts: that needs ETW or TCP statistics, not WFP events.
+- The log file is off by default (it records destinations of drops, and of allows where audited). `logs\` under the private data folder; JSON lines; repeats within a write are counted; at most 4000 waiting lines; 5 MiB per file, 4 older files. Only the timer thread writes, outside the controller lock; lines that cannot be written are dropped. Switching it on or off is itself logged. Anyone's program can flood it, so it is not an audit record.
+- Not verified: that the filter id of a real drop event matches the id returned when the filter was added (the documented behaviour).
+Reverse: revert the PR; remove `log_to_file` from the config and delete the `logs` folder.

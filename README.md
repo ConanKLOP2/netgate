@@ -14,7 +14,7 @@ bằng Windows Filtering Platform (WFP).
 - Chặn **một file exe** theo chiều ra, vào hoặc cả hai (IPv4 và IPv6), vĩnh viễn hoặc tạm thời (N phút).
 - Mọi filter thuộc provider và sublayer riêng của netgate, nên gỡ bỏ không đụng đến luật của Windows Firewall hay phần mềm khác.
 - Nút **panic** xóa toàn bộ filter của netgate. Filter nằm trong phiên WFP *dynamic*: dừng service hoặc khởi động lại máy là filter biến mất.
-- CLI `netgate` (`status`, `list`, `add`, `remove`, `pin`, `apps`, `group`, `blocklist`, `mode`, `confirm`, `panic`, `events`, `export`, `import`) và giao diện egui (xem mục **Giao diện**).
+- CLI `netgate` (`status`, `list`, `add`, `remove`, `pin`, `apps`, `group`, `blocklist`, `stats`, `log`, `mode`, `confirm`, `panic`, `events`, `export`, `import`) và giao diện egui (xem mục **Giao diện**).
 - Giao tiếp giữa CLI/giao diện và service qua named pipe cục bộ, chỉ SYSTEM và Administrators truy cập được. Không mở cổng TCP nào.
 
 ## Chưa làm / giới hạn thật
@@ -132,6 +132,20 @@ netgate apps off
 - Luật cho phép chỉ có tác dụng ở chế độ allow-list, nên có thể duyệt trước rồi mới bật chế độ đó.
 - Lưu ở `%ProgramData%\netgate\apps.json` (chỉ SYSTEM và Administrators): đường dẫn chương trình, thời điểm và số lần; không lưu địa chỉ đích. Tối đa 500 chương trình (32 mỗi thư mục) và 256 mục bỏ qua. Người dùng thường vẫn có thể làm đầy danh sách bằng cách chạy nhiều chương trình từ nhiều thư mục.
 - Chưa chạy với service thật. Chi tiết: D39 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## Thống kê và file nhật ký
+
+```powershell
+netgate stats          # số kết nối bị chặn theo từng chương trình
+netgate stats clear
+netgate log on         # ghi sự kiện kết nối và các thay đổi ra file (mặc định tắt)
+netgate log status
+netgate log off
+```
+
+- Thống kê đếm theo sự kiện WFP, giữ trong bộ nhớ của service (mất khi khởi động lại), tối đa 300 chương trình. Cột "bởi netgate" tách các lần chặn do filter của netgate khỏi Windows Firewall hay phần mềm khác. Kết nối được phép chỉ đếm được khi Windows bật audit; **không đo dung lượng**.
+- File nhật ký: `%ProgramData%\netgate\logs\netgate.log` (chỉ SYSTEM và Administrators đọc được), mỗi dòng một JSON, tối đa 5 MiB mỗi file và 4 file cũ. File chứa **địa chỉ đích** của các kết nối bị chặn (và cả kết nối được phép nếu Windows bật audit). Chương trình bất kỳ tạo ra nhiều kết nối bị chặn có thể đẩy dòng cũ ra ngoài, nên đây không phải bằng chứng kiểm toán.
+- Mới kiểm bằng test; **chưa chạy với WFP thật**. Chi tiết: D42 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Chế độ allow-list (chặn mặc định)
 

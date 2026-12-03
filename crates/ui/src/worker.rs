@@ -1,6 +1,6 @@
 //! Background thread that owns all pipe calls so the UI thread never blocks on them.
 
-use crate::model::ServiceApps;
+use crate::model::{ServiceApps, ServiceStats};
 use netgate_core::client::call;
 use netgate_core::proto::{Request, Response};
 use netgate_core::{LoggedEvent, Mode, PinProblem, Rule};
@@ -81,6 +81,10 @@ pub enum Cmd {
     AppsIgnore(String),
     AppsUnignore(String),
     AppsClear,
+    /// Start counting connections per program again.
+    StatsClear,
+    /// Turn the service's log file on or off.
+    LogFile(bool),
 }
 
 /// What the worker reports back.
@@ -99,10 +103,14 @@ pub enum Msg {
         disabled_groups: Vec<String>,
         /// See `Response::State`.
         switched_off: Vec<u64>,
+        /// See `Response::State`.
+        log_file: bool,
     },
     Events(Vec<LoggedEvent>),
     /// The service's list of programs without a rule; never sent for a service that has none.
     Apps(ServiceApps),
+    /// Connections per program; asked for only while shown, never sent for a service without them.
+    Stats(ServiceStats),
     /// The service restarted or we reconnected: sequence numbers start over, drop the old log.
     LogReset,
     /// Result of a user command; `Err` is the service (or pipe) message to show.
@@ -123,15 +131,30 @@ pub fn detached() -> (Worker, Sender<Msg>, Receiver<Cmd>) {
 }
 
 /// Starts the worker. `wake` is called after each message so the UI repaints.
-/// `idle` is set by the UI while its window is minimised.
-pub fn spawn(wake: impl Fn() + Send + 'static, idle: Arc<AtomicBool>) -> Worker {
+/// `idle` is set by the UI while its window is minimised, `stats` while its statistics are open.
+pub fn spawn(
+    wake: impl Fn() + Send + 'static,
+    idle: Arc<AtomicBool>,
+    stats: Arc<AtomicBool>,
+) -> Worker {
     let (tx, cmd_rx) = channel::<Cmd>();
     let (msg_tx, rx) = channel::<Msg>();
-    std::thread::spawn(move || run(cmd_rx, msg_tx, wake, &idle));
+    std::thread::spawn(move || run(cmd_rx, msg_tx, wake, &idle, &stats));
     Worker { tx, rx }
 }
 
-fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool) {
+/// Statistics are only asked for while somebody can see them.
+fn stats_wanted(shown: bool, idle: bool) -> bool {
+    shown && !idle
+}
+
+fn run(
+    cmds: Receiver<Cmd>,
+    out: Sender<Msg>,
+    wake: impl Fn(),
+    idle: &AtomicBool,
+    stats: &AtomicBool,
+) {
     let send = |m: Msg| {
         let ok = out.send(m).is_ok();
         wake();
@@ -142,11 +165,19 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool
     let mut connected = false;
     let mut next_events = Instant::now();
     let mut next_list = Instant::now();
+    let mut had_stats = false;
     loop {
-        let pace = polls(idle.load(Ordering::Relaxed));
+        let minimised = idle.load(Ordering::Relaxed);
+        let pace = polls(minimised);
         let now = Instant::now();
         next_list = clamp_next(next_list, now, pace.list);
         next_events = clamp_next(next_events, now, pace.events);
+        let want_stats = stats_wanted(stats.load(Ordering::Relaxed), minimised);
+        // Just opened: do not leave the page empty until the next poll is due.
+        if want_stats && !had_stats {
+            next_list = now;
+        }
+        had_stats = want_stats;
         // Wake at least once a second to notice that the window came back.
         let wait = next_events
             .min(next_list)
@@ -182,6 +213,7 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool
                     pin_problems,
                     disabled_groups,
                     switched_off,
+                    log_file,
                 }) => {
                     // A new connection or a restarted service (new instance id): sequence
                     // numbers start over, so the old log and cursor are dropped.
@@ -203,6 +235,13 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool
                             return;
                         }
                     }
+                    if want_stats {
+                        if let Some(m) = stats_message(call(&Request::Stats)) {
+                            if !send(m) {
+                                return;
+                            }
+                        }
+                    }
                     if !send(Msg::State {
                         mode,
                         rules,
@@ -211,6 +250,7 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool
                         pin_problems,
                         disabled_groups,
                         switched_off,
+                        log_file,
                     }) {
                         return;
                     }
@@ -285,6 +325,8 @@ fn request(cmd: Cmd) -> Request {
         Cmd::AppsIgnore(path) => Request::AppsIgnore { path },
         Cmd::AppsUnignore(path) => Request::AppsUnignore { path },
         Cmd::AppsClear => Request::AppsClear,
+        Cmd::StatsClear => Request::StatsClear,
+        Cmd::LogFile(on) => Request::LogFile { on },
     }
 }
 
@@ -303,6 +345,25 @@ fn apps_message(reply: Result<Response, String>) -> Option<Msg> {
             tracking,
             apps,
             ignored,
+            evicted,
+        })),
+        _ => None,
+    }
+}
+
+/// What to tell the UI about a reply to `Request::Stats`; everything else is ignored for the
+/// same reasons as in [`apps_message`].
+fn stats_message(reply: Result<Response, String>) -> Option<Msg> {
+    match reply {
+        Ok(Response::Stats {
+            since,
+            apps,
+            missed,
+            evicted,
+        }) => Some(Msg::Stats(ServiceStats {
+            since,
+            apps,
+            missed,
             evicted,
         })),
         _ => None,
@@ -381,6 +442,29 @@ mod tests {
         assert!(
             matches!(m, Some(Msg::Apps(a)) if a.tracking && a.evicted == 3 && a.ignored.len() == 1)
         );
+    }
+
+    #[test]
+    fn statistics_are_asked_for_only_while_seen_and_an_older_service_is_ignored() {
+        assert!(stats_wanted(true, false));
+        assert!(!stats_wanted(true, true) && !stats_wanted(false, false));
+        assert!(stats_message(Ok(Response::Error {
+            message: "bad request: unknown variant `stats`".into()
+        }))
+        .is_none());
+        assert!(stats_message(Err("service closed the connection".into())).is_none());
+        let m = stats_message(Ok(Response::Stats {
+            since: 5,
+            apps: Vec::new(),
+            missed: 1,
+            evicted: 2,
+        }));
+        assert!(matches!(m, Some(Msg::Stats(s)) if (s.since, s.missed, s.evicted) == (5, 1, 2)));
+        assert!(matches!(request(Cmd::StatsClear), Request::StatsClear));
+        assert!(matches!(
+            request(Cmd::LogFile(true)),
+            Request::LogFile { on: true }
+        ));
     }
 
     #[test]

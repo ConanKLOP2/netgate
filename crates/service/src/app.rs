@@ -1,7 +1,7 @@
 use netgate_core::proto::{
     read_line_max, Controller, Enforcer, Request, Response, MAX_REPLY, MAX_REQUEST, PIPE_NAME,
 };
-use netgate_core::{AppBook, Config, ConfigError, Direction, EventLog, Rule};
+use netgate_core::{journal, AppBook, Cause, Config, ConfigError, Direction, EventLog, Rule};
 use netgate_wfp::events::Subscription;
 use netgate_wfp::{conns, pinfile};
 use netgate_wfp::{Dir, Engine, Target};
@@ -224,6 +224,16 @@ impl Enforcer for WfpEnforcer {
         Ok(())
     }
 
+    fn origin(&self, filter_id: u64) -> Cause {
+        if self.block_all_ids.contains(&filter_id) {
+            return Cause::NoRule;
+        }
+        self.ids
+            .iter()
+            .find(|(_, ids)| ids.contains(&filter_id))
+            .map_or(Cause::Other, |(&id, _)| Cause::Rule { id })
+    }
+
     fn check(&mut self, rule: &Rule) -> Result<(), String> {
         let (target, _) = app_args(rule)?;
         netgate_wfp::check_target(&target).map_err(|e| e.to_string())
@@ -432,39 +442,89 @@ fn spawn_app_sampler(ctl: Arc<Mutex<Controller<WfpEnforcer>>>) {
 }
 
 /// One round of the timer: expiry and revert, then whatever has to go to disk. Only this thread
-/// writes the program list; its text is taken under the lock and written without it.
+/// writes the program list and the log file; their text is taken under the lock and written
+/// without it.
 fn spawn_timer(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, cfg_path: PathBuf, apps_path: PathBuf) {
+    let log_dir = cfg_path.with_file_name("logs");
     std::thread::spawn(move || {
-        let mut failing = false;
+        let mut apps_failing = false;
+        let mut log = LogFile::new(log_dir);
         loop {
             std::thread::sleep(Duration::from_secs(1));
-            let apps = {
+            let (apps, lines) = {
                 // A poisoned lock still holds a usable controller: keep reverting and expiring.
                 let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
                 c.set_wall_clock(wall_clock());
                 if c.tick(now()) {
                     let _ = c.config_to_save().save(&cfg_path);
                 }
-                c.apps.take_save(now())
+                (c.apps.take_save(now()), c.journal.take(wall_clock()))
             };
+            if let Some(text) = lines {
+                log.write(&text);
+            }
             let Some(text) = apps else {
                 continue;
             };
             match AppBook::write(&apps_path, &text) {
-                Ok(()) => failing = false,
+                Ok(()) => apps_failing = false,
                 Err(e) => {
                     ctl.lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .apps
                         .save_failed();
-                    if !failing {
+                    if !apps_failing {
                         eprintln!("warning: could not save {}: {e}", apps_path.display());
                     }
-                    failing = true;
+                    apps_failing = true;
                 }
             }
         }
     });
+}
+
+/// The log folder, made private (SYSTEM and Administrators) before the first line goes in.
+struct LogFile {
+    dir: PathBuf,
+    ready: bool,
+    failing: bool,
+}
+
+impl LogFile {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            ready: false,
+            failing: false,
+        }
+    }
+
+    /// Lines that cannot be written are dropped: the log never holds the service up.
+    fn write(&mut self, text: &str) {
+        let done = if self.ready {
+            Ok(())
+        } else {
+            crate::secure_dir::ensure_private_dir(&self.dir)
+        }
+        .and_then(|()| {
+            self.ready = true;
+            journal::append(&self.dir, text).map_err(|e| e.to_string())
+        });
+        match done {
+            Ok(()) => self.failing = false,
+            Err(e) => {
+                // The folder is checked and, if need be, made again next time.
+                self.ready = false;
+                if !self.failing {
+                    eprintln!(
+                        "warning: could not write the log in {}: {e}",
+                        self.dir.display()
+                    );
+                }
+                self.failing = true;
+            }
+        }
+    }
 }
 
 pub fn run() -> Result<(), String> {
@@ -503,6 +563,10 @@ pub fn run() -> Result<(), String> {
     ctl.apps = apps;
     ctl.instance = now();
     ctl.set_wall_clock(wall_clock());
+    ctl.stats.start(now());
+    if ctl.cfg.log_to_file {
+        ctl.journal.started(wall_clock());
+    }
     for w in ctl.startup(now()) {
         eprintln!("warning: {w}");
     }

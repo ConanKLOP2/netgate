@@ -14,6 +14,18 @@ pub enum EventKind {
     Allow,
 }
 
+/// Which filter dropped a connection, as far as the service can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum Cause {
+    /// The block-all filter of allow-list mode: no rule allows this connection.
+    NoRule,
+    /// A filter of this netgate rule.
+    Rule { id: u64 },
+    /// Not one of the filters netgate has now (Windows Firewall, another product).
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetEvent {
     /// Unix seconds.
@@ -33,6 +45,10 @@ pub struct LoggedEvent {
     /// Increasing sequence number, never reused.
     pub seq: u64,
     pub event: NetEvent,
+    /// For a drop, what the service found out about it; `None` for an allow and from an older
+    /// service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
 }
 
 #[derive(Debug, Default)]
@@ -50,6 +66,7 @@ impl EventLog {
         self.items.push_back(LoggedEvent {
             seq: self.next,
             event,
+            cause: None,
         });
     }
 
@@ -64,6 +81,16 @@ impl EventLog {
             return all.into_iter().skip(skip).cloned().collect();
         }
         newer.take(limit).cloned().collect()
+    }
+
+    pub(crate) fn set_cause(&mut self, seq: u64, cause: Cause) {
+        let Some(first) = self.items.front().map(|e| e.seq) else {
+            return;
+        };
+        let at = seq.checked_sub(first).and_then(|i| usize::try_from(i).ok());
+        if let Some(e) = at.and_then(|i| self.items.get_mut(i)) {
+            e.cause = Some(cause);
+        }
     }
 
     /// Sequence number of the newest event so far (0 before the first).

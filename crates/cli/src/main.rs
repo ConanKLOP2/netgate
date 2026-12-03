@@ -1,6 +1,8 @@
 //! `netgate` command line client. Talks to the elevated service over the local named pipe.
 //!
 //! netgate status | list | panic | events [after-seq]
+//! netgate stats [clear]        (connections counted per program; no bytes are measured)
+//! netgate log on | off | status (log file; off by default, records destinations of blocked connections)
 //! netgate add (--exe <path> | --service <name> | --package <family>) [--allow] [--out|--in|--both] [--minutes N]
 //!             [--proto tcp|udp|icmp] [--port N|A-B] [--addr A]... [--local-port N|A-B] [--local-addr A]...
 //!             [--group NAME] [--days mon-fri,sun] [--hours 08:00-17:00] [--utc-offset +07:00]
@@ -24,20 +26,27 @@ mod lists;
 
 use netgate_core::client::call;
 use netgate_core::discovery::SeenProgram;
+use netgate_core::journal::{FILE_NAME as LOG_FILE_NAME, MAX_FILE_BYTES, ROTATED};
 use netgate_core::proto::{Request, Response, MAX_REQUEST};
 use netgate_core::transfer::{export_rules, import_rules, is_blocklist_rule, MAX_BYTES};
 use netgate_core::{
-    is_deceptive, safe_path, valid_group, AddrSpec, AppId, Config, Direction, Mode, PinKind,
-    PinProblem, Protocol, Rule, RuleAction, RuleError, Schedule, ScheduleError, Scope, ALL_DAYS,
-    PIN_LEN,
+    is_deceptive, safe_path, valid_group, AddrSpec, AppId, AppStat, Cause, Config, Direction,
+    LoggedEvent, Mode, PinKind, PinProblem, Protocol, Rule, RuleAction, RuleError, Schedule,
+    ScheduleError, Scope, ALL_DAYS, PIN_LEN,
 };
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage:
   netgate status | list | panic | events [after-seq]
+  netgate stats                   (connections counted per program; no bytes are measured, and
+                                   allowed ones are counted only where Windows audits them)
+  netgate stats clear             (start counting again)
+  netgate log on | off | status   (log file, OFF by default; while on it records the destinations
+                                   of blocked connections, and changes)
   netgate add (--exe <path> | --service <name> | --package <family>) [--allow] [--out|--in|--both] [--minutes N]
               [--proto tcp|udp|icmp] [--port N|A-B] [--addr A]... [--local-port N|A-B] [--local-addr A]...
               (A = IP, CIDR block 10.0.0.0/8, or range 1.1.1.1-1.1.1.9; --addr and --local-addr may repeat)
@@ -328,9 +337,9 @@ fn rule_line(r: &Rule, mode: Mode, disabled: &[String], switched_off: &[u64]) ->
         ""
     };
     let app = match &r.app {
-        AppId::Exe(p) => format!("exe {p}"),
-        AppId::Package(n) => format!("package {n}"),
-        AppId::Service(n) => format!("service {n}"),
+        AppId::Exe(p) => format!("exe {}", safe_path(p)),
+        AppId::Package(n) => format!("package {}", safe_path(n)),
+        AppId::Service(n) => format!("service {}", safe_path(n)),
         AppId::Any => "any application".to_string(),
     };
     let expires = r
@@ -437,6 +446,113 @@ fn apps_text(
     out.join("\n")
 }
 
+/// What `events` says about who dropped a connection; empty when the service says nothing.
+fn cause_text(cause: Option<Cause>) -> String {
+    match cause {
+        None => String::new(),
+        Some(Cause::NoRule) => "no rule".to_string(),
+        Some(Cause::Rule { id }) => format!("rule {id}"),
+        Some(Cause::Other) => "not netgate".to_string(),
+    }
+}
+
+/// One line of `events` output. The cause comes before the path, so that a file name cannot pass
+/// for it.
+fn event_line(e: &LoggedEvent) -> String {
+    let x = &e.event;
+    let cause = cause_text(e.cause);
+    let cause = if cause.is_empty() {
+        cause
+    } else {
+        format!("({cause})  ")
+    };
+    format!(
+        "{:>6}  {:?}  {}  proto {}  -> {}:{}  {cause}{}",
+        e.seq,
+        x.kind,
+        x.time,
+        x.protocol,
+        x.remote.map_or("?".into(), |a| a.to_string()),
+        x.remote_port,
+        x.app.as_deref().map_or("?".into(), safe_path)
+    )
+}
+
+/// The last dropped connection of a program, as `stats` shows it.
+fn destination_text(remote: Option<IpAddr>, port: u16, protocol: u8) -> String {
+    let Some(ip) = remote else {
+        return "-".into();
+    };
+    let to = if port == 0 {
+        ip.to_string()
+    } else {
+        SocketAddr::new(ip, port).to_string()
+    };
+    match protocol {
+        1 | 58 => format!("{to} icmp"),
+        6 => format!("{to} tcp"),
+        17 => format!("{to} udp"),
+        n => format!("{to} proto {n}"),
+    }
+}
+
+/// One program in `stats` output.
+fn stat_line(s: &AppStat) -> String {
+    format!(
+        "{:>8}  {:>10}  {:>8}  {:<28}  {}",
+        s.blocked,
+        s.by_netgate,
+        s.allowed,
+        destination_text(s.last_remote, s.last_remote_port, s.last_protocol),
+        s.app
+            .as_deref()
+            .map_or("(no program named)".into(), safe_path)
+    )
+}
+
+/// The whole output of `netgate stats`. `now` is only used to say how long ago counting started.
+fn stats_text(since: u64, apps: &[AppStat], missed: u64, evicted: u64, now: u64) -> String {
+    let mut out = vec![format!(
+        "counting since unix {since} ({} minute(s) ago)",
+        now.saturating_sub(since) / 60
+    )];
+    if apps.is_empty() {
+        out.push("no connections counted".into());
+    } else {
+        out.push(format!(
+            "{:>8}  {:>10}  {:>8}  {:<28}  program",
+            "blocked", "by netgate", "allowed", "last blocked destination"
+        ));
+        out.extend(apps.iter().map(stat_line));
+    }
+    if missed > 0 {
+        out.push(format!(
+            "{missed} event(s) came faster than the service could count them"
+        ));
+    }
+    if evicted > 0 {
+        out.push(format!(
+            "{evicted} program(s) were dropped from the counts because there were too many"
+        ));
+    }
+    out.push("\"by netgate\" is the part of \"blocked\" that a netgate filter dropped.".into());
+    out.push(
+        "Allowed connections are counted only where Windows audits them; no bytes are measured."
+            .into(),
+    );
+    out.join("\n")
+}
+
+/// The whole output of `netgate log status`.
+fn log_status_text(on: bool) -> String {
+    format!(
+        "log file: {}\n{}: %ProgramData%\\netgate\\logs\\{LOG_FILE_NAME}  ({} MiB per file, {ROTATED} older files)\nWhile on, it records the destinations of blocked connections, and changes.",
+        if on { "on" } else { "off (the default)" },
+        if on { "written to" } else { "when on, written to" },
+        MAX_FILE_BYTES / (1024 * 1024),
+    )
+}
+
 fn parse(args: &[String]) -> Result<Request, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -453,6 +569,15 @@ fn parse(args: &[String]) -> Result<Request, String> {
             _ => usize::MAX,
         },
         Some("mode") if args.get(1).map(String::as_str) == Some("block_list") => 2,
+        Some("stats") => match args.get(1).map(String::as_str) {
+            None => 1,
+            Some("clear") => 2,
+            Some(_) => usize::MAX,
+        },
+        Some("log") => match args.get(1).map(String::as_str) {
+            Some("on" | "off" | "status") => 2,
+            _ => usize::MAX,
+        },
         Some("apps") => match args.get(1).map(String::as_str) {
             None => 1,
             Some("--ignored" | "on" | "off" | "clear") => 2,
@@ -494,6 +619,20 @@ fn parse(args: &[String]) -> Result<Request, String> {
             })
         }
         Some("confirm") => Ok(Request::ConfirmMode),
+        Some("stats") => match args.get(1).map(String::as_str) {
+            None => Ok(Request::Stats),
+            Some("clear") => Ok(Request::StatsClear),
+            Some(other) => Err(format!(
+                "unknown stats command {other}\n(use stats or stats clear)"
+            )),
+        },
+        Some("log") => match args.get(1).map(String::as_str) {
+            Some("on") => Ok(Request::LogFile { on: true }),
+            Some("off") => Ok(Request::LogFile { on: false }),
+            // The state comes with the rules (see `main`).
+            Some("status") => Ok(Request::List),
+            _ => Err("log needs on, off or status".into()),
+        },
         Some("group") => parse_group(args),
         // `blocklist update` is not one request and never comes here (see `main`).
         Some("blocklist") => lists::parse_command(args),
@@ -845,15 +984,21 @@ fn main() {
             pin_problems,
             disabled_groups,
             switched_off,
+            log_file,
             ..
         }) => {
-            // `list`, `group list` and `blocklist list` send the same request.
-            if args.first().map(String::as_str) == Some("group") {
+            // `list`, `group list`, `blocklist list` and `log status` send the same request.
+            if args.first().map(String::as_str) == Some("log") {
+                println!("{}", log_status_text(log_file));
+            } else if args.first().map(String::as_str) == Some("group") {
                 println!("{}", groups_text(&rules, &disabled_groups));
             } else if args.first().map(String::as_str) == Some("blocklist") {
                 println!("{}", lists::lists_text(&rules, &disabled_groups));
             } else {
                 println!("mode: {mode:?}");
+                if log_file {
+                    println!("log file: on (netgate log status)");
+                }
                 for r in rules {
                     println!("{}", rule_line(&r, mode, &disabled_groups, &switched_off));
                     if let Some(l) = pin_problem_line(r.id, &pin_problems) {
@@ -868,19 +1013,15 @@ fn main() {
         }
         Ok(Response::Events { events }) => {
             for e in events {
-                let x = e.event;
-                println!(
-                    "{:>6}  {:?}  {}  proto {}  -> {}:{}  {}",
-                    e.seq,
-                    x.kind,
-                    x.time,
-                    x.protocol,
-                    x.remote.map_or("?".into(), |a| a.to_string()),
-                    x.remote_port,
-                    x.app.as_deref().unwrap_or("?")
-                );
+                println!("{}", event_line(&e));
             }
         }
+        Ok(Response::Stats {
+            since,
+            apps,
+            missed,
+            evicted,
+        }) => println!("{}", stats_text(since, &apps, missed, evicted, now_secs())),
         Ok(Response::Apps {
             tracking,
             apps,
@@ -1556,6 +1697,134 @@ mod tests {
         assert_eq!(parse(&a(&["blocklist", "list"])), Ok(Request::List));
         assert!(parse(&a(&["blocklist"])).is_err());
         assert!(USAGE.contains("netgate blocklist update <name> <https-url | file>"));
+    }
+
+    #[test]
+    fn stats_and_log_commands() {
+        for (words, want) in [
+            (&["stats"][..], Request::Stats),
+            (&["stats", "clear"], Request::StatsClear),
+            (&["log", "on"], Request::LogFile { on: true }),
+            (&["log", "off"], Request::LogFile { on: false }),
+            (&["log", "status"], Request::List),
+        ] {
+            assert_eq!(parse(&a(words)), Ok(want), "{words:?}");
+        }
+        for extra in [
+            &["stats", "clear", "all"][..],
+            &["log", "on", "now"],
+            &["log", "off", "x"],
+            &["log", "status", "x"],
+        ] {
+            assert!(
+                matches!(parse(&a(extra)), Err(ref m) if m.starts_with("unexpected argument")),
+                "{extra:?}"
+            );
+        }
+        assert!(parse(&a(&["stats", "reset"]))
+            .unwrap_err()
+            .starts_with("unknown stats command"));
+        assert!(parse(&a(&["log"])).is_err());
+        assert!(parse(&a(&["log", "show"])).is_err());
+        assert!(USAGE.contains("netgate stats clear") && USAGE.contains("OFF by default"));
+    }
+
+    #[test]
+    fn stats_output() {
+        let stat = |app: Option<&str>, remote: Option<&str>| AppStat {
+            app: app.map(String::from),
+            blocked: 12,
+            by_netgate: 5,
+            allowed: 3,
+            first_seen: 1,
+            last_seen: 2,
+            last_remote: remote.map(|r| r.parse().unwrap()),
+            last_remote_port: 443,
+            last_protocol: 6,
+        };
+        let apps = [
+            stat(Some("C:\\a\u{202e}.exe"), Some("1.2.3.4")),
+            stat(None, None),
+        ];
+        let text = stats_text(100, &apps, 0, 0, 700);
+        assert!(
+            text.starts_with("counting since unix 100 (10 minute(s) ago)\n"),
+            "{text}"
+        );
+        let line = text.lines().find(|l| l.contains("1.2.3.4")).unwrap();
+        assert_eq!(
+            line.split_whitespace().collect::<Vec<_>>(),
+            ["12", "5", "3", "1.2.3.4:443", "tcp", r"C:\a\u{202e}.exe"]
+        );
+        assert!(!text.contains('\u{202e}'));
+        assert!(text.contains("(no program named)"), "{text}");
+        assert!(text.contains("Windows audits") && text.contains("no bytes"));
+        assert!(!text.contains("faster than") && !text.contains("were dropped from"));
+
+        let text = stats_text(100, &[], 7, 2, 50);
+        assert!(text.contains("(0 minute(s) ago)"), "{text}");
+        assert!(text.contains("no connections counted"));
+        assert!(text.contains("7 event(s) came faster"));
+        assert!(text.contains("2 program(s) were dropped from the counts"));
+    }
+
+    #[test]
+    fn destinations() {
+        let ip = |s: &str| Some(s.parse().unwrap());
+        assert_eq!(destination_text(None, 443, 6), "-");
+        assert_eq!(
+            destination_text(ip("2001:db8::1"), 53, 17),
+            "[2001:db8::1]:53 udp"
+        );
+        assert_eq!(destination_text(ip("1.2.3.4"), 0, 1), "1.2.3.4 icmp");
+        assert_eq!(destination_text(ip("1.2.3.4"), 0, 47), "1.2.3.4 proto 47");
+    }
+
+    #[test]
+    fn events_show_the_cause_of_a_drop() {
+        let mut e = LoggedEvent {
+            seq: 4,
+            event: netgate_core::NetEvent {
+                time: 7,
+                kind: netgate_core::EventKind::Drop,
+                app: Some("C:\\a\u{202e}.exe".into()),
+                protocol: 6,
+                remote: Some("1.2.3.4".parse().unwrap()),
+                remote_port: 443,
+                local_port: 50000,
+                filter_id: None,
+            },
+            cause: None,
+        };
+        assert_eq!(
+            event_line(&e),
+            r"     4  Drop  7  proto 6  -> 1.2.3.4:443  C:\a\u{202e}.exe"
+        );
+        for (cause, shown) in [
+            (Cause::NoRule, "(no rule)"),
+            (Cause::Rule { id: 3 }, "(rule 3)"),
+            (Cause::Other, "(not netgate)"),
+        ] {
+            e.cause = Some(cause);
+            let line = event_line(&e);
+            assert!(
+                line.contains(&format!("1.2.3.4:443  {shown}  C:")),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn log_status_output() {
+        let on = log_status_text(true);
+        assert!(on.starts_with("log file: on\n"), "{on}");
+        assert!(
+            on.contains(r"%ProgramData%\netgate\logs\netgate.log  (5 MiB per file, 4 older files)"),
+            "{on}"
+        );
+        let off = log_status_text(false);
+        assert!(off.starts_with("log file: off"), "{off}");
+        assert!(off.contains("when on, written to") && off.contains("blocked connections"));
     }
 
     #[test]

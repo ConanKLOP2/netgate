@@ -137,6 +137,26 @@ strings! {
     // Tabs
     TabRules => "Rules", "Luật";
     TabLog => "Log", "Nhật ký";
+    TabStats => "Statistics", "Thống kê";
+    // Statistics
+    StatsHeading => "Connections per program", "Kết nối theo chương trình";
+    StatsSince => "Counting since {0}", "Đếm từ {0}";
+    StatsClear => "Clear", "Xóa số đếm";
+    StatsClearHelp => "Start counting again from zero. Rules and the log stay.", "Đếm lại từ đầu. Luật và nhật ký được giữ nguyên.";
+    StatsEmpty => "Nothing counted yet.", "Chưa đếm được kết nối nào.";
+    StatsNone => "No statistics received yet. An older service does not provide them.", "Chưa nhận được thống kê. Dịch vụ phiên bản cũ không có phần này.";
+    StatsNote => "Allowed connections are counted only where Windows audits them. Traffic volume is not measured.", "Kết nối cho qua chỉ được đếm khi Windows có kiểm toán (audit) chúng. Không đo lưu lượng.";
+    StatsMissed => "{0} event(s) came too fast and were not counted.", "{0} sự kiện đến quá nhanh nên không được đếm.";
+    StatsEvicted => "Too many programs: {0} were dropped from the counts.", "Quá nhiều chương trình: {0} chương trình bị loại khỏi số đếm.";
+    StatsNoApp => "(no program)", "(không rõ chương trình)";
+    ColProgram => "Program", "Chương trình";
+    ColBlocked => "Blocked", "Chặn";
+    ColByNetgate => "netgate", "netgate";
+    ColByNetgateHelp => "Of the blocked connections, those dropped by netgate", "Trong số bị chặn, số do netgate chặn";
+    ColAllowed => "Allowed", "Cho qua";
+    ColLastRemote => "Last destination", "Đích gần nhất";
+    ColLastSeen => "Last seen", "Lần cuối";
+    DaysAgo => "{0} d ago", "{0} ngày trước";
     // Rules table
     RulesHeading => "Active rules", "Luật đang áp dụng";
     NoRules => "No rules yet.", "Chưa có luật nào.";
@@ -288,7 +308,15 @@ strings! {
     LogFillForm => "Use in the add-rule form", "Dùng trong form thêm luật";
     LogCopyPath => "Copy path", "Sao chép đường dẫn";
     LogHasRule => "has a rule", "đã có luật";
-    LogRowHint => "Right-click the app for more actions", "Bấm chuột phải vào ứng dụng để xem thêm";
+    LogRowHint => "Right-click the app for more actions; hover \"Dropped\" for the cause", "Chuột phải vào ứng dụng để xem thêm; rê vào \"Chặn\" để xem lý do";
+    CauseNoRule => "no rule allows it", "không có luật nào cho phép";
+    CauseRule => "rule {0}", "luật {0}";
+    CauseOther => "not netgate", "không phải netgate";
+    LogFileCheck => "Write blocked connections to the log file", "Ghi kết nối bị chặn vào tệp nhật ký";
+    LogFileHelp => "The service writes blocked connections and changes to %ProgramData%\\netgate\\logs\\netgate.log, rotated at 5 MiB, 5 files in all. Off by default.", "Dịch vụ ghi kết nối bị chặn và các thay đổi vào %ProgramData%\\netgate\\logs\\netgate.log, xoay vòng mỗi 5 MiB, tổng cộng 5 tệp. Mặc định tắt.";
+    MsgStatsCleared => "Statistics cleared", "Đã xóa số đếm thống kê";
+    MsgLogFileOn => "Writing the log file is on", "Đã bật ghi tệp nhật ký";
+    MsgLogFileOff => "Writing the log file is off", "Đã tắt ghi tệp nhật ký";
     BlockShort => "Block", "Chặn";
     NewAppCounts => "(dropped {0}, allowed {1})", "(chặn {0}, cho qua {1})";
     // Programs without a rule, as kept by the service
@@ -536,6 +564,9 @@ pub fn localize_service(lang: Lang, raw: &str) -> Option<String> {
         ("ignored", Key::MsgIgnored),
         ("no longer ignored", Key::MsgUnignored),
         ("list of programs cleared", Key::MsgAppsCleared),
+        ("statistics cleared", Key::MsgStatsCleared),
+        ("log file on", Key::MsgLogFileOn),
+        ("log file off", Key::MsgLogFileOff),
         ("this program is not in the list", Key::ErrNotListed),
         ("this program is not ignored", Key::ErrNotIgnored),
     ];
@@ -814,6 +845,22 @@ mod tests {
         for raw in [book.ignore(r"C:\a.exe"), book.unignore(r"C:\a.exe")] {
             let raw = raw.expect_err("nothing is listed");
             assert!(localize_service(Lang::Vi, &raw).is_some(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn statistics_and_log_file_messages_of_the_real_controller_are_translated() {
+        use netgate_core::proto::{Controller, Request, Response};
+        let mut c = Controller::new(netgate_core::config::Config::default(), Fake::default());
+        for req in [
+            Request::StatsClear,
+            Request::LogFile { on: true },
+            Request::LogFile { on: false },
+        ] {
+            let Response::Ok { message } = c.handle(req, 0).0 else {
+                panic!("refused")
+            };
+            assert!(localize_service(Lang::Vi, &message).is_some(), "{message}");
         }
     }
 

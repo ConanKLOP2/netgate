@@ -3,10 +3,12 @@
 
 use crate::config::{address_count, Config, Mode, MAX_PINNED, MAX_TOTAL_ADDRS};
 use crate::discovery::{AppBook, SeenProgram};
-use crate::events::{EventLog, LoggedEvent};
+use crate::events::{Cause, EventLog, LoggedEvent};
 use crate::gate::{managed, Filters, Installed};
+use crate::journal::{self, Journal};
 use crate::pin::{PinProblem, Pins};
 use crate::rule::{AppId, Rule, RuleAction};
+use crate::stats::{AppStat, Stats};
 use crate::transfer::{rule_key, MAX_RULES as MAX_IMPORT_RULES};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -65,6 +67,13 @@ pub enum Request {
     /// Connection events with `seq` greater than `after` (poll with the last seq you saw).
     Events {
         after: u64,
+    },
+    /// Counts of connections per program since the service started or they were cleared.
+    Stats,
+    StatsClear,
+    /// Write blocked connections and changes to the service's log file, or stop. Off by default.
+    LogFile {
+        on: bool,
     },
     /// Programs without a rule that were noticed (see `discovery`).
     Apps,
@@ -127,6 +136,18 @@ pub enum Response {
         /// Rules without effect right now because of their schedule or group.
         #[serde(default)]
         switched_off: Vec<u64>,
+        /// The log file is being written (see `Request::LogFile`).
+        #[serde(default)]
+        log_file: bool,
+    },
+    Stats {
+        /// When counting started (unix seconds).
+        since: u64,
+        apps: Vec<AppStat>,
+        /// Events that came faster than the service could count them.
+        missed: u64,
+        /// Programs dropped from the counts because there were too many.
+        evicted: u64,
     },
     Events {
         events: Vec<LoggedEvent>,
@@ -211,6 +232,10 @@ pub trait Enforcer {
     /// Whether the rule's application can be resolved, without adding a filter: for a rule that
     /// is stored while it is switched off.
     fn check(&mut self, rule: &Rule) -> Result<(), String>;
+    /// Which of our filters has this run-time id, if any.
+    fn origin(&self, _filter_id: u64) -> Cause {
+        Cause::Other
+    }
 }
 
 pub struct Controller<E: Enforcer> {
@@ -240,6 +265,12 @@ pub struct Controller<E: Enforcer> {
     pub apps: AppBook,
     /// Sequence number of the last event moved into `apps`.
     pub(crate) events_read: u64,
+    /// Connections per program, in memory only.
+    pub stats: Stats,
+    /// Lines waiting for the log file. The service writes them.
+    pub journal: Journal,
+    /// Sequence number of the last event counted into `stats` and `journal`.
+    pub(crate) observed: u64,
 }
 
 fn too_many_addresses() -> String {
@@ -270,6 +301,9 @@ impl<E: Enforcer> Controller<E> {
             wall: None,
             apps: AppBook::default(),
             events_read: 0,
+            stats: Stats::default(),
+            journal: Journal::default(),
+            observed: 0,
         }
     }
 
@@ -408,6 +442,8 @@ impl<E: Enforcer> Controller<E> {
     /// [`Self::tick`] without installing anything: what `panic` runs, so that it never waits
     /// for a rule whose path does not answer.
     fn expire(&mut self, now: u64) -> bool {
+        // Before any filter changes: a drop is attributed to the filters that were in force.
+        self.observe_events(now);
         self.collect_events(now);
         let mut mode_changed = false;
         if self.pending_until.is_some_and(|d| now >= d) {
@@ -894,6 +930,9 @@ impl<E: Enforcer> Controller<E> {
 
     /// Returns the response and whether the config must be saved (use [`Self::config_to_save`]).
     pub fn handle(&mut self, req: Request, now: u64) -> (Response, bool) {
+        // Described before the request is consumed; written after it, with its outcome.
+        let described = journal::describe(&req);
+        let logged_before = self.cfg.log_to_file;
         let mut changed = if req == Request::Panic {
             self.expire(now)
         } else {
@@ -910,6 +949,7 @@ impl<E: Enforcer> Controller<E> {
                 pin_problems: self.pins.problems(&self.cfg.rules, &self.filters),
                 disabled_groups: self.cfg.disabled_groups.clone(),
                 switched_off: self.switched_off(now),
+                log_file: self.cfg.log_to_file,
             },
             // A rule that is already over would be reported as added and vanish at the next tick.
             Request::Add { rule } | Request::AddPinned { rule } if rule.is_expired(now) => {
@@ -1009,8 +1049,22 @@ impl<E: Enforcer> Controller<E> {
                     .events
                     .lock()
                     .map(|l| l.since(after, 500))
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .into_iter()
+                    // One that arrived this instant has not been looked at yet: next time.
+                    .filter(|e| e.seq <= self.observed)
+                    .collect(),
             },
+            Request::Stats => self.stats.reply(),
+            Request::StatsClear => {
+                self.stats.clear(now);
+                Response::ok("statistics cleared")
+            }
+            Request::LogFile { on } => {
+                changed |= self.cfg.log_to_file != on;
+                self.cfg.log_to_file = on;
+                Response::ok(if on { "log file on" } else { "log file off" })
+            }
             Request::GroupSet { name, enabled } => {
                 let (r, c) = self.group_set(&name, enabled, now);
                 changed |= c;
@@ -1046,6 +1100,12 @@ impl<E: Enforcer> Controller<E> {
                 r
             }
         };
+        // Switching the log off is its last line.
+        if let Some(what) = described {
+            if logged_before || self.cfg.log_to_file {
+                self.journal.change(now, what, &resp);
+            }
+        }
         (resp, changed)
     }
 }
@@ -1072,6 +1132,8 @@ pub(crate) mod tests {
         pub(crate) partial_unblock: bool,
         pub(crate) fail_check: bool,
         pub(crate) block_calls: u32,
+        /// What `origin` answers per run-time filter id.
+        pub(crate) origins: HashMap<u64, Cause>,
         /// True while block-all and the fixed permits are installed.
         in_allow: bool,
         enter_calls: u32,
@@ -1132,6 +1194,9 @@ pub(crate) mod tests {
                 self.live.remove(&id);
             }
             Ok(())
+        }
+        fn origin(&self, id: u64) -> Cause {
+            self.origins.get(&id).copied().unwrap_or(Cause::Other)
         }
         fn check(&mut self, _: &Rule) -> Result<(), String> {
             if self.fail_check {
