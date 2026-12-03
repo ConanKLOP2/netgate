@@ -1,36 +1,19 @@
-//! Reading a pinned program: its SHA-256 (Windows CNG) and a cheap fingerprint that tells the
-//! periodic check whether the content has to be read again. Needs no privileges.
+//! Reading a pinned program: its SHA-256 (Windows CNG), with a limit on how long it may take.
+//! Needs no privileges.
 
 use crate::{resolve_exe, WfpError};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
-use std::os::windows::io::AsRawHandle;
-use windows::Win32::Foundation::HANDLE;
+use std::sync::Mutex;
+use std::time::Duration;
 use windows::Win32::Security::Cryptography::{
     BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData, BCRYPT_HASH_HANDLE,
     BCRYPT_SHA256_ALG_HANDLE,
 };
-use windows::Win32::Storage::FileSystem::{
-    FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
-};
 
-/// Largest program that can be pinned: the service reads all of it, sometimes while other
-/// requests wait.
+/// Largest program that can be pinned: the service reads all of it again and again.
 pub const MAX_PIN_BYTES: u64 = 512 * 1024 * 1024;
-
-/// What changes when a file is written, replaced or has its times set back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Fingerprint {
-    volume: u32,
-    index: u64,
-    size: u64,
-    created: u64,
-    written: u64,
-    /// NTFS change time: moves on every write and metadata change, also when the write time was
-    /// restored afterwards. (A determined administrator can set it too; one needs no pin bypass.)
-    changed: i64,
-}
 
 fn fail(path: &str, e: impl std::fmt::Display) -> WfpError {
     WfpError::Path(format!("{path}: {e}"))
@@ -51,45 +34,53 @@ fn open(path: &str) -> Result<File, WfpError> {
     Ok(f)
 }
 
-pub fn fingerprint(path: &str) -> Result<Fingerprint, WfpError> {
-    let f = open(path)?;
-    let handle = HANDLE(f.as_raw_handle());
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `handle` is the open file `f`; `info` is a writable struct of the expected type.
-    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(|e| fail(path, e))?;
-    let mut basic = FILE_BASIC_INFO::default();
-    // SAFETY: `handle` is valid; the buffer is a FILE_BASIC_INFO and its exact size is passed.
-    unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FileBasicInfo,
-            std::ptr::from_mut(&mut basic).cast(),
-            size_of::<FILE_BASIC_INFO>() as u32,
-        )
-    }
-    .map_err(|e| fail(path, e))?;
-    let join = |hi: u32, lo: u32| (u64::from(hi) << 32) | u64::from(lo);
-    Ok(Fingerprint {
-        volume: info.dwVolumeSerialNumber,
-        index: join(info.nFileIndexHigh, info.nFileIndexLow),
-        size: join(info.nFileSizeHigh, info.nFileSizeLow),
-        created: join(
-            info.ftCreationTime.dwHighDateTime,
-            info.ftCreationTime.dwLowDateTime,
-        ),
-        written: join(
-            info.ftLastWriteTime.dwHighDateTime,
-            info.ftLastWriteTime.dwLowDateTime,
-        ),
-        changed: basic.ChangeTime,
-    })
-}
-
 /// SHA-256 of the program's content, as 64 lower-case hex digits.
 pub fn digest(path: &str) -> Result<String, WfpError> {
     let f = open(path)?;
     // One byte past the limit tells a file that grew while it was read.
     sha256_hex(f.take(MAX_PIN_BYTES + 1), MAX_PIN_BYTES).map_err(|e| fail(path, e))
+}
+
+/// Paths with a read that has not come back.
+static BUSY: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn busy<T>(f: impl FnOnce(&mut HashSet<String>) -> T) -> T {
+    f(BUSY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashSet::new))
+}
+
+/// [`digest`] on a thread of its own, given up after `limit`: opening or reading a file can be
+/// held back for as long as someone likes (any owner of a file can take an oplock on it). A read
+/// that has not come back blocks no second one of the same path, so at most one thread per path
+/// waits.
+pub fn digest_within(path: &str, limit: Duration) -> Result<String, WfpError> {
+    let owned = path.to_string();
+    run_within(path, limit, move || digest(&owned))
+}
+
+fn run_within(
+    path: &str,
+    limit: Duration,
+    work: impl FnOnce() -> Result<String, WfpError> + Send + 'static,
+) -> Result<String, WfpError> {
+    if !busy(|b| b.insert(path.to_string())) {
+        return Err(fail(path, "an earlier read of this file has not finished"));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owned = path.to_string();
+    let spawned = std::thread::Builder::new().spawn(move || {
+        let result = work();
+        busy(|b| b.remove(&owned));
+        let _ = tx.send(result);
+    });
+    if let Err(e) = spawned {
+        busy(|b| b.remove(path));
+        return Err(fail(path, e));
+    }
+    rx.recv_timeout(limit)
+        .unwrap_or_else(|_| Err(fail(path, format!("not read within {} s", limit.as_secs()))))
 }
 
 struct Hash(BCRYPT_HASH_HANDLE);
@@ -173,21 +164,37 @@ mod tests {
     }
 
     #[test]
-    fn a_rewrite_changes_digest_and_fingerprint() {
+    fn a_rewrite_changes_the_digest() {
         let (_dir, path) = temp_exe("p.exe");
         std::fs::write(&path, b"abc").unwrap();
-        let (d1, f1) = (digest(&path).unwrap(), fingerprint(&path).unwrap());
+        let d1 = digest_within(&path, Duration::from_secs(30)).unwrap();
         assert_eq!(d1.len(), PIN_LEN);
-        assert_eq!(fingerprint(&path).unwrap(), f1);
-        // Same size, write time put back: the change time still tells.
-        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
         std::fs::write(&path, b"abd").unwrap();
-        let f = File::options().write(true).open(&path).unwrap();
-        f.set_modified(written).unwrap();
-        drop(f);
         assert_ne!(digest(&path).unwrap(), d1);
-        assert_ne!(fingerprint(&path).unwrap(), f1);
+    }
+
+    #[test]
+    fn a_read_that_does_not_come_back_is_given_up_and_not_started_twice() {
+        let path = r"C:\held\back.exe";
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let first = run_within(path, Duration::from_millis(50), move || {
+            let _ = held.recv();
+            Ok("late".into())
+        });
+        assert!(first.unwrap_err().to_string().contains("not read within"));
+        let second = run_within(path, Duration::from_secs(5), || Ok("x".into()));
+        assert!(second.unwrap_err().to_string().contains("has not finished"));
+        release.send(()).unwrap();
+        // Once it came back the path can be read again.
+        let mut again = Err(fail(path, "never ran"));
+        for _ in 0..200 {
+            again = run_within(path, Duration::from_secs(5), || Ok("x".into()));
+            if again.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(again.unwrap(), "x");
     }
 
     #[test]
@@ -195,7 +202,7 @@ mod tests {
         let (_dir, path) = temp_exe("none.exe");
         assert!(digest(&path).is_err());
         std::fs::create_dir(&path).unwrap();
-        assert!(digest(&path).is_err() && fingerprint(&path).is_err());
+        assert!(digest(&path).is_err());
         assert!(digest(r"\\server\share\a.exe").is_err());
         assert!(digest(r"C:\Windows\win.ini").is_err());
     }

@@ -70,7 +70,9 @@ netgate pin 3 <sha256>                                # chỉ nhận nếu file 
 
 - **Luật cho phép** không cấp quyền gì khi file ở đường dẫn đó không còn đúng mã đã ghim (bị thay, được cập nhật, bị xóa, không đọc được). Quyền được trả lại khi file đúng trở lại, hoặc khi bạn `netgate pin`.
 - **Luật chặn** vẫn giữ nguyên bộ lọc và chỉ cảnh báo. Chương trình bị đổi tên hoặc chuyển chỗ vẫn thoát được luật chặn.
-- Service xem lại file khoảng 5 giây một lần, ngay trước khi cấp quyền, và đọc lại toàn bộ nội dung ít nhất mỗi 5 phút. File bị thay vẫn giữ được quyền trong khoảng đó.
+- Service đọc lại **toàn bộ nội dung** mọi file đã ghim theo vòng: nghỉ ít nhất 5 giây giữa hai vòng, lâu hơn nếu file lớn (để việc băm không chiếm quá khoảng 1/5 một nhân CPU). File bị thay vẫn giữ quyền cho tới vòng kế tiếp. File bị giữ lại (oplock, ổ hỏng) quá 15 giây tính là không đọc được.
+- Sau khi service khởi động, sau khi nhập luật hoặc thêm luật kèm mã ghim sẵn, luật cho phép chỉ được cấp quyền khi vòng kiểm tra đã đọc xong file.
+- Người có quyền ghi vào thư mục chứa chương trình và canh đúng lúc kiểm tra để tráo file qua lại vẫn có thể giữ quyền. Nên để chương trình được ghim trong thư mục chỉ quản trị viên ghi được.
 - Một luật cho phép **không ghim** của cùng chương trình vẫn cho phép nó.
 - Tối đa 256 luật ghim, file tối đa 512 MiB. Đây là so khớp nội dung, **không** kiểm tra chữ ký số.
 - Mới kiểm tra bằng test (không cần quyền admin); **chưa chạy với WFP thật**, kể cả việc kết nối đang mở có bị cắt khi thu hồi quyền hay không. Chi tiết: D38 trong [docs/DECISIONS.md](docs/DECISIONS.md).

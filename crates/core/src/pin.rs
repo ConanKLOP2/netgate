@@ -5,9 +5,11 @@
 //! one (replaced, updated, missing, unreadable: all fail closed), and both kinds of rule report it.
 //! Block filters stay installed whatever the verdict.
 //!
-//! Verdicts are not persisted: they are taken again after every start. The service hashes outside
-//! the controller lock for the periodic check ([`Controller::pin_targets`] then
-//! [`Controller::apply_pin_result`]) and under it when a permit is about to be installed.
+//! Verdicts are not persisted: they are taken again after every start, and until then a pinned
+//! allow rule grants nothing. The service reads files without holding the controller: for the
+//! periodic check ([`Controller::pin_targets`] then [`Controller::apply_pin_result`]) and, for
+//! the two requests that take a pin from a file, before they are handled
+//! ([`Controller::path_to_read`]).
 
 use crate::config::Mode;
 use crate::proto::{Controller, Enforcer};
@@ -88,6 +90,10 @@ impl Pins {
     /// The controller read a pinned file: results taken before are stale.
     pub(crate) fn looked(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn is_good(&self, id: u64) -> bool {
+        self.map.get(&id).is_some_and(PinState::good)
     }
 
     pub(crate) fn is_granted(&self, id: u64) -> bool {
@@ -196,29 +202,6 @@ impl Pins {
 }
 
 impl<E: Enforcer> Controller<E> {
-    /// Reads the file of one pinned rule now.
-    pub(crate) fn check_pin_now(&mut self, r: &Rule) -> Option<String> {
-        let (AppId::Exe(path), Some(pin)) = (&r.app, &r.pin) else {
-            return None;
-        };
-        self.pins.looked();
-        let read = self.enforcer.digest(path);
-        self.pins.set_verdict(r.id, read, pin)
-    }
-
-    /// Reads every pinned file (only those of allow rules when `allow_only`). Returns log lines.
-    pub(crate) fn verify_pins(&mut self, now: u64, allow_only: bool) -> Vec<String> {
-        let rules: Vec<Rule> = self
-            .cfg
-            .rules
-            .iter()
-            .filter(|r| r.pin.is_some() && !r.is_expired(now))
-            .filter(|r| !allow_only || r.action == RuleAction::Allow)
-            .cloned()
-            .collect();
-        rules.iter().filter_map(|r| self.check_pin_now(r)).collect()
-    }
-
     /// Allow-list filters were just installed for every rule that may be granted.
     pub(crate) fn mark_entered(&mut self, now: u64) {
         let ids: Vec<u64> = self
@@ -339,22 +322,14 @@ impl<E: Enforcer> Controller<E> {
         log
     }
 
-    /// Reply to a successful add: says so when a pinned rule is not in force.
+    /// Reply to a successful add: says so when the pin of the rule has not been checked.
     pub(crate) fn added_message(&self, id: u64) -> String {
-        let bad = self
-            .pins
-            .problems(&self.cfg.rules)
-            .into_iter()
-            .any(|p| p.id == id);
         match self.cfg.rules.iter().find(|r| r.id == id) {
-            Some(r) if bad && r.action == RuleAction::Allow => format!(
-                "rule {id} added, but NOT granted: the file does not match the pin (see `netgate list`)"
-            ),
-            Some(_) if bad => format!(
-                "rule {id} added; WARNING: the file does not match the pin (see `netgate list`)"
-            ),
             Some(r) => match &r.pin {
-                Some(p) => format!("rule {id} added, pinned to {p}"),
+                Some(p) if self.pins.is_good(id) => format!("rule {id} added, pinned to {p}"),
+                Some(_) => format!(
+                    "rule {id} added, pin not checked yet: an allow rule grants nothing until its program has been read (a few seconds, see `netgate list`)"
+                ),
                 None => format!("rule {id} added"),
             },
             None => format!("rule {id} added"),
@@ -483,8 +458,8 @@ mod tests {
             },
             0,
         );
-        // Changed while no periodic check ran: entering must look for itself.
         c.enforcer.files.insert(APP.into(), digest('2'));
+        check(&mut c, 0);
         let message = enter(&mut c);
         assert!(message.contains("NOT granted"), "{message}");
         assert!(c.enforcer.live.is_empty());
@@ -493,15 +468,25 @@ mod tests {
     }
 
     #[test]
-    fn a_pinned_rule_added_in_allow_list_mode_is_checked_before_the_permit() {
+    fn a_pin_sent_by_a_client_grants_nothing_before_the_file_was_read() {
         let mut c = with_file('1');
         enter(&mut c);
         let mut r = allow_rule(APP);
         r.pin = Some(digest('9'));
-        let (resp, changed) = c.handle(Request::Add { rule: r }, 0);
+        let (resp, changed) = c.handle(Request::Add { rule: r.clone() }, 0);
         assert!(changed);
-        assert!(matches!(resp, Response::Ok { ref message } if message.contains("NOT granted")));
+        assert!(
+            matches!(resp, Response::Ok { ref message } if message.contains("not checked yet"))
+        );
         assert!(c.enforcer.live.is_empty());
+        check(&mut c, 1);
+        assert!(c.enforcer.live.is_empty(), "another file");
+        // The right pin is granted by the check, not before.
+        r.pin = Some(digest('1'));
+        c.handle(Request::Add { rule: r }, 2);
+        assert!(c.enforcer.live.is_empty());
+        check(&mut c, 3);
+        assert_eq!(c.enforcer.live.iter().copied().collect::<Vec<_>>(), vec![2]);
     }
 
     #[test]
@@ -634,13 +619,76 @@ mod tests {
             },
             0,
         );
-        let old = c.pin_targets(0).remove(0);
-        // The periodic check read the good file; then the file changed and allow-list mode
-        // started, which read it again. The older "good" answer must not grant a permit.
-        c.enforcer.files.insert(APP.into(), digest('2'));
         enter(&mut c);
+        c.enforcer.files.insert(APP.into(), digest('2'));
+        check(&mut c, 0);
+        // The periodic check read the restored file; before its answer arrives the file changes
+        // again and a `pin` that expects something else reads it. The older "good" answer must
+        // not grant a permit.
+        let old = c.pin_targets(0).remove(0);
+        c.enforcer.files.insert(APP.into(), digest('3'));
+        let (resp, changed) = c.handle(
+            Request::Pin {
+                id: 1,
+                expect: Some(digest('2')),
+            },
+            1,
+        );
+        assert!(
+            !changed && matches!(resp, Response::Error { .. }),
+            "{resp:?}"
+        );
         assert!(c.apply_pin_result(&old, Ok(digest('1')), 1).is_empty());
         assert!(c.enforcer.live.is_empty());
+    }
+
+    #[test]
+    fn a_refused_pin_withdraws_the_permit_of_the_changed_file_at_once() {
+        let mut c = with_file('1');
+        c.handle(
+            Request::AddPinned {
+                rule: allow_rule(APP),
+            },
+            0,
+        );
+        enter(&mut c);
+        c.enforcer.files.remove(APP);
+        let (resp, _) = c.handle(
+            Request::Pin {
+                id: 1,
+                expect: None,
+            },
+            1,
+        );
+        assert!(matches!(resp, Response::Error { .. }));
+        assert!(c.enforcer.live.is_empty());
+    }
+
+    #[test]
+    fn only_the_two_pin_requests_name_a_file_to_read() {
+        let mut c = with_file('1');
+        let mut r = allow_rule("c:/a.exe");
+        r.pin = Some("junk".into());
+        let add = Request::AddPinned { rule: r };
+        assert_eq!(c.path_to_read(&add).as_deref(), Some(r"C:\a.exe"));
+        c.handle(
+            Request::Add {
+                rule: allow_rule(APP),
+            },
+            0,
+        );
+        let pin = Request::Pin {
+            id: 1,
+            expect: None,
+        };
+        assert_eq!(c.path_to_read(&pin).as_deref(), Some(APP));
+        assert_eq!(c.path_to_read(&Request::Status), None);
+        assert_eq!(
+            c.path_to_read(&Request::Add {
+                rule: allow_rule(APP)
+            }),
+            None
+        );
     }
 
     #[test]
@@ -662,18 +710,16 @@ mod tests {
     }
 
     #[test]
-    fn startup_in_allow_list_mode_skips_a_changed_program() {
+    fn startup_in_allow_list_mode_grants_pinned_rules_only_after_the_first_check() {
         let mut c = with_file('2');
         let mut r = allow_rule(APP);
         r.pin = Some(digest('1'));
         c.cfg.add(r).unwrap();
         c.cfg.mode = Mode::AllowList;
         c.cfg.allow_list_at_start = true;
-        let warnings = c.startup(0);
-        assert!(
-            warnings.iter().any(|w| w.contains("changed")),
-            "{warnings:?}"
-        );
+        assert!(c.startup(0).is_empty());
+        assert!(c.enforcer.live.is_empty());
+        assert!(check(&mut c, 0).iter().any(|w| w.contains("changed")));
         assert!(c.enforcer.live.is_empty());
         c.enforcer.files.insert(APP.into(), digest('1'));
         check(&mut c, 1);

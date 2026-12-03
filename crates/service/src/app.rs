@@ -3,7 +3,7 @@ use netgate_core::proto::{
 };
 use netgate_core::{Config, ConfigError, Direction, EventLog, Rule};
 use netgate_wfp::events::Subscription;
-use netgate_wfp::pinfile::{self, Fingerprint};
+use netgate_wfp::pinfile;
 use netgate_wfp::{Dir, Engine, Target};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -71,6 +71,8 @@ struct WfpEnforcer {
     set_ids: Vec<u64>,
     /// Rule ids in `ids` that are allow-rule filters; they go away together with `set_ids`.
     allow_rule_ids: Vec<u64>,
+    /// The file read for the request being handled (see `Controller::path_to_read`).
+    prepared: Option<(String, Result<String, String>)>,
 }
 
 fn app_args(rule: &Rule) -> Result<(Target, Dir), String> {
@@ -220,7 +222,10 @@ impl Enforcer for WfpEnforcer {
     }
 
     fn digest(&mut self, path: &str) -> Result<String, String> {
-        netgate_wfp::pinfile::digest(path).map_err(|e| e.to_string())
+        match self.prepared.take() {
+            Some((p, read)) if p == path => read,
+            _ => Err("the file was not read, try again".into()),
+        }
     }
 
     fn panic(&mut self) -> Result<usize, String> {
@@ -368,6 +373,7 @@ pub fn run() -> Result<(), String> {
             block_all_ids: Vec::new(),
             set_ids: Vec::new(),
             allow_rule_ids: Vec::new(),
+            prepared: None,
         },
     );
     ctl.events = log;
@@ -397,65 +403,39 @@ pub fn run() -> Result<(), String> {
     serve(&ctl, &path)
 }
 
-/// How often pinned programs are looked at. A replaced program keeps its permit for at most
-/// about this long (plus the time to read it).
+/// Pause between two rounds over the pinned programs, at least; four times as long as the round
+/// took when that is more, so hashing never takes more than about a fifth of one processor. A
+/// replaced program keeps its permit for at most about a round and a pause.
 const PIN_CHECK_EVERY: Duration = Duration::from_secs(5);
-/// A program whose fingerprint did not change is still read again after this long.
-const PIN_REREAD_AFTER: Duration = Duration::from_secs(300);
+/// Longest wait for one file: one that is being held back (an oplock, a dying disk) counts as
+/// unreadable, so it can neither stop the checks of the others nor the request that asked.
+const PIN_READ_LIMIT: Duration = Duration::from_secs(15);
 
-/// The last reading of one pinned program.
-struct Seen {
-    fingerprint: Fingerprint,
-    at: Instant,
-    digest: String,
+fn read_pinned(path: &str) -> Result<String, String> {
+    pinfile::digest_within(path, PIN_READ_LIMIT).map_err(|e| e.to_string())
 }
 
-/// The digest of `path`, from `cache` while the file's fingerprint stands. Failures are never
-/// cached.
-fn read_pinned(cache: &mut HashMap<String, Seen>, path: &str) -> Result<String, String> {
-    // Taken before the content: a write during the read changes it and forces another read.
-    let fingerprint = match pinfile::fingerprint(path) {
-        Ok(f) => f,
-        Err(e) => {
-            cache.remove(path);
-            return Err(e.to_string());
-        }
-    };
-    if let Some(s) = cache.get(path) {
-        if s.fingerprint == fingerprint && s.at.elapsed() < PIN_REREAD_AFTER {
-            return Ok(s.digest.clone());
-        }
-    }
-    cache.remove(path);
-    let digest = pinfile::digest(path).map_err(|e| e.to_string())?;
-    cache.insert(
-        path.to_string(),
-        Seen {
-            fingerprint,
-            at: Instant::now(),
-            digest: digest.clone(),
-        },
-    );
-    Ok(digest)
-}
-
-/// Watches pinned programs. Files are read without the controller lock, so a big or slow file
-/// never delays `panic`.
+/// Watches pinned programs. Every file is read anew each round: nothing a standard user can set
+/// on a file (all its timestamps included) proves that the content is still the same. Files are
+/// read without the controller lock.
 fn spawn_pin_watch(ctl: Arc<Mutex<Controller<WfpEnforcer>>>) {
     std::thread::spawn(move || {
-        let mut cache: HashMap<String, Seen> = HashMap::new();
         // Lines printed in the last round: a failure that repeats is reported once.
         let mut said: HashSet<String> = HashSet::new();
         loop {
-            std::thread::sleep(PIN_CHECK_EVERY);
+            let started = Instant::now();
             let targets = ctl
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .pin_targets(now());
-            cache.retain(|path, _| targets.iter().any(|t| &t.path == path));
             let mut lines = HashSet::new();
+            // Several rules of one program: read once per round.
+            let mut round: HashMap<&str, Result<String, String>> = HashMap::new();
             for t in &targets {
-                let read = read_pinned(&mut cache, &t.path);
+                let read = round
+                    .entry(t.path.as_str())
+                    .or_insert_with(|| read_pinned(&t.path))
+                    .clone();
                 let log = ctl
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -468,6 +448,7 @@ fn spawn_pin_watch(ctl: Arc<Mutex<Controller<WfpEnforcer>>>) {
                 }
             }
             said = lines;
+            std::thread::sleep(PIN_CHECK_EVERY.max(started.elapsed().saturating_mul(4)));
         }
     });
 }
@@ -618,9 +599,20 @@ fn dispatch(
     cfg_path: &std::path::Path,
     req: Request,
 ) -> Response {
+    // A file the request needs is read first, without the lock: the timer keeps running.
+    let path = ctl
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .path_to_read(&req);
+    let prepared = path.map(|p| {
+        let read = read_pinned(&p);
+        (p, read)
+    });
     // After a panic elsewhere the state is still the best we have, and `panic` must keep working.
     let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
+    c.enforcer.prepared = prepared;
     let (resp, changed) = c.handle(req, now());
+    c.enforcer.prepared = None;
     if changed {
         if let Err(e) = c.config_to_save().save(cfg_path) {
             return Response::Error {

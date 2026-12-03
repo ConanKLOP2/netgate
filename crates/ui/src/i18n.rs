@@ -176,10 +176,10 @@ strings! {
     PinStillAllowed => "Its permit could not be withdrawn yet.", "Chưa thu hồi được quyền cho phép.";
     PinTrust => "Trust new file", "Tin file mới";
     MsgPinAdded => "Rule {0} added and pinned", "Đã thêm và ghim luật {0}";
-    MsgPinNotGranted => "Rule {0} added, but NOT granted: the file does not match the pin", "Đã thêm luật {0} nhưng CHƯA cấp quyền: file không khớp mã ghim";
-    MsgPinMismatch => "Rule {0} added. Warning: the file does not match the pin", "Đã thêm luật {0}. Cảnh báo: file không khớp mã ghim";
+    MsgPinUnchecked => "Rule {0} added. Its pin is checked within seconds; an allow rule grants nothing until then.", "Đã thêm luật {0}. Mã ghim được kiểm tra trong vài giây; trước đó luật cho phép chưa cấp quyền.";
+    MsgPinNotInForce => "Rule {0} pinned, but the permit was NOT granted: {1}", "Đã ghim luật {0} nhưng CHƯA cấp quyền: {1}";
     MsgPinned => "Rule {0} now trusts the current file", "Luật {0} đã tin cậy file hiện tại";
-    MsgPinWithheld => "Some pinned allow rules were NOT granted: their program changed or cannot be read.", "Một số luật cho phép đã ghim KHÔNG được cấp quyền: chương trình đã đổi hoặc không đọc được.";
+    MsgPinWithheld => "Some pinned allow rules are NOT granted (yet): their program changed, cannot be read or is not checked yet.", "Một số luật cho phép đã ghim CHƯA được cấp quyền: chương trình đã đổi, không đọc được hoặc chưa kiểm tra xong.";
     ErrCannotPin => "Cannot pin", "Không ghim được";
     // Mode panel
     ModeHeading => "Mode", "Chế độ";
@@ -326,14 +326,17 @@ pub fn localize_service(lang: Lang, raw: &str) -> Option<String> {
         let end = rest.bytes().take_while(u8::is_ascii_digit).count();
         let (id, tail) = rest.split_at(end);
         if !id.is_empty() {
+            // "rule N pinned...; rule N: <why the permit was not granted>"
+            if tail.starts_with(" pinned") || tail.starts_with(": the file is unchanged") {
+                if let Some((_, why)) = tail.split_once("; rule ") {
+                    let why = why.split_once(": ").map_or(why, |(_, w)| w);
+                    return Some(tr_fmt(lang, Key::MsgPinNotInForce, &[id, why]));
+                }
+            }
             for (start, key) in [
                 (" NOT removed", Key::MsgRuleNotRemoved),
                 (" added, pinned to ", Key::MsgPinAdded),
-                (" added, but NOT granted", Key::MsgPinNotGranted),
-                (
-                    " added; WARNING: the file does not match",
-                    Key::MsgPinMismatch,
-                ),
+                (" added, pin not checked yet", Key::MsgPinUnchecked),
                 (" pinned", Key::MsgPinned),
                 (": the file is unchanged", Key::MsgPinned),
             ] {
@@ -523,11 +526,14 @@ mod tests {
     fn pin_messages_are_translated() {
         let vi = |m: &str| describe_info(Lang::Vi, m);
         assert_eq!(vi("rule 3 added, pinned to ab12"), "Đã thêm và ghim luật 3");
-        assert!(
-            vi("rule 3 added, but NOT granted: the file does not match the pin")
-                .contains("CHƯA cấp quyền")
-        );
-        assert!(vi("rule 3 added; WARNING: the file does not match the pin").contains("Cảnh báo"));
+        assert!(vi("rule 3 added, pin not checked yet: an allow rule ...").contains("vài giây"));
+        for m in [
+            "rule 3 pinned to the new file: ab (was cd); rule 3: could not grant the permit: boom",
+            "rule 3: the file is unchanged, pin ab; rule 3: could not grant the permit: boom",
+        ] {
+            let t = describe_error(Lang::Vi, m);
+            assert!(t.contains("CHƯA cấp quyền") && t.contains("boom"), "{t}");
+        }
         assert_eq!(vi("rule 3 pinned: ab"), "Luật 3 đã tin cậy file hiện tại");
         assert_eq!(
             vi("rule 3 pinned to the new file: ab (was cd)"),
@@ -540,7 +546,7 @@ mod tests {
         assert!(describe_error(Lang::Vi, "cannot pin: gone").contains("Không ghim được: gone"));
         assert!(
             vi("allow-list mode ON. Run ... 1 pinned allow rule(s) NOT granted")
-                .contains("KHÔNG được cấp quyền")
+                .contains("CHƯA được cấp quyền")
         );
         assert_eq!(vi("rule 5 added"), "Đã thêm luật 5");
     }

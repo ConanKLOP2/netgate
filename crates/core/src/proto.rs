@@ -159,7 +159,8 @@ pub trait Enforcer {
     fn leave_allow_list(&mut self) -> Result<(), String>;
     /// Remove everything we own; returns how many filters went away.
     fn panic(&mut self) -> Result<usize, String>;
-    /// SHA-256 (lower-case hex) of the program file at an exe rule's path.
+    /// SHA-256 (lower-case hex) of the program file at an exe rule's path. Only called while
+    /// handling the requests [`Controller::path_to_read`] names a file for.
     fn digest(&mut self, path: &str) -> Result<String, String>;
 }
 
@@ -260,9 +261,9 @@ impl<E: Enforcer> Controller<E> {
             }
         }
         self.not_enforced = warnings.len();
+        // No verdicts yet: pinned allow rules are granted by the first periodic check, so the
+        // service never waits for a file before it answers the pipe.
         self.pins = Pins::default();
-        // Before any permit is installed: which pinned programs are still the trusted ones.
-        warnings.extend(self.verify_pins(now, false));
         if self.cfg.mode == Mode::AllowList {
             if !self.cfg.allow_list_at_start {
                 self.cfg.mode = Mode::BlockList;
@@ -278,8 +279,6 @@ impl<E: Enforcer> Controller<E> {
                 self.startup_issue = Some(format!(
                     "allow-list mode was asked for at start but could not be entered, running in block-list mode ({e})"
                 ));
-            } else {
-                self.mark_entered(now);
             }
         }
         warnings
@@ -336,15 +335,20 @@ impl<E: Enforcer> Controller<E> {
 
     /// The one path for adding a rule: refuse unsupported, validate and store, enforce, roll back on failure.
     /// An allow rule is only applied while allow-list mode is active; otherwise it is just stored.
-    fn add_rule(&mut self, rule: Rule) -> Result<u64, String> {
+    ///
+    /// `verified`: the pin was taken from the file in this very request. Any other pin (sent by
+    /// a client, imported) grants nothing until the periodic check has read the file.
+    fn add_rule(&mut self, rule: Rule, verified: bool) -> Result<u64, String> {
         if let Some(why) = unsupported(&rule) {
             return Err(why.to_string());
         }
         let id = self.cfg.add(rule).map_err(|e| e.to_string())?;
         let in_allow = self.cfg.mode == Mode::AllowList;
-        // A pinned rule is checked first: a permit is never installed for another file.
-        if let Some(r) = self.cfg.rules.last().filter(|r| r.pin.is_some()).cloned() {
-            self.check_pin_now(&r);
+        if verified {
+            if let Some(pin) = self.cfg.rules.last().and_then(|r| r.pin.clone()) {
+                self.pins.looked();
+                self.pins.set_verdict(id, Ok(pin.clone()), &pin);
+            }
         }
         let applied = match self.cfg.rules.last() {
             None => Err("rule vanished".to_string()),
@@ -380,7 +384,7 @@ impl<E: Enforcer> Controller<E> {
             .digest(path)
             .map_err(|e| format!("cannot pin: {e}"))?;
         rule.pin = Some(digest);
-        self.add_rule(rule)
+        self.add_rule(rule, true)
     }
 
     /// `Pin`: trust what the file of an existing rule contains now.
@@ -404,7 +408,15 @@ impl<E: Enforcer> Controller<E> {
                 false,
             );
         }
-        let digest = match self.enforcer.digest(path) {
+        let read = self.enforcer.digest(path);
+        // Whatever happens next, this reading is newer than any the periodic check holds.
+        if let Some(pin) = &rule.pin {
+            self.pins.looked();
+            self.pins.set_verdict(id, read.clone(), pin);
+            // A failure is retried by the periodic check.
+            let _ = self.reconcile(id, now);
+        }
+        let digest = match read {
             Ok(d) => d,
             Err(e) => return (Response::err(format!("cannot pin: {e}")), false),
         };
@@ -486,7 +498,7 @@ impl<E: Enforcer> Controller<E> {
                 skipped = skipped.saturating_add(1);
                 continue;
             }
-            match self.add_rule(rule) {
+            match self.add_rule(rule, false) {
                 Ok(id) => added.push(id),
                 Err(e) => {
                     let mut stuck = 0usize;
@@ -553,8 +565,6 @@ impl<E: Enforcer> Controller<E> {
                 false,
             );
         }
-        // A fresh look at every pinned program right before its permit would be installed.
-        self.verify_pins(now, true);
         if let Err(e) = self.enforcer.enter_allow_list(&self.allow_rules(now)) {
             return (
                 Response::err(format!(
@@ -582,7 +592,7 @@ impl<E: Enforcer> Controller<E> {
             .count();
         if withheld > 0 {
             message.push_str(&format!(
-                ". WARNING: {withheld} pinned allow rule(s) NOT granted, their program changed or cannot be read (see `netgate list`)"
+                ". WARNING: {withheld} pinned allow rule(s) NOT granted (yet): their program changed, cannot be read or is not checked yet (see `netgate list`)"
             ));
         }
         (Response::ok(message), true)
@@ -716,6 +726,25 @@ impl<E: Enforcer> Controller<E> {
         s
     }
 
+    /// The program file `req` needs the digest of. The service reads it before it hands the
+    /// request to [`Self::handle`], without holding the controller.
+    pub fn path_to_read(&self, req: &Request) -> Option<String> {
+        let rule = match req {
+            Request::AddPinned { rule } => {
+                let mut r = rule.clone();
+                r.pin = None;
+                r.validate().ok()?;
+                r
+            }
+            Request::Pin { id, .. } => self.cfg.rules.iter().find(|r| r.id == *id)?.clone(),
+            _ => return None,
+        };
+        match rule.app {
+            AppId::Exe(p) => Some(p),
+            _ => None,
+        }
+    }
+
     /// Returns the response and whether the config must be saved (use [`Self::config_to_save`]).
     pub fn handle(&mut self, req: Request, now: u64) -> (Response, bool) {
         let mut changed = self.tick(now);
@@ -733,7 +762,7 @@ impl<E: Enforcer> Controller<E> {
             Request::Add { rule } | Request::AddPinned { rule } if rule.is_expired(now) => {
                 Response::err("rule has already expired (its end time is in the past)")
             }
-            Request::Add { rule } => match self.add_rule(rule) {
+            Request::Add { rule } => match self.add_rule(rule, false) {
                 Ok(id) => {
                     changed = true;
                     Response::ok(self.added_message(id))
