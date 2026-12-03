@@ -454,6 +454,18 @@ Proposal 7.
 - Checked on a real window with posted messages, unelevated, without a service: hide, restore, balloon-click dialog, exit while hidden. Not verified: a real balloon from a real drop, and the elevated case.
 Reverse: revert the PR; `tray` and `notify` in `ui.json` are then ignored.
 
+## D44 - Round 7, step 6a: optional password lock of the UI
+
+- Off by default, and a deterrent against someone using an open window, not a security boundary: any administrator can use `netgate.exe` or delete `<ProgramData>\netgate\ui-lock.json` (the setup dialog says so).
+- The folder is found with `SHGetKnownFolderPath` (a user can override the environment variable) and never created by the UI. A first password is accepted only while the service link is up: the service creates and protects the folder, and before it has run a standard user could own it. The UI itself only refuses a folder that is missing or a link; it does not check the owner.
+- Record: PBKDF2-HMAC-SHA256 (CNG), 600000 iterations, 16-byte random salt, no new crate; 10000 to 5000000 iterations are accepted, the file at most 4 KiB, written by rename. At start a missing or access-denied file means no lock; any other read failure or bad content locks with no password accepted until the file is deleted.
+- A running window re-reads the record every few seconds, when locking, when it comes back from hidden or minimised, before each command and on unlock, set and remove. A new or changed password locks, a deleted file unlocks, and a record already held is kept while the file cannot be read or understood. "Check again" only re-reads and counts no wrong password.
+- Enforcement is at the single choke point `App::send`: while locked only PANIC, the recovery path, passes. Viewing stays possible; the icon and notices can be switched off, not on. A locked window cannot press Keep, so an unconfirmed allow-list mode reverts by itself.
+- Locks at start, on "Lock now", after 5 minutes without input events and when minimised or hidden; armed buttons, change dialogs and typed passwords are dropped (wiping them is best effort). Wrong passwords wait 1, 2, 4, 8, 16, then 30 s, in memory only.
+- The first row of the top bar has a fixed height: a centred layout there made the panel grow with every frame while any line stood below it.
+- Checked by unit and headless UI tests with private temp folders. Not verified: a real window (minimise, tray, 5 idle minutes, typing with an input method), the elevated UI with the real ProgramData folder, a real access-denied file, and the time 600000 iterations take on the UI thread.
+Reverse: revert the PR; delete `ui-lock.json` from an elevated shell.
+
 ## D45 - Round 7, step 6b: Windows service, MSI and signing
 
 Proposal 10.
