@@ -10,7 +10,7 @@ mod worker;
 
 use eframe::egui;
 use i18n::{tr, tr_fmt, Key, Lang, LangSetting};
-use model::{LogBuffer, Notice, SeenApps, ServiceApps};
+use model::{LogBuffer, Notice, ScheduleForm, SeenApps, ServiceApps};
 use netgate_core::{
     is_deceptive, safe_path, Direction, EventKind, Mode, PinKind, PinProblem, Rule, RuleAction,
 };
@@ -68,6 +68,10 @@ fn on_fill(text: &str) -> egui::RichText {
 const NOTICE_SECS: u64 = 10;
 /// How long a first click on Remove stays armed.
 const REMOVE_ARM_SECS: u64 = 4;
+/// Narrowest application column that still shows a path behind the "off" mark.
+const MARK_MIN_APP_WIDTH: f32 = 160.0;
+/// With less height than this above the rule table, the "Groups" part starts closed.
+const GROUPS_OPEN_HEIGHT: f32 = 300.0;
 /// How long the buttons wait for the refreshed state after a command before they come back anyway.
 const SETTLE_SECS: u64 = 3;
 
@@ -123,6 +127,12 @@ struct App {
     link: Link,
     mode: Option<Mode>,
     rules: Vec<Rule>,
+    /// Groups that are switched off, as last reported.
+    disabled_groups: Vec<String>,
+    /// Rules without effect right now (schedule or group), as last reported.
+    switched_off: Vec<u64>,
+    /// A group's Remove button armed by a first click: (name, when).
+    pending_group_remove: Option<(String, std::time::Instant)>,
     log: LogBuffer,
     seen: SeenApps,
     /// The service's list of programs without a rule; `None` while disconnected and with a
@@ -141,6 +151,10 @@ struct App {
     action: RuleAction,
     /// Pin the rule being added to the file's content.
     pin: bool,
+    /// Group of the rule being added (empty = none).
+    group: String,
+    /// Weekly window of the rule being added.
+    schedule: ScheduleForm,
     /// Pinned rules whose file does not match, as last reported.
     pin_problems: Vec<PinProblem>,
     /// A "trust the new file" button armed by a first click: (rule id, digest shown, when).
@@ -220,6 +234,9 @@ impl App {
             link: Link::Connecting,
             mode: None,
             rules: Vec::new(),
+            disabled_groups: Vec::new(),
+            switched_off: Vec::new(),
+            pending_group_remove: None,
             log: LogBuffer::default(),
             seen: SeenApps::default(),
             noticed: None,
@@ -232,6 +249,8 @@ impl App {
             minutes: String::new(),
             action: RuleAction::Block,
             pin: false,
+            group: String::new(),
+            schedule: ScheduleForm::default(),
             pin_problems: Vec::new(),
             pending_trust: None,
             pending: None,
@@ -322,6 +341,9 @@ impl App {
                     // Never show stale state as if it were live.
                     self.mode = None;
                     self.rules.clear();
+                    self.disabled_groups.clear();
+                    self.switched_off.clear();
+                    self.pending_group_remove = None;
                     self.pending = None;
                     self.warning = None;
                     self.pin_problems.clear();
@@ -336,9 +358,13 @@ impl App {
                     pending_secs,
                     warning,
                     pin_problems,
+                    disabled_groups,
+                    switched_off,
                 } => {
                     self.mode = Some(mode);
                     self.rules = rules;
+                    self.disabled_groups = disabled_groups;
+                    self.switched_off = switched_off;
                     if let Some(n) = &mut self.noticed {
                         n.drop_ruled(&self.rules, now_secs());
                     }
@@ -373,6 +399,8 @@ impl App {
                         self.exe.clear();
                         self.minutes.clear();
                         self.pin = false;
+                        self.group.clear();
+                        self.schedule = ScheduleForm::default();
                     }
                     self.set_notice(match r {
                         Ok(m) => Notice::Info(m),
@@ -510,11 +538,25 @@ impl App {
             )
             .labelled_by(min_label.id);
         ui.add_space(6.0);
+        let group_label = ui.label(egui::RichText::new(self.t(Key::GroupLabel)).strong());
+        let group_resp = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.group)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(tr(lang, Key::GroupHint)),
+            )
+            .labelled_by(group_label.id);
+        ui.add_space(6.0);
+        let hours_left = self.schedule_part(ui);
+        ui.add_space(6.0);
         ui.checkbox(&mut self.pin, tr(lang, Key::PinCheck))
             .on_hover_text(tr(lang, Key::PinHelp));
-        // Enter in either field submits (a text edit loses focus when Enter is pressed).
+        // Enter in any field submits (a text edit loses focus when Enter is pressed).
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter))
-            && (exe_resp.lost_focus() || min_resp.lost_focus());
+            && (exe_resp.lost_focus()
+                || min_resp.lost_focus()
+                || group_resp.lost_focus()
+                || hours_left);
         ui.add_space(10.0);
         let label = match self.action {
             RuleAction::Block => Key::BlockButton,
@@ -536,10 +578,77 @@ impl App {
         ui.label(egui::RichText::new(self.t(Key::AddNote)).small().weak());
     }
 
+    /// The collapsed "Schedule" part of the add-rule form. True when one of its text fields was
+    /// just left.
+    fn schedule_part(&mut self, ui: &mut egui::Ui) -> bool {
+        let lang = self.lang;
+        // The header says when a schedule will be used, also while the part is closed.
+        let title = tr(
+            lang,
+            if self.schedule.on {
+                Key::ScheduleHeadingOn
+            } else {
+                Key::ScheduleHeading
+            },
+        );
+        let form = &mut self.schedule;
+        egui::CollapsingHeader::new(title)
+            .id_salt("schedule_part")
+            .show(ui, |ui| {
+                ui.checkbox(&mut form.on, tr(lang, Key::ScheduleCheck));
+                ui.add_enabled_ui(form.on, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (i, key) in model::DAY_KEYS.into_iter().enumerate() {
+                            let bit = 1u8 << i;
+                            let on = form.days & bit != 0;
+                            let name = tr(lang, key);
+                            let resp = ui.add(egui::Button::new(name).selected(on));
+                            let enabled = resp.enabled();
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::selected(egui::Role::Button, enabled, on, name)
+                            });
+                            if resp.clicked() {
+                                form.days ^= bit;
+                            }
+                        }
+                    });
+                    let mut left = false;
+                    for (key, text, hint) in [
+                        (Key::ScheduleStart, &mut form.start, "08:00"),
+                        (Key::ScheduleEnd, &mut form.end, "17:30"),
+                    ] {
+                        let label = ui.label(tr(lang, key));
+                        left |= ui
+                            .add(
+                                egui::TextEdit::singleline(text)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(hint),
+                            )
+                            .labelled_by(label.id)
+                            .lost_focus();
+                    }
+                    let offset =
+                        model::offset_label(model::offset_minutes(local_utc_offset_secs()));
+                    let note = tr_fmt(lang, Key::ScheduleNote, &[&offset]);
+                    ui.label(egui::RichText::new(note).small().weak());
+                    left
+                })
+                .inner
+            })
+            .body_returned
+            .unwrap_or(false)
+    }
+
     /// Validates the form and sends the rule; the form is cleared when the service accepts it.
     fn submit_rule(&mut self) {
         let rule = model::parse_minutes(&self.minutes)
-            .and_then(|m| model::build_rule(&self.exe, self.direction, self.action, m, now_secs()));
+            .and_then(|m| model::build_rule(&self.exe, self.direction, self.action, m, now_secs()))
+            .and_then(|mut r| {
+                r.group = model::parse_group(&self.group)?;
+                r.schedule = self.schedule.build(local_utc_offset_secs())?;
+                Ok(r)
+            });
         match rule {
             Ok(rule) => {
                 self.adding = true;
@@ -835,8 +944,110 @@ impl App {
         }
     }
 
+    /// The groups the rules name, above the rule table: a switch and a two-click Remove each.
+    fn groups_panel(&mut self, ui: &mut egui::Ui) {
+        let groups = model::groups(&self.rules, &self.disabled_groups);
+        if groups.is_empty() {
+            return;
+        }
+        let lang = self.lang;
+        let idle = self.can_act();
+        let mut switch = None;
+        let mut arm = None;
+        let mut remove = None;
+        // Leaves most of the height to the rule table, also in the smallest window.
+        let max_height = (ui.available_height() * 0.22).clamp(32.0, 120.0);
+        let open = ui.available_height() >= GROUPS_OPEN_HEIGHT;
+        let title = tr_fmt(lang, Key::GroupsHeading, &[&groups.len().to_string()]);
+        compact_section(ui, &title, open, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("groups_scroll")
+                .max_height(max_height)
+                .min_scrolled_height(max_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for g in &groups {
+                        ui.push_id(&g.name, |ui| {
+                            ui.horizontal(|ui| {
+                                // The box follows the service: it moves when the new state
+                                // arrives.
+                                let mut on = g.enabled;
+                                let resp = ui.add_enabled(
+                                    idle,
+                                    egui::Checkbox::new(&mut on, tr(lang, Key::GroupOn)),
+                                );
+                                let enabled = resp.enabled();
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::Role::CheckBox,
+                                        enabled,
+                                        g.enabled,
+                                        tr_fmt(lang, Key::GroupOnName, &[&g.name]),
+                                    )
+                                });
+                                if resp.changed() {
+                                    switch = Some((g.name.clone(), on));
+                                }
+                                let armed =
+                                    self.pending_group_remove.as_ref().is_some_and(|(n, at)| {
+                                        *n == g.name && at.elapsed().as_secs() < REMOVE_ARM_SECS
+                                    });
+                                let mut b = egui::Button::new(if armed {
+                                    on_fill(tr(lang, Key::RemoveConfirm))
+                                } else {
+                                    egui::RichText::new(tr(lang, Key::Remove))
+                                });
+                                if armed {
+                                    b = b.fill(RED_FILL);
+                                }
+                                let resp = ui.add_enabled(idle, b);
+                                let enabled = resp.enabled();
+                                resp.widget_info(|| {
+                                    let key = if armed {
+                                        Key::GroupSureName
+                                    } else {
+                                        Key::GroupRemoveName
+                                    };
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        enabled,
+                                        tr_fmt(lang, key, &[&g.name]),
+                                    )
+                                });
+                                if resp.clicked() {
+                                    if armed {
+                                        remove = Some(g.name.clone());
+                                    } else {
+                                        arm = Some(g.name.clone());
+                                    }
+                                }
+                                let text =
+                                    tr_fmt(lang, Key::GroupCount, &[&g.name, &g.rules.to_string()]);
+                                ui.add(egui::Label::new(&text).truncate())
+                                    .on_hover_text(text);
+                            });
+                        });
+                    }
+                });
+        });
+        ui.add_space(8.0);
+        if let Some((name, enabled)) = switch {
+            // Any other choice takes back a first click on Remove.
+            self.pending_group_remove = None;
+            self.send(Cmd::GroupSet { name, enabled });
+        }
+        if let Some(name) = arm {
+            self.pending_group_remove = Some((name, std::time::Instant::now()));
+        }
+        if let Some(name) = remove {
+            self.pending_group_remove = None;
+            self.send(Cmd::GroupRemove(name));
+        }
+    }
+
     fn rules_tab(&mut self, ui: &mut egui::Ui) {
         self.pin_panel(ui);
+        self.groups_panel(ui);
         let now = now_secs();
         section(ui, self.t(Key::RulesHeading), |ui| {
             if self.rules.is_empty() {
@@ -884,11 +1095,34 @@ impl App {
                         ui.horizontal(|ui| {
                             sized(ui, [w_id, row_h], egui::Label::new(r.id.to_string()));
                             let app = model::app_label(&r.app, lang);
-                            let hover = match &r.pin {
+                            let mut hover = match &r.pin {
                                 Some(p) => format!("{app}\nSHA-256: {p}"),
                                 None => app.clone(),
                             };
-                            let mut name = egui::RichText::new(&app);
+                            let off = self.switched_off.contains(&r.id);
+                            for note in model::rule_notes(r, &self.disabled_groups, off, now, lang)
+                            {
+                                hover.push('\n');
+                                hover.push_str(&note);
+                            }
+                            // A rule without effect is struck through and greyed out, and marked
+                            // in words where the app column has room for both mark and path; the
+                            // table gets no wider.
+                            let shown = if off && w_app >= MARK_MIN_APP_WIDTH {
+                                format!("{} {app}", tr(lang, Key::OffMark))
+                            } else {
+                                app.clone()
+                            };
+                            let weak = ui.visuals().weak_text_color();
+                            let cell = |text: String| {
+                                let text = egui::RichText::new(text);
+                                if off {
+                                    text.color(weak).strikethrough()
+                                } else {
+                                    text
+                                }
+                            };
+                            let mut name = cell(shown);
                             if self.pin_problems.iter().any(|p| p.id == r.id) {
                                 name = name.color(red(ui));
                             }
@@ -897,19 +1131,26 @@ impl App {
                             sized(
                                 ui,
                                 [w_dir, row_h],
-                                egui::Label::new(model::direction_label(r.direction, lang))
-                                    .truncate(),
+                                egui::Label::new(cell(
+                                    model::direction_label(r.direction, lang).into(),
+                                ))
+                                .truncate(),
                             );
                             sized(
                                 ui,
                                 [w_act, row_h],
-                                egui::Label::new(model::action_label(r.action, lang)).truncate(),
+                                egui::Label::new(cell(model::action_label(r.action, lang).into()))
+                                    .truncate(),
                             );
                             sized(
                                 ui,
                                 [w_exp, row_h],
-                                egui::Label::new(model::format_remaining(r.expires_at, now, lang))
-                                    .truncate(),
+                                egui::Label::new(cell(model::format_remaining(
+                                    r.expires_at,
+                                    now,
+                                    lang,
+                                )))
+                                .truncate(),
                             );
                             let armed = self.pending_remove.is_some_and(|(id, at)| {
                                 id == r.id && at.elapsed().as_secs() < REMOVE_ARM_SECS
@@ -1429,6 +1670,26 @@ fn path_button(
     resp
 }
 
+/// Like [`section`] with a small title and little air, for a part that shares its column with a
+/// table: it can be closed, and `open` says how it starts.
+fn compact_section(
+    ui: &mut egui::Ui,
+    title: &str,
+    open: bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::symmetric(12, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::CollapsingHeader::new(egui::RichText::new(title).strong())
+                // The count is in the title: without a fixed id it would close when it changes.
+                .id_salt("compact_section")
+                .default_open(open)
+                .show_unindented(ui, add_contents);
+        });
+}
+
 /// A framed group with a heading that fills the available width.
 fn section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::group(ui.style())
@@ -1467,6 +1728,7 @@ impl App {
         // while the allow-list confirmation countdown is shown.
         let every = if self.pending.is_some()
             || self.pending_remove.is_some()
+            || self.pending_group_remove.is_some()
             || self.pending_trust.is_some()
             || self.pending_allow.is_some()
             || self.awaiting_state.is_some()
@@ -2119,6 +2381,8 @@ mod render_tests {
             pending_secs: None,
             warning: None,
             pin_problems: Vec::new(),
+            disabled_groups: Vec::new(),
+            switched_off: Vec::new(),
         })
         .unwrap();
         a.drain();
@@ -2198,6 +2462,273 @@ mod render_tests {
         let shown = safe_path(fake);
         assert_eq!(h.query_all_by_label(&format!("Block {shown}")).count(), 1);
         assert_eq!(h.query_all_by_label(&format!("Allow {shown}")).count(), 0);
+    }
+
+    const CURL: &str = r"C:\Tools\ngtest-curl.exe";
+    const LONG_GROUP: &str = "a-very-long-group-name-a-very-long-group-name-a-very-long-group1";
+
+    fn weekdays() -> netgate_core::Schedule {
+        netgate_core::Schedule {
+            days: 0b001_1111,
+            start: 8 * 60,
+            end: 17 * 60,
+            utc_offset: 420,
+        }
+    }
+
+    /// Rules 1 and 2 are in a switched-off group, rule 3 is outside its schedule, rule 4 is in a
+    /// group with a very long name.
+    fn grouped(lang: Lang) -> App {
+        let mut a = connected(lang);
+        a.rules[0].group = Some("games".into());
+        a.rules[1].group = Some("Games".into());
+        a.rules[2].schedule = Some(weekdays());
+        a.rules[3].group = Some(LONG_GROUP.into());
+        a.disabled_groups = vec!["games".into()];
+        a.switched_off = vec![1, 2, 3];
+        a
+    }
+
+    #[test]
+    fn groups_and_switched_off_rules_fit_in_both_languages_and_sizes() {
+        for lang in [Lang::En, Lang::Vi] {
+            for (n, size) in [("big", BIG), ("min", MIN)] {
+                check(&format!("groups_{lang:?}_{n}"), grouped(lang), size);
+                let mut both = grouped(lang);
+                both.pin_problems = with_pin_problems(lang).pin_problems;
+                check(&format!("groups_pins_{lang:?}_{n}"), both, size);
+                let mut armed = grouped(lang);
+                armed.pending_group_remove = Some((LONG_GROUP.into(), std::time::Instant::now()));
+                check(&format!("groups_armed_{lang:?}_{n}"), armed, size);
+            }
+        }
+    }
+
+    #[test]
+    fn the_rule_table_keeps_rows_below_pins_and_groups_in_the_smallest_window() {
+        for pins in [false, true] {
+            let mut a = grouped(Lang::Vi);
+            if pins {
+                a.pin_problems = with_pin_problems(Lang::Vi).pin_problems;
+            }
+            let mut h = harness(MIN, a);
+            h.run_steps(3);
+            let r = h.get_by_label(&format!("Xóa 1 {CURL}")).rect();
+            assert!(r.max.y <= MIN.y, "the first rule row is off screen: {r:?}");
+            // With little room the groups start closed; the header opens them.
+            assert_eq!(h.query_by_label("Xóa nhóm games").is_some(), !pins);
+            if pins {
+                press(&mut h, "Nhóm luật (2)");
+                h.run_steps(20);
+                assert!(h.query_by_label("Xóa nhóm games").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn switched_off_rules_are_marked() {
+        for (lang, mark) in [(Lang::En, "[off]"), (Lang::Vi, "[tắt]")] {
+            let mut h = harness(BIG, grouped(lang));
+            h.run_steps(3);
+            assert_eq!(h.query_all_by_label_contains(mark).count(), 3);
+            assert!(h.query_by_label(&format!("{mark} {CURL}")).is_some());
+        }
+        let mut h = harness(BIG, connected(Lang::En));
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_label_contains("[off]").count(), 0);
+    }
+
+    #[test]
+    fn hovering_a_switched_off_rule_says_why() {
+        let mut h = harness(BIG, grouped(Lang::En));
+        h.run_steps(3);
+        // A pointer event of the headless harness only; the real mouse is not involved.
+        h.get_by_label(&format!("[off] {CURL}")).hover();
+        h.run_steps(20);
+        assert!(h
+            .query_by_label_contains("Off: the group games is switched off.")
+            .is_some());
+    }
+
+    #[test]
+    fn the_groups_part_needs_a_group() {
+        let mut h = harness(BIG, connected(Lang::En));
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_label_contains("Groups (").count(), 0);
+        let mut h = harness(BIG, grouped(Lang::En));
+        h.run_steps(3);
+        assert!(h.query_by_label("Groups (2)").is_some());
+        // The two spellings are one group.
+        assert!(h.query_by_label("games (2 rule(s))").is_some());
+        assert_eq!(h.query_all_by_label_contains("Group on: ").count(), 2);
+        assert!(h.query_by_label("Remove group games").is_some());
+        let mut h = harness(BIG, grouped(Lang::Vi));
+        h.run_steps(3);
+        assert!(h.query_by_label("Bật nhóm: games").is_some());
+        assert!(h.query_by_label("Xóa nhóm games").is_some());
+    }
+
+    #[test]
+    fn a_group_switch_sends_its_command_and_remove_takes_two_clicks() {
+        let (worker, _tx, cmds) = worker::detached();
+        let mut a = grouped(Lang::En);
+        a.worker = worker;
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        press(&mut h, "Group on: games");
+        assert!(matches!(
+            cmds.try_recv(),
+            Ok(Cmd::GroupSet { name, enabled: true }) if name == "games"
+        ));
+        answered(&mut h);
+        press(&mut h, &format!("Group on: {LONG_GROUP}"));
+        assert!(matches!(
+            cmds.try_recv(),
+            Ok(Cmd::GroupSet { name, enabled: false }) if name == LONG_GROUP
+        ));
+        answered(&mut h);
+        press(&mut h, "Remove group games");
+        assert!(cmds.try_recv().is_err(), "one click only arms");
+        press(&mut h, "Sure? group games");
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::GroupRemove(n)) if n == "games"));
+        assert!(cmds.try_recv().is_err());
+    }
+
+    #[test]
+    fn group_buttons_are_off_while_a_command_is_pending() {
+        let a = grouped(Lang::En);
+        a.in_flight.set(1);
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        for label in ["Group on: games", "Remove group games"] {
+            assert!(
+                h.get_by_label(label).accesskit_node().is_disabled(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn group_state_follows_the_service_and_goes_with_the_link() {
+        let (worker, tx, _cmds) = worker::detached();
+        let mut a = connected(Lang::En);
+        a.worker = worker;
+        let rules = grouped(Lang::En).rules;
+        tx.send(Msg::State {
+            mode: Mode::BlockList,
+            rules,
+            pending_secs: None,
+            warning: None,
+            pin_problems: Vec::new(),
+            disabled_groups: vec!["games".into()],
+            switched_off: vec![1, 2],
+        })
+        .unwrap();
+        a.drain();
+        assert_eq!(a.disabled_groups, ["games"]);
+        assert_eq!(a.switched_off, [1, 2]);
+        a.pending_group_remove = Some(("games".into(), std::time::Instant::now()));
+        tx.send(Msg::Link(Err("gone".into()))).unwrap();
+        a.drain();
+        assert!(a.disabled_groups.is_empty() && a.switched_off.is_empty());
+        assert!(a.pending_group_remove.is_none());
+    }
+
+    #[test]
+    fn the_form_sends_group_and_schedule_and_is_cleared_when_accepted() {
+        let (worker, tx, cmds) = worker::detached();
+        let mut a = connected(Lang::En);
+        a.worker = worker;
+        a.exe = r"C:\Tools\ngtest-new.exe".into();
+        a.group = " games ".into();
+        a.schedule = ScheduleForm {
+            on: true,
+            days: 0b111_1111,
+            start: "08:00".into(),
+            end: "17:30".into(),
+        };
+        let mut h = harness(TALL, a);
+        h.run_steps(3);
+        // Closed by default; the header says that a schedule is on.
+        assert!(h.query_by_label("Only during these hours").is_none());
+        press(&mut h, "Schedule (on)");
+        h.run_steps(20);
+        assert!(h.query_by_label("Only during these hours").is_some());
+        let offset = model::offset_minutes(local_utc_offset_secs());
+        assert!(h
+            .query_by_label_contains(&model::offset_label(offset))
+            .is_some());
+        press(&mut h, "Sun");
+        press(&mut h, "Block this app");
+        match cmds.try_recv() {
+            Ok(Cmd::Add(r)) => {
+                assert_eq!(r.group.as_deref(), Some("games"));
+                assert_eq!(
+                    r.schedule,
+                    Some(netgate_core::Schedule {
+                        days: 0b011_1111,
+                        start: 480,
+                        end: 1050,
+                        utc_offset: offset,
+                    })
+                );
+            }
+            _ => panic!("expected an add command"),
+        }
+        tx.send(Msg::Done(Ok("rule 5 added".into()))).unwrap();
+        h.run_steps(3);
+        assert!(h.state().group.is_empty());
+        assert_eq!(h.state().schedule, ScheduleForm::default());
+    }
+
+    #[test]
+    fn a_bad_group_or_schedule_is_reported_and_nothing_is_sent() {
+        for (group, start, key) in [
+            ("two words", "08:00", Key::ErrGroupInvalid),
+            ("", "8h", Key::ErrScheduleTime),
+            ("", "17:30", Key::ErrScheduleEmpty),
+        ] {
+            let (worker, _tx, cmds) = worker::detached();
+            let mut a = connected(Lang::En);
+            a.worker = worker;
+            a.exe = r"C:\Tools\ngtest-new.exe".into();
+            a.group = group.into();
+            a.schedule = ScheduleForm {
+                on: true,
+                days: 1,
+                start: start.into(),
+                end: "17:30".into(),
+            };
+            a.submit_rule();
+            assert_eq!(a.notice, Some(Notice::Invalid(key)));
+            assert!(cmds.try_recv().is_err());
+            assert!(a.schedule.on, "the form keeps what was typed");
+        }
+    }
+
+    #[test]
+    fn the_open_schedule_part_fits_in_both_languages_and_sizes() {
+        for (lang, title) in [(Lang::En, "Schedule (on)"), (Lang::Vi, "Lịch (đang bật)")] {
+            for (n, size) in [("big", BIG), ("min", MIN), ("tall", TALL)] {
+                let mut a = grouped(lang);
+                a.schedule.on = true;
+                let mut h = harness(size, a);
+                h.run_steps(3);
+                h.get_by_label(title).click_accesskit();
+                h.run_steps(20);
+                for key in model::DAY_KEYS {
+                    let r = h.get_by_label(tr(lang, key)).rect();
+                    // Inside the left panel.
+                    assert!(r.min.x >= 0.0 && r.max.x < 420.0, "{n} {key:?}: {r:?}");
+                }
+                if let Ok(dir) = std::env::var("NETGATE_UI_SNAPSHOTS") {
+                    let img = h.render().expect("render");
+                    std::fs::create_dir_all(&dir).expect("snapshot dir");
+                    img.save(std::path::Path::new(&dir).join(format!("schedule_{lang:?}_{n}.png")))
+                        .expect("save png");
+                }
+            }
+        }
     }
 
     #[test]

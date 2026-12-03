@@ -63,6 +63,13 @@ pub enum Cmd {
         expect: String,
     },
     Remove(u64),
+    /// Switch every rule of a group on or off.
+    GroupSet {
+        name: String,
+        enabled: bool,
+    },
+    /// Remove every rule of a group.
+    GroupRemove(String),
     SetMode {
         mode: Mode,
         confirm: bool,
@@ -88,6 +95,10 @@ pub enum Msg {
         /// See `Response::State`.
         warning: Option<String>,
         pin_problems: Vec<PinProblem>,
+        /// See `Response::State`.
+        disabled_groups: Vec<String>,
+        /// See `Response::State`.
+        switched_off: Vec<u64>,
     },
     Events(Vec<LoggedEvent>),
     /// The service's list of programs without a rule; never sent for a service that has none.
@@ -143,23 +154,7 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool
             .min(Duration::from_secs(1));
         match cmds.recv_timeout(wait) {
             Ok(cmd) => {
-                let req = match cmd {
-                    Cmd::Panic => Request::Panic,
-                    Cmd::Add(rule) => Request::Add { rule },
-                    Cmd::AddPinned(rule) => Request::AddPinned { rule },
-                    Cmd::Pin { id, expect } => Request::Pin {
-                        id,
-                        expect: Some(expect),
-                    },
-                    Cmd::Remove(id) => Request::Remove { id },
-                    Cmd::SetMode { mode, confirm } => Request::SetMode { mode, confirm },
-                    Cmd::Confirm => Request::ConfirmMode,
-                    Cmd::AppsTrack(on) => Request::AppsTrack { on },
-                    Cmd::AppsIgnore(path) => Request::AppsIgnore { path },
-                    Cmd::AppsUnignore(path) => Request::AppsUnignore { path },
-                    Cmd::AppsClear => Request::AppsClear,
-                };
-                let res = match call(&req) {
+                let res = match call(&request(cmd)) {
                     Ok(Response::Ok { message }) => Ok(message),
                     Ok(Response::Error { message }) => Err(message),
                     Ok(_) => Err(crate::i18n::UNEXPECTED_REPLY.to_string()),
@@ -185,6 +180,8 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool
                     instance,
                     warning,
                     pin_problems,
+                    disabled_groups,
+                    switched_off,
                 }) => {
                     // A new connection or a restarted service (new instance id): sequence
                     // numbers start over, so the old log and cursor are dropped.
@@ -212,6 +209,8 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool
                         pending_secs,
                         warning,
                         pin_problems,
+                        disabled_groups,
+                        switched_off,
                     }) {
                         return;
                     }
@@ -264,6 +263,28 @@ fn run(cmds: Receiver<Cmd>, out: Sender<Msg>, wake: impl Fn(), idle: &AtomicBool
         } else if !connected {
             next_events = now + pace.events;
         }
+    }
+}
+
+/// The pipe request for a command of the UI.
+fn request(cmd: Cmd) -> Request {
+    match cmd {
+        Cmd::Panic => Request::Panic,
+        Cmd::Add(rule) => Request::Add { rule },
+        Cmd::AddPinned(rule) => Request::AddPinned { rule },
+        Cmd::Pin { id, expect } => Request::Pin {
+            id,
+            expect: Some(expect),
+        },
+        Cmd::Remove(id) => Request::Remove { id },
+        Cmd::GroupSet { name, enabled } => Request::GroupSet { name, enabled },
+        Cmd::GroupRemove(name) => Request::GroupRemove { name },
+        Cmd::SetMode { mode, confirm } => Request::SetMode { mode, confirm },
+        Cmd::Confirm => Request::ConfirmMode,
+        Cmd::AppsTrack(on) => Request::AppsTrack { on },
+        Cmd::AppsIgnore(path) => Request::AppsIgnore { path },
+        Cmd::AppsUnignore(path) => Request::AppsUnignore { path },
+        Cmd::AppsClear => Request::AppsClear,
     }
 }
 
@@ -326,6 +347,21 @@ mod tests {
         );
         // A nearer deadline is kept (a poll is never delayed by the clamp).
         assert_eq!(clamp_next(near, now, Duration::from_secs(3)), near);
+    }
+
+    #[test]
+    fn group_commands_become_their_requests() {
+        assert!(matches!(
+            request(Cmd::GroupSet {
+                name: "g".into(),
+                enabled: false
+            }),
+            Request::GroupSet { name, enabled: false } if name == "g"
+        ));
+        assert!(matches!(
+            request(Cmd::GroupRemove("g".into())),
+            Request::GroupRemove { name } if name == "g"
+        ));
     }
 
     #[test]

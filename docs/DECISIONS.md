@@ -414,3 +414,13 @@ Proposal 4 (new-app approval). Designed from three agent reports (event facts, s
 - Own file `apps.json` (config format and `Rule` unchanged), same trust check and DACL as the config, written by the timer thread only: at once for the user's changes, otherwise at most once a minute. No addresses are stored.
 - Not done here: a timed trial of allow-list mode, bulk approval, a check list of essential Windows services, direction of drops, telling netgate's drops from another filter's, UDP. Not verified: a real service run.
 Reverse: revert the PR; delete `apps.json`.
+
+## D40 - Round 7, step 4a: rule groups and weekly schedules
+
+Proposal 5.
+- `Rule.group` (ASCII name, 64) and `Rule.schedule` (day mask, start/end minute, UTC offset), both left out of JSON when unset; an older service refuses a rule that carries them (`deny_unknown_fields`). `Config.disabled_groups` (64) switches groups off; a switch without rules is dropped.
+- The offset is fixed in the schedule: standard users may change the Windows time zone, not the clock. Daylight saving is not followed. Schedules are judged by the wall clock; expiry and the confirm timer keep the monotonic-based clock.
+- One mechanism (`gate`) for rules whose filters come and go (scheduled, grouped, pinned allow): wanted state from expiry, schedule, group, mode and pin verdict; the controller records what is installed, removes before it installs, keeps and reports failures and retries every second. Nothing is installed while an unfinished panic waits, and no permit while allow-list mode is reverting.
+- The group and schedule are part of the duplicate key of import/export; the on/off switch of a group is not exported.
+- Not verified: real WFP behaviour, including whether open connections end when a block window starts.
+Reverse: revert the PR; remove `group`, `schedule` and `disabled_groups` from the config first.

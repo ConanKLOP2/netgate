@@ -2,7 +2,8 @@
 
 use crate::i18n::{self, Key, Lang};
 use netgate_core::{
-    AppId, Direction, EventKind, LoggedEvent, Rule, RuleAction, Scope, SeenProgram,
+    valid_group, AppId, Direction, EventKind, LoggedEvent, Rule, RuleAction, Schedule,
+    ScheduleError, Scope, SeenProgram, ALL_DAYS,
 };
 use std::collections::{BTreeMap, VecDeque};
 
@@ -388,6 +389,187 @@ pub fn build_rule(
     })
 }
 
+/// The optional group field of the add-rule form. Empty means no group.
+pub fn parse_group(text: &str) -> Result<Option<String>, Key> {
+    let t = text.trim();
+    if t.is_empty() {
+        Ok(None)
+    } else if valid_group(t) {
+        Ok(Some(t.to_string()))
+    } else {
+        Err(Key::ErrGroupInvalid)
+    }
+}
+
+/// The schedule part of the add-rule form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleForm {
+    pub on: bool,
+    /// Bit 0 = Monday, as in [`Schedule::days`].
+    pub days: u8,
+    pub start: String,
+    pub end: String,
+}
+
+impl Default for ScheduleForm {
+    fn default() -> Self {
+        Self {
+            on: false,
+            days: ALL_DAYS,
+            start: String::new(),
+            end: String::new(),
+        }
+    }
+}
+
+impl ScheduleForm {
+    /// The schedule to store in the rule, `None` when the box is not ticked.
+    /// `utc_offset_secs` is the current offset of this PC; the rule keeps it.
+    pub fn build(&self, utc_offset_secs: i64) -> Result<Option<Schedule>, Key> {
+        if !self.on {
+            return Ok(None);
+        }
+        let hours = format!("{}-{}", self.start, self.end);
+        let (start, end) = Schedule::parse_hours(&hours).map_err(schedule_error_key)?;
+        let schedule = Schedule {
+            days: self.days,
+            start,
+            end,
+            utc_offset: offset_minutes(utc_offset_secs),
+        };
+        schedule.validate().map_err(schedule_error_key)?;
+        Ok(Some(schedule))
+    }
+}
+
+fn schedule_error_key(e: ScheduleError) -> Key {
+    match e {
+        ScheduleError::Days => Key::ErrScheduleDays,
+        ScheduleError::Time => Key::ErrScheduleTime,
+        ScheduleError::Empty => Key::ErrScheduleEmpty,
+        ScheduleError::Offset => Key::ErrScheduleOffset,
+    }
+}
+
+/// Whole minutes of an offset; a value that does not fit becomes one `validate` refuses.
+pub fn offset_minutes(utc_offset_secs: i64) -> i16 {
+    i16::try_from(utc_offset_secs / 60).unwrap_or(i16::MAX)
+}
+
+/// `UTC+07:00`.
+pub fn offset_label(minutes: i16) -> String {
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let m = minutes.unsigned_abs();
+    format!("UTC{sign}{:02}:{:02}", m / 60, m % 60)
+}
+
+/// Short names of the days, Monday first (the bit order of [`Schedule::days`]).
+pub const DAY_KEYS: [Key; 7] = [
+    Key::DayMon,
+    Key::DayTue,
+    Key::DayWed,
+    Key::DayThu,
+    Key::DayFri,
+    Key::DaySat,
+    Key::DaySun,
+];
+
+/// A schedule as one line of text in the given language, with its own offset from UTC.
+pub fn schedule_label(s: &Schedule, lang: Lang) -> String {
+    let days = if s.days == ALL_DAYS {
+        i18n::tr(lang, Key::EveryDay).to_string()
+    } else {
+        DAY_KEYS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| s.days & (1 << i) != 0)
+            .map(|(_, k)| i18n::tr(lang, *k))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let clock = |m: u16| format!("{:02}:{:02}", m / 60, m % 60);
+    let mut end = clock(s.end);
+    if s.end <= s.start {
+        end = i18n::tr_fmt(lang, Key::NextDay, &[&end]);
+    }
+    format!(
+        "{days}, {}-{end}, {}",
+        clock(s.start),
+        offset_label(s.utc_offset)
+    )
+}
+
+/// Whether `name` is one of the switched-off groups (compared as the service does).
+fn is_off(name: &str, disabled_groups: &[String]) -> bool {
+    disabled_groups.iter().any(|g| g.eq_ignore_ascii_case(name))
+}
+
+/// The hover lines of a rule about its group and schedule, and why it has no effect when the
+/// service says it is `switched_off`. Empty for an ordinary rule.
+pub fn rule_notes(
+    rule: &Rule,
+    disabled_groups: &[String],
+    switched_off: bool,
+    now: u64,
+    lang: Lang,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(g) = &rule.group {
+        notes.push(i18n::tr_fmt(lang, Key::HoverGroup, &[g]));
+    }
+    if let Some(s) = &rule.schedule {
+        notes.push(i18n::tr_fmt(
+            lang,
+            Key::HoverSchedule,
+            &[&schedule_label(s, lang)],
+        ));
+    }
+    if !switched_off {
+        return notes;
+    }
+    let group_off = rule.group.as_deref().filter(|g| is_off(g, disabled_groups));
+    if let Some(g) = group_off {
+        notes.push(i18n::tr_fmt(lang, Key::OffGroup, &[g]));
+    }
+    // With its group on, only the schedule can be the reason (the service's clock decides, so
+    // this PC's view of the window is only asked when the group explains it already).
+    let outside = rule
+        .schedule
+        .is_some_and(|s| group_off.is_none() || !s.active_at(now));
+    if outside {
+        notes.push(i18n::tr(lang, Key::OffSchedule).to_string());
+    }
+    if group_off.is_none() && !outside {
+        notes.push(i18n::tr(lang, Key::OffOther).to_string());
+    }
+    notes
+}
+
+/// A group as listed in the "Groups" part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupInfo {
+    /// The spelling of the first rule that names it.
+    pub name: String,
+    pub rules: usize,
+    pub enabled: bool,
+}
+
+/// The groups the rules name (ignoring ASCII case), sorted by name.
+pub fn groups(rules: &[Rule], disabled_groups: &[String]) -> Vec<GroupInfo> {
+    let mut found: BTreeMap<String, GroupInfo> = BTreeMap::new();
+    for name in rules.iter().filter_map(|r| r.group.as_deref()) {
+        found
+            .entry(name.to_ascii_lowercase())
+            .or_insert_with(|| GroupInfo {
+                name: name.to_string(),
+                rules: 0,
+                enabled: !is_off(name, disabled_groups),
+            })
+            .rules += 1;
+    }
+    found.into_values().collect()
+}
+
 /// Lower-cased exe paths that already have a rule (for marking log rows).
 pub fn ruled_exes(rules: &[Rule]) -> std::collections::HashSet<String> {
     rules
@@ -652,6 +834,127 @@ mod tests {
         let set = ruled_exes(&[rule_for(r"C:\Tools\Curl.EXE"), service]);
         assert_eq!(set.len(), 1);
         assert!(set.contains(r"c:\tools\curl.exe"));
+    }
+
+    #[test]
+    fn group_field_is_optional_and_checked() {
+        assert_eq!(parse_group("  "), Ok(None));
+        assert_eq!(parse_group(" games-1 "), Ok(Some("games-1".into())));
+        for bad in ["two words", "trò-chơi", "a:b", &"g".repeat(65)] {
+            assert_eq!(parse_group(bad), Err(Key::ErrGroupInvalid), "{bad:?}");
+        }
+    }
+
+    fn form(days: u8, start: &str, end: &str) -> ScheduleForm {
+        ScheduleForm {
+            on: true,
+            days,
+            start: start.into(),
+            end: end.into(),
+        }
+    }
+
+    #[test]
+    fn schedule_form_builds_with_the_offset_of_this_pc() {
+        assert_eq!(ScheduleForm::default().build(0), Ok(None));
+        // An unticked box ignores whatever the fields hold.
+        let mut off = form(0, "x", "y");
+        off.on = false;
+        assert_eq!(off.build(0), Ok(None));
+        assert_eq!(
+            form(0b1_0001, " 8:00", "17:30 ").build(7 * 3600),
+            Ok(Some(Schedule {
+                days: 0b1_0001,
+                start: 480,
+                end: 1050,
+                utc_offset: 420,
+            }))
+        );
+        for (f, offset, key) in [
+            (form(0, "08:00", "09:00"), 0, Key::ErrScheduleDays),
+            (form(1, "", ""), 0, Key::ErrScheduleTime),
+            (form(1, "8", "9"), 0, Key::ErrScheduleTime),
+            (form(1, "08:00-09:00", ""), 0, Key::ErrScheduleTime),
+            (form(1, "24:00", "09:00"), 0, Key::ErrScheduleTime),
+            (form(1, "08:00", "00:00"), 0, Key::ErrScheduleTime),
+            (form(1, "08:00", "08:00"), 0, Key::ErrScheduleEmpty),
+            (form(1, "08:00", "09:00"), 15 * 3600, Key::ErrScheduleOffset),
+            (form(1, "08:00", "09:00"), i64::MIN, Key::ErrScheduleOffset),
+        ] {
+            assert_eq!(f.build(offset), Err(key), "{f:?} {offset}");
+        }
+    }
+
+    #[test]
+    fn schedules_and_offsets_read_in_both_languages() {
+        assert_eq!(offset_label(420), "UTC+07:00");
+        assert_eq!(offset_label(-330), "UTC-05:30");
+        let s = form(0b1_0001, "22:00", "06:00")
+            .build(7 * 3600)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            schedule_label(&s, Lang::En),
+            "Mon, Fri, 22:00-06:00 (next day), UTC+07:00"
+        );
+        assert_eq!(
+            schedule_label(&s, Lang::Vi),
+            "T2, T6, 22:00-06:00 (hôm sau), UTC+07:00"
+        );
+        let all = Schedule {
+            days: ALL_DAYS,
+            start: 0,
+            end: 1440,
+            utc_offset: 0,
+        };
+        assert_eq!(
+            schedule_label(&all, Lang::En),
+            "every day, 00:00-24:00, UTC+00:00"
+        );
+    }
+
+    #[test]
+    fn notes_say_why_a_rule_is_off() {
+        let mut r = rule_for(r"C:\a.exe");
+        assert!(rule_notes(&r, &[], false, 0, L).is_empty());
+        r.group = Some("Games".into());
+        let off = vec!["games".to_string()];
+        assert_eq!(rule_notes(&r, &[], false, 0, L), ["Group: Games"]);
+        assert_eq!(
+            rule_notes(&r, &off, true, 0, L),
+            ["Group: Games", "Off: the group Games is switched off."]
+        );
+        // 1 January 1970 00:00 was a Thursday: a Monday-only window is closed then.
+        r.schedule = form(1, "08:00", "09:00").build(0).unwrap();
+        let outside = "Off: outside its schedule.";
+        let both = rule_notes(&r, &off, true, 0, L);
+        assert!(both.iter().any(|n| n == outside), "{both:?}");
+        assert!(both.iter().any(|n| n.contains("switched off")), "{both:?}");
+        let only = rule_notes(&r, &[], true, 0, L);
+        assert!(only.iter().any(|n| n == outside), "{only:?}");
+        assert!(!only.iter().any(|n| n.contains("switched off")), "{only:?}");
+        // Inside the window with the group off: the group alone is the reason.
+        let monday = 4 * 86_400 + 8 * 3600;
+        let group = rule_notes(&r, &off, true, monday, L);
+        assert!(!group.iter().any(|n| n == outside), "{group:?}");
+        let unknown = rule_notes(&rule_for(r"C:\a.exe"), &[], true, 0, Lang::Vi);
+        assert_eq!(unknown, ["Đang tắt."]);
+    }
+
+    #[test]
+    fn groups_are_counted_ignoring_case() {
+        let mut a = rule_for(r"C:\a.exe");
+        a.group = Some("work".into());
+        let mut b = rule_for(r"C:\b.exe");
+        b.group = Some("Games".into());
+        let mut c = rule_for(r"C:\c.exe");
+        c.group = Some("games".into());
+        let g = groups(&[a, b, c, rule_for(r"C:\d.exe")], &["GAMES".into()]);
+        let seen: Vec<_> = g
+            .iter()
+            .map(|g| (g.name.as_str(), g.rules, g.enabled))
+            .collect();
+        assert_eq!(seen, [("Games", 2, false), ("work", 1, true)]);
     }
 
     #[test]
