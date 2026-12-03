@@ -4,7 +4,9 @@
 //! A list comes from somewhere else, so it must not be able to cut the machine off or take the
 //! local network away: entries that touch private, loopback, link-local or multicast space are
 //! skipped, very wide entries are skipped, and a list that covers a large share of the internet
-//! is refused. The fixed permits (loopback, DHCP, DNS) outrank these rules anyway.
+//! is refused. The wfp layer never lets these filters cover port 53, so name lookups keep working
+//! even when the list names the resolver in use. (The fixed permits only exist in allow-list
+//! mode.)
 
 use crate::addr::{AddrSpec, MAX_ADDRS};
 use crate::rule::{AppId, Direction, Rule, RuleAction, Scope};
@@ -21,9 +23,10 @@ pub const GROUP_PREFIX: &str = "bl.";
 /// Widest entry: an IPv4 /8, an IPv6 /16.
 const MAX_V4_SIZE: u128 = 1 << 24;
 const MAX_V6_SIZE: u128 = 1 << 112;
-/// Most of each address space one list may cover: a quarter of IPv4, an eighth of IPv6.
+/// Most of each address space one list may cover: a quarter of IPv4, and for IPv6 an eighth of
+/// the global unicast space `2000::/3` (the only part that is really in use).
 const MAX_V4_TOTAL: u128 = 1 << 30;
-const MAX_V6_TOTAL: u128 = 1 << 125;
+const MAX_V6_TOTAL: u128 = 1 << 122;
 
 /// Space no list may block, as (first, prefix length).
 const RESERVED_V4: [(u32, u8); 9] = [
@@ -145,7 +148,7 @@ impl fmt::Display for ListError {
             Self::Nothing => write!(f, "the list has no usable address"),
             Self::CoversTooMuch => write!(
                 f,
-                "the list covers more than a quarter of IPv4 or an eighth of IPv6: refused"
+                "the list covers more than a quarter of IPv4 or an eighth of the global IPv6 space: refused"
             ),
         }
     }
@@ -304,6 +307,18 @@ mod tests {
         // 70 blocks of /8 are more than a quarter of IPv4.
         let sweeping: String = (11..81).map(|i| format!("{i}.0.0.0/8\n")).collect();
         assert_eq!(parse(&sweeping), Err(ListError::CoversTooMuch));
+    }
+
+    #[test]
+    fn many_ipv6_blocks_cannot_take_all_of_global_unicast() {
+        let sweeping: String = (0x2000..0x4000u32)
+            .map(|i| format!("{i:x}::/16\n"))
+            .collect();
+        assert_eq!(parse(&sweeping), Err(ListError::CoversTooMuch));
+        let some: String = (0x2000..0x2040u32)
+            .map(|i| format!("{i:x}::/16\n"))
+            .collect();
+        assert!(parse(&some).is_ok());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! IPC protocol (one JSON object per line over the local named pipe) and the pure controller that
 //! applies requests to the config through an [`Enforcer`]. No Windows dependency.
 
-use crate::config::{Config, Mode, MAX_PINNED};
+use crate::config::{address_count, Config, Mode, MAX_PINNED, MAX_TOTAL_ADDRS};
 use crate::discovery::{AppBook, SeenProgram};
 use crate::events::{EventLog, LoggedEvent};
 use crate::gate::{managed, Filters, Installed};
@@ -240,6 +240,10 @@ pub struct Controller<E: Enforcer> {
     pub apps: AppBook,
     /// Sequence number of the last event moved into `apps`.
     pub(crate) events_read: u64,
+}
+
+fn too_many_addresses() -> String {
+    format!("the rules may name at most {MAX_TOTAL_ADDRS} addresses together: remove some (a blocklist?) first")
 }
 
 /// What this version can actually enforce. Everything else is refused, never silently stored.
@@ -857,6 +861,12 @@ impl<E: Enforcer> Controller<E> {
         s
     }
 
+    /// Whether adding `new` would name more addresses than all rules may.
+    fn addresses_over(&self, new: &[Rule]) -> bool {
+        let added = address_count(new);
+        added > 0 && address_count(&self.cfg.rules).saturating_add(added) > MAX_TOTAL_ADDRS
+    }
+
     /// The program file `req` needs the digest of. The service reads it before it hands the
     /// request to [`Self::handle`], without holding the controller.
     pub fn path_to_read(&self, req: &Request) -> Option<String> {
@@ -898,6 +908,14 @@ impl<E: Enforcer> Controller<E> {
             // A rule that is already over would be reported as added and vanish at the next tick.
             Request::Add { rule } | Request::AddPinned { rule } if rule.is_expired(now) => {
                 Response::err("rule has already expired (its end time is in the past)")
+            }
+            Request::Add { rule } | Request::AddPinned { rule }
+                if self.addresses_over(std::slice::from_ref(&rule)) =>
+            {
+                Response::err(too_many_addresses())
+            }
+            Request::Import { rules } if self.addresses_over(&rules) => {
+                Response::err(too_many_addresses())
             }
             Request::Add { rule } => match self.add_rule(rule, false, now) {
                 Ok(id) => {

@@ -286,9 +286,32 @@ mod winhttp {
     }
 }
 
+/// Longest wait for a whole download. A synchronous read returns only when its buffer is full or
+/// the answer ends, so a server that trickles could outlast every per-step timeout.
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs `work` on a thread of its own and gives up after `limit`; the command then ends, and the
+/// abandoned thread with it.
+fn within<T: Send + 'static>(
+    limit: std::time::Duration,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    rx.recv_timeout(limit).unwrap_or_else(|_| {
+        Err(format!(
+            "the download took longer than {} s",
+            limit.as_secs()
+        ))
+    })
+}
+
 /// The text at an `https://` URL.
 pub fn download(url: &str) -> Result<String, String> {
-    let body = winhttp::get(&parse_url(url)?)?;
+    let url = parse_url(url)?;
+    let body = within(DEADLINE, move || winhttp::get(&url))?;
     String::from_utf8(body).map_err(|_| "the downloaded list is not UTF-8 text".into())
 }
 
@@ -302,6 +325,16 @@ mod tests {
             port,
             path: path.into(),
         }
+    }
+
+    #[test]
+    fn a_download_that_never_ends_is_given_up() {
+        let (_keep, wait) = std::sync::mpsc::channel::<()>();
+        let r: Result<(), String> = within(std::time::Duration::from_millis(50), move || {
+            let _ = wait.recv();
+            Ok(())
+        });
+        assert!(r.unwrap_err().contains("longer than"));
     }
 
     #[test]

@@ -231,6 +231,26 @@ fn refuse_permit_for_every_application(target: &Target) -> Result<(), WfpError> 
     Ok(())
 }
 
+const DNS_PORT: u16 = 53;
+
+/// The conditions of a rule for every application, with the remote port narrowed so that it
+/// never covers DNS: in block-list mode no fixed permit outranks these filters, and a list that
+/// names the resolver in use must not take name lookups away from the whole machine. Two port
+/// conditions on one filter are alternatives.
+fn without_dns(
+    mut conditions: Vec<ScopeCondition>,
+    ports: Option<(u16, u16)>,
+) -> Vec<ScopeCondition> {
+    conditions.retain(|c| !matches!(c, ScopeCondition::RemotePort(..)));
+    let (lo, hi) = ports.unwrap_or((0, u16::MAX));
+    for (a, b) in [(lo, hi.min(DNS_PORT - 1)), (lo.max(DNS_PORT + 1), hi)] {
+        if a <= b {
+            conditions.push(ScopeCondition::RemotePort(a, b));
+        }
+    }
+    conditions
+}
+
 /// The layers one rule gets a filter on, each with the conditions its scope adds there. Pure.
 /// A layer whose family cannot match the scope gets none.
 ///
@@ -265,6 +285,11 @@ fn plan_filters(
             ));
         }
     }
+    if every_app && scope.remote_port == Some((DNS_PORT, DNS_PORT)) {
+        return Err(WfpError::Refused(
+            "name lookups (port 53) cannot be blocked for every application",
+        ));
+    }
     let wanted = |layer: PermitLayer| match layer {
         PermitLayer::ConnectV4 | PermitLayer::ConnectV6 => matches!(dir, Dir::Outbound | Dir::Both),
         PermitLayer::RecvAcceptV4 | PermitLayer::RecvAcceptV6 => {
@@ -281,6 +306,13 @@ fn plan_filters(
                 Family::V4
             };
             scope_conditions(scope, family).map(|c| (layer, c))
+        })
+        .map(|(layer, c)| {
+            if every_app {
+                (layer, without_dns(c, scope.remote_port))
+            } else {
+                (layer, c)
+            }
         })
         // Checked on the conditions themselves, not inferred from the scope.
         .filter(|(_, c)| !every_app || c.iter().any(|c| matches!(c, ScopeCondition::RemoteAddr(_))))
@@ -988,6 +1020,35 @@ fn addr_condition(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_rule_for_every_application_never_covers_port_53() {
+        let mut scope = Scope {
+            remote_addr: vec!["8.8.8.8".parse().unwrap()],
+            ..Scope::default()
+        };
+        let ports = |s: &Scope| -> Vec<(u16, u16)> {
+            let plan = plan_filters(true, false, Dir::Outbound, s).unwrap();
+            plan[0]
+                .1
+                .iter()
+                .filter_map(|c| match c {
+                    ScopeCondition::RemotePort(a, b) => Some((*a, *b)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(ports(&scope), vec![(0, 52), (54, 65535)]);
+        scope.protocol = netgate_core::Protocol::Udp;
+        scope.remote_port = Some((50, 60));
+        assert_eq!(ports(&scope), vec![(50, 52), (54, 60)]);
+        scope.remote_port = Some((53, 54));
+        assert_eq!(ports(&scope), vec![(54, 54)]);
+        scope.remote_port = Some((53, 53));
+        assert!(plan_filters(true, false, Dir::Outbound, &scope).is_err());
+        // A rule of one program may block it.
+        assert!(plan_filters(false, false, Dir::Outbound, &scope).is_ok());
+    }
+
     fn f(id: u64, permit: bool) -> FilterInfo {
         FilterInfo {
             id,
@@ -1061,7 +1122,14 @@ mod tests {
         assert_eq!(layers(&both), PermitLayer::ALL.to_vec());
         for (layer, conds) in &both {
             assert!(
-                matches!(&conds[..], [ScopeCondition::RemoteAddr(a)] if a.is_v4() != layer.is_v6()),
+                matches!(
+                    &conds[..],
+                    [
+                        ScopeCondition::RemoteAddr(a),
+                        ScopeCondition::RemotePort(0, 52),
+                        ScopeCondition::RemotePort(54, u16::MAX)
+                    ] if a.is_v4() != layer.is_v6()
+                ),
                 "{layer:?}: {conds:?}"
             );
         }

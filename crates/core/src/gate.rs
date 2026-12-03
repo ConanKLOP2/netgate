@@ -6,7 +6,7 @@
 //! [`Controller::reconcile`] adds or removes filters; a failure is kept and retried.
 
 use crate::blocklist::{covers_too_much, ListError, GROUP_PREFIX};
-use crate::config::{Mode, MAX_DISABLED_GROUPS};
+use crate::config::{address_count, Mode, MAX_DISABLED_GROUPS, MAX_TOTAL_ADDRS};
 use crate::proto::{Controller, Enforcer, Response};
 use crate::rule::{valid_group, AppId, Rule, RuleAction};
 use crate::transfer::MAX_RULES;
@@ -418,6 +418,12 @@ impl<E: Enforcer> Controller<E> {
         {
             return Err(format!(
                 "group {name} holds other rules too: it is not replaced"
+            ));
+        }
+        let others = self.cfg.rules.iter().filter(|r| !members.contains(&r.id));
+        if address_count(others).saturating_add(address_count(rules)) > MAX_TOTAL_ADDRS {
+            return Err(format!(
+                "the rules may name at most {MAX_TOTAL_ADDRS} addresses together: this list does not fit"
             ));
         }
         if covers_too_much(rules.iter().flat_map(|r| &r.scope.remote_addr)) {
@@ -866,6 +872,35 @@ mod tests {
         replace(&mut c, list(&["5.6.7.8"]));
         assert!(c.enforcer.live.is_empty());
         assert!(c.cfg.is_group_disabled("bl.x"));
+    }
+
+    #[test]
+    fn all_rules_together_name_a_bounded_number_of_addresses() {
+        let big = |from: u32, n: u32| {
+            let entries: Vec<crate::addr::AddrSpec> = (from..from + n)
+                .map(|i| crate::addr::AddrSpec::Single(std::net::Ipv4Addr::from(i).into()))
+                .collect();
+            crate::blocklist::rules_for("bl.x", &entries)
+        };
+        let mut c = ctl();
+        let (resp, _) = replace(&mut c, big(0x0B00_0000, 10_000));
+        assert!(matches!(resp, Response::Ok { .. }), "{resp:?}");
+        // Replacing a full list by another full one fits: the old one does not count.
+        let (resp, _) = replace(&mut c, big(0x0C00_0000, 10_000));
+        assert!(matches!(resp, Response::Ok { .. }), "{resp:?}");
+        let (resp, changed) = replace(&mut c, big(0x0D00_0000, MAX_TOTAL_ADDRS as u32 + 1));
+        assert!(!changed && matches!(resp, Response::Error { .. }));
+        let mut extra = big(0x0E00_0000, 10_001);
+        for r in &mut extra {
+            r.group = None;
+        }
+        let (resp, changed) = c.handle(Request::Import { rules: extra }, 0);
+        assert!(
+            !changed && matches!(resp, Response::Error { .. }),
+            "{resp:?}"
+        );
+        let reply = serde_json::to_string(&c.handle(Request::List, 0).0).unwrap();
+        assert!(reply.len() < crate::proto::MAX_REPLY);
     }
 
     #[test]

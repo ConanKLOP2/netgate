@@ -4,8 +4,9 @@
 //! Importing is all-or-nothing: one bad rule rejects the whole file. Rule ids in a file are ignored
 //! (the config assigns fresh ones), and the file never carries mode, `next_id` or other machine state.
 
+use crate::blocklist::GROUP_PREFIX;
 use crate::config::Config;
-use crate::rule::Rule;
+use crate::rule::{AppId, Rule};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -67,7 +68,16 @@ pub fn rule_key(r: &Rule) -> String {
     .to_ascii_lowercase()
 }
 
-/// Pretty JSON of the rules only. Ids, mode and `next_id` are left out; expiry is exported as is.
+/// A rule of an address blocklist. Lists are not exported: they are large, and they are loaded
+/// again from their source.
+pub fn is_blocklist_rule(r: &Rule) -> bool {
+    matches!(r.app, AppId::Any)
+        && r.group
+            .as_deref()
+            .is_some_and(|g| g.starts_with(GROUP_PREFIX))
+}
+
+/// Pretty JSON of the rules only (blocklists left out, see [`is_blocklist_rule`]). Ids, mode and `next_id` are left out; expiry is exported as is.
 /// The controller may hold a temporary and a permanent rule for the same app (D24), but a file with
 /// two rules of one key is refused by `import_rules`: only the one that lasts longest is written.
 /// Fails when the text would be larger than `import_rules` accepts (a backup that cannot be
@@ -75,7 +85,12 @@ pub fn rule_key(r: &Rule) -> String {
 pub fn export_rules(cfg: &Config) -> Result<String, TransferError> {
     // Per key: index of the first rule that reaches the longest expiry.
     let mut best: HashMap<String, (usize, u64)> = HashMap::new();
-    for (i, r) in cfg.rules.iter().enumerate() {
+    for (i, r) in cfg
+        .rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !is_blocklist_rule(r))
+    {
         let lasts = r.expires_at.unwrap_or(u64::MAX);
         let e = best.entry(rule_key(r)).or_insert((i, lasts));
         if lasts > e.1 {
@@ -157,7 +172,7 @@ pub fn import_rules(text: &str, now: u64) -> Result<Vec<Rule>, TransferError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rule::{AppId, Direction, RuleAction, Scope};
+    use crate::rule::{Direction, RuleAction, Scope};
 
     fn rule(p: &str) -> Rule {
         Rule {
@@ -196,6 +211,17 @@ mod tests {
         assert_eq!(got[1].expires_at, Some(5_000));
         assert_eq!(got[0].app, cfg.rules[0].app);
         assert!(got.iter().all(|r| r.id == 0));
+    }
+
+    #[test]
+    fn blocklists_are_not_exported() {
+        let mut cfg = Config::default();
+        cfg.add(rule("C:\\a.exe")).unwrap();
+        for r in crate::blocklist::rules_for("bl.x", &["1.2.3.4".parse().unwrap()]) {
+            cfg.add(r).unwrap();
+        }
+        let got = import_rules(&export_rules(&cfg).unwrap(), 0).unwrap();
+        assert_eq!(got.len(), 1);
     }
 
     #[test]

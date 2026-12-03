@@ -190,18 +190,16 @@ fn change_lines(sign: char, what: &str, items: &[String]) -> Vec<String> {
     out
 }
 
-/// The source as one argument of the printed command.
-fn quoted(source: &str) -> String {
-    let shown = safe_path(source);
+/// The source as one argument of the printed command, or `None` when no spelling is safe to paste
+/// into both cmd and PowerShell (each expands or splits something the other leaves alone).
+fn quoted(source: &str) -> Option<String> {
     let plain = |c: char| c.is_alphanumeric() || "-_./\\:".contains(c);
-    if shown.chars().all(plain) {
-        shown
-    } else if shown.contains(['$', '`', '"']) {
-        // PowerShell expands the first two inside double quotes.
-        format!("'{}'", shown.replace('\'', "''"))
-    } else {
-        format!("\"{shown}\"")
+    if source.chars().all(plain) {
+        return Some(source.to_string());
     }
+    // Inside double quotes these are literal in both shells.
+    let literal = |c: char| plain(c) || " ?=&|<>()#+,;@~{}[]'*".contains(c);
+    source.chars().all(literal).then(|| format!("\"{source}\""))
 }
 
 /// SHA-256 as 64 lower-case hex digits (Windows CNG).
@@ -337,11 +335,13 @@ pub fn run_update(
     }
     if !opts.yes {
         say("Nothing was changed. These addresses would be blocked for EVERY application. To apply exactly this list:".into())?;
-        return say(format!(
-            "  netgate blocklist update {} {} --sha256 {digest} --yes",
-            opts.name,
-            quoted(&opts.source)
-        ));
+        return say(match quoted(&opts.source) {
+            Some(source) => format!(
+                "  netgate blocklist update {} {source} --sha256 {digest} --yes",
+                opts.name
+            ),
+            None => format!("  run the same command again and add: --sha256 {digest} --yes"),
+        });
     }
     match call(&request)? {
         Response::Ok { message } => say(message),
@@ -512,11 +512,29 @@ mod tests {
     }
 
     #[test]
-    fn the_source_is_quoted_when_needed() {
-        assert_eq!(quoted(r"C:\lists\a.txt"), r"C:\lists\a.txt");
-        assert_eq!(quoted(r"C:\my lists\a.txt"), "\"C:\\my lists\\a.txt\"");
-        assert_eq!(quoted("https://e.com/l?a&b"), "\"https://e.com/l?a&b\"");
-        assert_eq!(quoted("https://e.com/$x'"), "'https://e.com/$x'''");
+    fn a_command_is_only_printed_when_it_is_safe_to_paste() {
+        assert_eq!(
+            quoted(r"C:\lists\a.txt").as_deref(),
+            Some(r"C:\lists\a.txt")
+        );
+        assert_eq!(
+            quoted(r"C:\my lists\a.txt").as_deref(),
+            Some("\"C:\\my lists\\a.txt\"")
+        );
+        assert_eq!(
+            quoted("https://e.com/l?a&b").as_deref(),
+            Some("\"https://e.com/l?a&b\"")
+        );
+        for bad in [
+            "https://e.com/$x",
+            "https://e.com/`x",
+            "https://e.com/%41",
+            "C:\\a!b.txt",
+            "a\"b",
+            "a\u{202e}b",
+        ] {
+            assert_eq!(quoted(bad), None, "{bad:?}");
+        }
     }
 
     #[cfg(windows)]

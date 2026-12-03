@@ -25,7 +25,7 @@ mod lists;
 use netgate_core::client::call;
 use netgate_core::discovery::SeenProgram;
 use netgate_core::proto::{Request, Response, MAX_REQUEST};
-use netgate_core::transfer::{export_rules, import_rules, MAX_BYTES};
+use netgate_core::transfer::{export_rules, import_rules, is_blocklist_rule, MAX_BYTES};
 use netgate_core::{
     is_deceptive, safe_path, valid_group, AddrSpec, AppId, Config, Direction, Mode, PinKind,
     PinProblem, Protocol, Rule, RuleAction, RuleError, Schedule, ScheduleError, Scope, ALL_DAYS,
@@ -722,6 +722,12 @@ fn export(args: &[String]) {
         Ok(t) => t + "\n",
         Err(e) => die(format!("cannot export: {e}")),
     };
+    let lists = cfg.rules.iter().filter(|r| is_blocklist_rule(r)).count();
+    if lists > 0 {
+        eprintln!(
+            "note: {lists} blocklist rule(s) are not exported; load the lists again with `netgate blocklist update`"
+        );
+    }
     match file {
         None => print!("{text}"),
         Some(f) => {
@@ -737,7 +743,7 @@ fn export(args: &[String]) {
                 .open(f)
                 .and_then(|mut h| std::io::Write::write_all(&mut h, text.as_bytes()));
             match res {
-                Ok(()) => println!("exported {} rule(s) to {f}", cfg.rules.len()),
+                Ok(()) => println!("exported {} rule(s) to {f}", cfg.rules.len() - lists),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     die(format!("{f} exists, use --force to overwrite"))
                 }
