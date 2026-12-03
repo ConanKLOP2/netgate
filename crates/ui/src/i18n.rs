@@ -1,6 +1,6 @@
 //! Translations and language choice. No egui types. English is the fallback for everything unknown.
 //!
-//! Adding a language: add a `Lang` variant (plus its entries in `Lang::ALL`, `code`, `native_name`,
+//! Adding a language: add a `Lang` variant (plus its entries in `Lang::ALL`, `native_name`,
 //! `lang_from_langid`) and one column to the `strings!` table below; the "every key has text in every
 //! language" test then guards the table.
 
@@ -872,8 +872,6 @@ mod tests {
 
     #[test]
     fn program_list_messages_are_translated() {
-        // The messages come from the real controller where it can produce them, so a changed
-        // wording in core is noticed here.
         for m in [
             "tracking of programs without a rule is on",
             "tracking of programs without a rule is off",
@@ -891,6 +889,7 @@ mod tests {
             describe_error(Lang::Vi, "at most 256 programs can be ignored"),
             "Lỗi: Chỉ có thể bỏ qua tối đa 256 chương trình"
         );
+        // These come from the real code in core, so a changed wording there is noticed here.
         let mut book = netgate_core::AppBook::default();
         for raw in [book.ignore(r"C:\a.exe"), book.unignore(r"C:\a.exe")] {
             let raw = raw.expect_err("nothing is listed");

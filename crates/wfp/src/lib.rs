@@ -384,14 +384,15 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    fn open(dynamic: bool) -> Result<Self, WfpError> {
+    /// Session whose objects vanish when this value is dropped or the process exits.
+    pub fn open_dynamic() -> Result<Self, WfpError> {
         if !is_elevated() {
             return Err(WfpError::NotElevated);
         }
-        let mut session: FWPM_SESSION0 = FWPM_SESSION0::default();
-        if dynamic {
-            session.flags = FWPM_SESSION_FLAG_DYNAMIC;
-        }
+        let mut session = FWPM_SESSION0 {
+            flags: FWPM_SESSION_FLAG_DYNAMIC,
+            ..Default::default()
+        };
         let name = wide("netgate session");
         session.displayData.name = PWSTR(name.as_ptr().cast_mut());
         let mut handle = HANDLE::default();
@@ -407,16 +408,6 @@ impl Engine {
         };
         check("FwpmEngineOpen0", rc)?;
         Ok(Self { handle })
-    }
-
-    /// Session whose objects vanish when this value is dropped or the process exits.
-    pub fn open_dynamic() -> Result<Self, WfpError> {
-        Self::open(true)
-    }
-
-    /// Normal session, for listing and for the panic button.
-    pub fn open_standard() -> Result<Self, WfpError> {
-        Self::open(false)
     }
 
     /// Create our provider and sublayer if they do not exist yet.
@@ -484,15 +475,10 @@ impl Engine {
         Ok(ids)
     }
 
-    /// Permit one executable (an allow rule). Only meaningful while block-all is installed, see
-    /// [`Engine::enter_allow_list`]. Same path checks and scope handling as [`Engine::block_exe`];
-    /// the filters carry the explicit weight [`WEIGHT_ALLOW_RULE`].
-    pub fn allow_exe(&self, path: &str, dir: Dir, scope: &Scope) -> Result<Vec<u64>, WfpError> {
-        self.allow(&Target::Exe(path.to_string()), dir, scope)
-    }
-
-    /// Permit an exe, a service or a package; see [`Engine::allow_exe`]. [`Target::Any`] is
-    /// refused.
+    /// Permit an exe, a service or a package (an allow rule). Only meaningful while block-all is
+    /// installed, see [`Engine::enter_allow_list`]. Same path checks and scope handling as
+    /// [`Engine::block_exe`]; the filters carry the explicit weight [`WEIGHT_ALLOW_RULE`].
+    /// [`Target::Any`] is refused.
     pub fn allow(&self, target: &Target, dir: Dir, scope: &Scope) -> Result<Vec<u64>, WfpError> {
         refuse_permit_for_every_application(target)?;
         let (clean, app) = prepare(target)?;
@@ -792,14 +778,6 @@ impl Engine {
             Some(e) => Err(e),
             None => Ok(out),
         }
-    }
-
-    /// Delete one filter by id (only ids we created are ever passed in).
-    pub fn remove_filter(&self, id: u64) -> Result<(), WfpError> {
-        // SAFETY: plain call on a valid handle.
-        check("FwpmFilterDeleteById0", unsafe {
-            FwpmFilterDeleteById0(self.handle, id)
-        })
     }
 
     /// Panic button: delete every filter of ours, then our sublayer and provider.

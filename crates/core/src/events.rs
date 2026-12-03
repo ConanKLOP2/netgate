@@ -97,10 +97,6 @@ impl EventLog {
     pub fn last_seq(&self) -> u64 {
         self.next
     }
-
-    pub fn clear(&mut self) {
-        self.items.clear();
-    }
 }
 
 #[cfg(test)]

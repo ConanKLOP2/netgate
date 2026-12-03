@@ -16,13 +16,11 @@ use std::io::{self, BufRead};
 use std::sync::{Arc, Mutex};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\netgate";
-/// Longest accepted message line. Untrusted input: reading never allocates more than this.
-pub const MAX_LINE: usize = 64 * 1024;
 /// Largest request line the service accepts: an import of the maximum 5000 rules fits (a normal
 /// request is a few hundred bytes). The pipe is restricted to SYSTEM and Administrators.
 pub const MAX_REQUEST: usize = 4 * 1024 * 1024;
-/// Largest reply line a client accepts (replies carry the whole rule list or up to 500 events,
-/// which can pass [`MAX_LINE`]); the service never sends more and answers with an error instead.
+/// Largest reply line a client accepts (replies carry the whole rule list or up to 500 events);
+/// the service never sends more and answers with an error instead.
 pub const MAX_REPLY: usize = 4 * 1024 * 1024;
 /// Seconds the user has to confirm allow-list mode before the service reverts to block-list.
 pub const ALLOW_LIST_CONFIRM_SECS: u64 = 60;
@@ -175,12 +173,8 @@ impl Response {
     }
 }
 
-/// Reads one line of at most [`MAX_LINE`] bytes (without the newline). `Ok(None)` on clean EOF.
-pub fn read_line_limited(r: &mut impl BufRead) -> io::Result<Option<String>> {
-    read_line_max(r, MAX_LINE)
-}
-
-/// Like [`read_line_limited`] with an explicit limit (the client uses [`MAX_REPLY`]).
+/// Reads one line of at most `max` bytes (without the newline). `Ok(None)` on clean EOF.
+/// For untrusted input: a longer line is an error and is not buffered.
 pub fn read_line_max(r: &mut impl BufRead, max: usize) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
@@ -256,7 +250,7 @@ pub struct Controller<E: Enforcer> {
     panic_failed: bool,
     /// Why allow-list mode could not be entered at start although it was asked for.
     startup_issue: Option<String>,
-    /// Verdict and filter state of every pinned rule.
+    /// Verdict of every pinned rule.
     pub(crate) pins: Pins,
     /// What is installed for the rules whose filters come and go (see `gate`).
     pub(crate) filters: Filters,
@@ -2043,19 +2037,26 @@ pub(crate) mod tests {
 
     #[test]
     fn line_reader_limits() {
+        const SMALL: usize = 64 * 1024;
         let mut ok = Cursor::new(b"abc\ndef".to_vec());
-        assert_eq!(read_line_limited(&mut ok).unwrap().as_deref(), Some("abc"));
-        assert_eq!(read_line_limited(&mut ok).unwrap().as_deref(), Some("def"));
-        assert_eq!(read_line_limited(&mut ok).unwrap(), None);
-        let mut big = Cursor::new(vec![b'x'; MAX_LINE + 1]);
-        assert!(read_line_limited(&mut big).is_err());
+        assert_eq!(
+            read_line_max(&mut ok, SMALL).unwrap().as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            read_line_max(&mut ok, SMALL).unwrap().as_deref(),
+            Some("def")
+        );
+        assert_eq!(read_line_max(&mut ok, SMALL).unwrap(), None);
+        let mut big = Cursor::new(vec![b'x'; SMALL + 1]);
+        assert!(read_line_max(&mut big, SMALL).is_err());
         // A longer reply line is fine for the client limit, but not beyond it.
-        let mut long = Cursor::new(vec![b'y'; MAX_LINE + 10]);
+        let mut long = Cursor::new(vec![b'y'; SMALL + 10]);
         assert!(read_line_max(&mut long, MAX_REPLY).is_ok());
         let mut huge = Cursor::new(vec![b'y'; MAX_REPLY + 1]);
         assert!(read_line_max(&mut huge, MAX_REPLY).is_err());
         let mut bad = Cursor::new(vec![0xff, b'\n']);
-        assert!(read_line_limited(&mut bad).is_err());
+        assert!(read_line_max(&mut bad, SMALL).is_err());
     }
 
     #[test]
@@ -2163,7 +2164,7 @@ pub(crate) mod tests {
         c.not_enforced = 0;
         let (r, _) = c.handle(Request::List, 0);
         assert!(matches!(r, Response::State { warning: None, .. }));
-        // An older client's JSON without the field still parses.
+        // An older service's JSON without the field still parses.
         let old = r#"{"status":"state","mode":"block_list","rules":[]}"#;
         assert!(serde_json::from_str::<Response>(old).is_ok());
     }

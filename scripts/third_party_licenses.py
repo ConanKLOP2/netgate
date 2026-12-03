@@ -6,7 +6,6 @@ Needs cargo on PATH and the repository root as the working directory.
 """
 import json
 import subprocess
-import sys
 
 raw = subprocess.run(
     ["cargo", "metadata", "--format-version", "1", "--locked"],
@@ -31,4 +30,3 @@ for name, version, lic, repo in rows:
         missing += 1
 print()
 print(f"{len(rows)} crates, {missing} without a licence field")
-sys.exit(0)

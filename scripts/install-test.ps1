@@ -61,7 +61,7 @@ try {
     Check 'upgrade stopped the running service and replaced the binaries' ($svc.HasExited -and (Test-Path "$inst\netgate-service.exe") -and $o -match 'Installed to') $o
 
     # 5. a link as data folder is refused
-    $o = Try-Run { Remove-Item -LiteralPath $data -Recurse -Force }
+    [void](Try-Run { Remove-Item -LiteralPath $data -Recurse -Force })
     $target = Join-Path $root 'elsewhere'; New-Item -ItemType Directory -Force -Path $target | Out-Null
     cmd /c mklink /J "$data" "$target" | Out-Null
     $e = Try-Run { & $install -SourceDir $src -InstallDir $inst }
