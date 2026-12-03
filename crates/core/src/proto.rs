@@ -613,7 +613,13 @@ impl<E: Enforcer> Controller<E> {
                 skipped = skipped.saturating_add(1);
                 continue;
             }
-            match self.add_rule(rule, false, now) {
+            // Checked after duplicates and expired rules were skipped: they add nothing.
+            let done = if self.addresses_over(std::slice::from_ref(&rule)) {
+                Err(too_many_addresses())
+            } else {
+                self.add_rule(rule, false, now)
+            };
+            match done {
                 Ok(id) => added.push(id),
                 Err(e) => {
                     let mut stuck = 0usize;
@@ -912,9 +918,6 @@ impl<E: Enforcer> Controller<E> {
             Request::Add { rule } | Request::AddPinned { rule }
                 if self.addresses_over(std::slice::from_ref(&rule)) =>
             {
-                Response::err(too_many_addresses())
-            }
-            Request::Import { rules } if self.addresses_over(&rules) => {
                 Response::err(too_many_addresses())
             }
             Request::Add { rule } => match self.add_rule(rule, false, now) {

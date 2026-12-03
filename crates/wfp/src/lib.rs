@@ -285,7 +285,7 @@ fn plan_filters(
             ));
         }
     }
-    if every_app && scope.remote_port == Some((DNS_PORT, DNS_PORT)) {
+    if every_app && dir != Dir::Inbound && scope.remote_port == Some((DNS_PORT, DNS_PORT)) {
         return Err(WfpError::Refused(
             "name lookups (port 53) cannot be blocked for every application",
         ));
@@ -308,7 +308,10 @@ fn plan_filters(
             scope_conditions(scope, family).map(|c| (layer, c))
         })
         .map(|(layer, c)| {
-            if every_app {
+            // Outbound only. Name lookups are connections this machine opens; excluding the
+            // port on the receive layers would let a listed host in by sending from port 53.
+            let outbound = matches!(layer, PermitLayer::ConnectV4 | PermitLayer::ConnectV6);
+            if every_app && outbound {
                 (layer, without_dns(c, scope.remote_port))
             } else {
                 (layer, c)
@@ -1045,6 +1048,8 @@ mod tests {
         assert_eq!(ports(&scope), vec![(54, 54)]);
         scope.remote_port = Some((53, 53));
         assert!(plan_filters(true, false, Dir::Outbound, &scope).is_err());
+        assert!(plan_filters(true, false, Dir::Both, &scope).is_err());
+        assert!(plan_filters(true, false, Dir::Inbound, &scope).is_ok());
         // A rule of one program may block it.
         assert!(plan_filters(false, false, Dir::Outbound, &scope).is_ok());
     }
@@ -1121,17 +1126,22 @@ mod tests {
         let both = plan_filters(true, false, Dir::Both, &both).unwrap();
         assert_eq!(layers(&both), PermitLayer::ALL.to_vec());
         for (layer, conds) in &both {
-            assert!(
-                matches!(
+            let family = |a: &netgate_core::AddrSpec| a.is_v4() != layer.is_v6();
+            let good = match layer {
+                ConnectV4 | ConnectV6 => matches!(
                     &conds[..],
                     [
                         ScopeCondition::RemoteAddr(a),
                         ScopeCondition::RemotePort(0, 52),
                         ScopeCondition::RemotePort(54, u16::MAX)
-                    ] if a.is_v4() != layer.is_v6()
+                    ] if family(a)
                 ),
-                "{layer:?}: {conds:?}"
-            );
+                // Inbound: the address alone, whatever port the other side sends from.
+                RecvAcceptV4 | RecvAcceptV6 => {
+                    matches!(&conds[..], [ScopeCondition::RemoteAddr(a)] if family(a))
+                }
+            };
+            assert!(good, "{layer:?}: {conds:?}");
         }
         // A local address of the other family leaves no layer at all: refused, not ignored.
         let mut none = remote(&["1.2.3.4"]);

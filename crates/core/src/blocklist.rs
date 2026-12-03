@@ -5,7 +5,7 @@
 //! local network away: entries that touch private, loopback, link-local or multicast space are
 //! skipped, very wide entries are skipped, and a list that covers a large share of the internet
 //! is refused. The wfp layer never lets these filters cover port 53, so name lookups keep working
-//! even when the list names the resolver in use. (The fixed permits only exist in allow-list
+//! even when the list names the resolver in use (encrypted DNS on other ports is not spared). (The fixed permits only exist in allow-list
 //! mode.)
 
 use crate::addr::{AddrSpec, MAX_ADDRS};

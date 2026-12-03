@@ -899,6 +899,10 @@ mod tests {
             !changed && matches!(resp, Response::Error { .. }),
             "{resp:?}"
         );
+        // Importing what is there already adds nothing, so it is not over the limit.
+        let again = c.cfg.rules.clone();
+        let (resp, _) = c.handle(Request::Import { rules: again }, 0);
+        assert!(matches!(resp, Response::Ok { .. }), "{resp:?}");
         let reply = serde_json::to_string(&c.handle(Request::List, 0).0).unwrap();
         assert!(reply.len() < crate::proto::MAX_REPLY);
     }
