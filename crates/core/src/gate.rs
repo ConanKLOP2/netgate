@@ -68,6 +68,11 @@ impl Filters {
         self.wait.get(&id).is_some_and(|(at, _)| now < *at)
     }
 
+    /// When the rule's installation is due (0 = it has not failed).
+    fn due_since(&self, id: u64) -> u64 {
+        self.wait.get(&id).map_or(0, |(at, _)| *at)
+    }
+
     /// The user asked for something: try at once.
     pub(crate) fn try_now(&mut self, id: u64) {
         self.wait.remove(&id);
@@ -195,17 +200,8 @@ impl<E: Enforcer> Controller<E> {
         if have == Installed::Filters {
             return None;
         }
-        // Never add permits while allow-list mode is on its way out, and nothing at all while a
-        // panic that did not finish waits to be run again.
-        if rule.action == RuleAction::Allow && self.pending_secs_left(now) == Some(0) {
-            return Some(format!(
-                "rule {id}: not granted, allow-list mode is reverting"
-            ));
-        }
-        if self.panic_unfinished() {
-            return Some(format!(
-                "rule {id}: not installed, the last panic did not finish"
-            ));
+        if let Some(why) = self.refusal(&rule, now) {
+            return Some(why);
         }
         if self.filters.waiting(id, now) {
             return None;
@@ -229,34 +225,67 @@ impl<E: Enforcer> Controller<E> {
     }
 
     /// Reconciles every rule whose filters differ from what is wanted. Returns the failures.
+    ///
+    /// Withdrawals all run first: they touch no path, and a filter that should be gone must not
+    /// queue behind installations. Only failed installations count against the round's limit,
+    /// and the one that has been due longest goes first, so that none is starved.
     pub(crate) fn reconcile_all(&mut self, now: u64) -> Vec<String> {
         // One pass over the rules; only those with something to do are looked at again.
-        let due: Vec<u64> = self
-            .cfg
-            .rules
-            .iter()
-            .filter(|r| {
-                let have = self.filters.of(r.id);
-                if have == Installed::Unsure {
-                    !self.filters.waiting(r.id, now) || !self.wanted(r, now)
-                } else if !managed(r) {
-                    false
-                } else {
-                    self.wanted(r, now) != (have == Installed::Filters)
+        let mut withdraw = Vec::new();
+        let mut install = Vec::new();
+        for r in &self.cfg.rules {
+            let have = self.filters.of(r.id);
+            if have != Installed::Unsure && !managed(r) {
+                continue;
+            }
+            if r.is_expired(now) {
+                continue;
+            }
+            if !self.wanted(r, now) {
+                if have != Installed::Nothing {
+                    withdraw.push(r.id);
                 }
-            })
-            .map(|r| r.id)
+            } else if have != Installed::Filters
+                && !self.filters.waiting(r.id, now)
+                && self.refusal(r, now).is_none()
+            {
+                install.push(r.id);
+            }
+        }
+        let mut failures: Vec<String> = withdraw
+            .into_iter()
+            .filter_map(|id| self.reconcile(id, now))
             .collect();
-        let mut failures = Vec::new();
-        for id in due {
+        install.sort_by_key(|id| self.filters.due_since(*id));
+        let mut failed = 0;
+        for id in install {
             if let Some(f) = self.reconcile(id, now) {
                 failures.push(f);
-                if failures.len() >= FAILURES_PER_ROUND {
+                failed += 1;
+                if failed >= FAILURES_PER_ROUND {
                     break;
                 }
             }
         }
         failures
+    }
+
+    /// Why a wanted rule may not be installed at the moment.
+    fn refusal(&self, rule: &Rule, now: u64) -> Option<String> {
+        // Never add permits while allow-list mode is on its way out, and nothing at all while a
+        // panic that did not finish waits to be run again.
+        if rule.action == RuleAction::Allow && self.pending_secs_left(now) == Some(0) {
+            return Some(format!(
+                "rule {}: not granted, allow-list mode is reverting",
+                rule.id
+            ));
+        }
+        self.panic_unfinished().then(|| {
+            format!(
+                "rule {}: not installed, the last panic did not finish",
+                rule.id
+            )
+        })
     }
 
     /// Allow-list filters were just installed for `granted`.
@@ -617,6 +646,52 @@ mod tests {
         );
         assert!(!changed && matches!(resp, Response::Error { .. }));
         assert!(c.cfg.rules.is_empty());
+    }
+
+    #[test]
+    fn pinning_a_rule_that_waits_for_a_rebuild_does_not_call_it_installed() {
+        let mut c = ctl();
+        c.enforcer.files.insert(r"C:\a.exe".into(), "1".repeat(64));
+        add(&mut c, exe_rule(r"C:\a.exe"), 0);
+        c.enforcer.partial_unblock = true;
+        c.handle(Request::Remove { id: 1 }, 1);
+        c.enforcer.partial_unblock = false;
+        c.enforcer.fail_block = true;
+        let (resp, changed) = c.handle(
+            Request::Pin {
+                id: 1,
+                expect: None,
+            },
+            2,
+        );
+        assert!(
+            changed && matches!(resp, Response::Error { .. }),
+            "{resp:?}"
+        );
+        assert!(c.filters.summary().is_some());
+        c.enforcer.fail_block = false;
+        c.tick(100);
+        assert!(c.enforcer.live.contains(&1));
+    }
+
+    #[test]
+    fn withdrawals_do_not_queue_behind_failing_installations() {
+        let mut c = ctl();
+        for i in 0..5 {
+            let mut r = grouped(&format!(r"C:\f{i}.exe"), "later");
+            r.schedule = Some(hours("08:00-09:00"));
+            add(&mut c, r, MONDAY);
+        }
+        let mut closing = grouped(r"C:\z.exe", "z");
+        closing.schedule = Some(hours("00:00-08:00"));
+        add(&mut c, closing, MONDAY);
+        assert!(c.enforcer.live.contains(&6));
+        c.enforcer.fail_block = true;
+        c.tick(MONDAY + 8 * 3600);
+        assert!(!c.enforcer.live.contains(&6), "withdrawn in the same round");
+        // Every failing rule gets its turn although only three fail per round.
+        c.tick(MONDAY + 8 * 3600 + 1);
+        assert_eq!(c.filters.failed.len(), 5);
     }
 
     #[test]

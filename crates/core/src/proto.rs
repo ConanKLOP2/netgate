@@ -519,6 +519,7 @@ impl<E: Enforcer> Controller<E> {
             self.pins.looked(id);
             self.pins.set_verdict(id, read.clone(), pin);
             // A failure is retried by the periodic check.
+            self.filters.try_now(id);
             let _ = self.reconcile(id, now);
         }
         let digest = match read {
@@ -534,7 +535,8 @@ impl<E: Enforcer> Controller<E> {
             );
         }
         // A rule that becomes managed with this pin already has the filters it should have.
-        if !managed(&rule) && self.wanted(&rule, now) {
+        // (One that waits for a rebuild stays marked.)
+        if !managed(&rule) && self.wanted(&rule, now) && self.filters.of(id) != Installed::Unsure {
             self.filters.set(id, Installed::Filters);
         }
         let old = self.cfg.rules[i].pin.replace(digest.clone());
@@ -546,6 +548,7 @@ impl<E: Enforcer> Controller<E> {
             Some(o) => format!("rule {id} pinned to the new file: {digest} (was {o})"),
             None => format!("rule {id} pinned: {digest}"),
         };
+        self.filters.try_now(id);
         match self.reconcile(id, now) {
             Some(why) if self.filters.of(id) != Installed::Filters => {
                 (Response::err(format!("{message}; {why}")), true)
