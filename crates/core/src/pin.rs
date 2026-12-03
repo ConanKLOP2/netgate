@@ -27,13 +27,16 @@ pub enum PinKind {
     Changed,
     /// The file is missing or cannot be read.
     Unreadable,
+    /// An allow rule whose program has not been read yet (just after a start, an `add` with a
+    /// pin, an import or entering allow-list mode).
+    Unchecked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinProblem {
     pub id: u64,
     pub kind: PinKind,
-    /// The new digest, or why the file could not be read.
+    /// The new digest, or why the file could not be read; empty when not read yet.
     pub detail: String,
     /// An allow permit that should be gone could not be withdrawn yet (retried).
     #[serde(default)]
@@ -46,8 +49,9 @@ pub struct PinTarget {
     pub id: u64,
     pub path: String,
     pub pin: String,
-    /// Results are dropped when the controller has looked at the files itself in the meantime.
-    pub epoch: u64,
+    /// The result is dropped when the rule's verdict was set or cleared in the meantime by
+    /// something newer than this reading.
+    pub generation: u64,
 }
 
 /// State of the allow filters of a pinned rule.
@@ -66,6 +70,7 @@ pub(crate) struct PinState {
     problem: Option<(PinKind, String)>,
     checked: bool,
     permit: Permit,
+    generation: u64,
 }
 
 impl PinState {
@@ -77,8 +82,9 @@ impl PinState {
 #[derive(Debug, Default)]
 pub(crate) struct Pins {
     map: HashMap<u64, PinState>,
-    /// Bumped whenever the controller itself reads pinned files (see [`PinTarget::epoch`]).
-    epoch: u64,
+    /// Source of [`PinState::generation`]: never goes back, so a forgotten and re-made state
+    /// cannot repeat a number.
+    last_generation: u64,
 }
 
 impl Pins {
@@ -87,9 +93,28 @@ impl Pins {
         r.pin.is_none() || self.map.get(&r.id).is_some_and(PinState::good)
     }
 
-    /// The controller read a pinned file: results taken before are stale.
-    pub(crate) fn looked(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
+    /// Readings of this rule's file that are under way are now stale.
+    pub(crate) fn looked(&mut self, id: u64) {
+        self.last_generation = self.last_generation.wrapping_add(1);
+        self.map.entry(id).or_default().generation = self.last_generation;
+    }
+
+    fn generation(&self, id: u64) -> u64 {
+        self.map.get(&id).map_or(0, |s| s.generation)
+    }
+
+    /// Entering allow-list mode: a permit is only given for a reading made from now on.
+    pub(crate) fn forget_verdicts(&mut self, rules: &[Rule]) {
+        for r in rules
+            .iter()
+            .filter(|r| r.pin.is_some() && r.action == RuleAction::Allow)
+        {
+            self.looked(r.id);
+            if let Some(s) = self.map.get_mut(&r.id) {
+                s.checked = false;
+                s.problem = None;
+            }
+        }
     }
 
     pub(crate) fn is_good(&self, id: u64) -> bool {
@@ -160,13 +185,19 @@ impl Pins {
             .iter()
             .filter(|r| r.pin.is_some())
             .filter_map(|r| {
-                let s = self.map.get(&r.id)?;
-                let (kind, detail) = s.problem.clone()?;
+                let allow = r.action == RuleAction::Allow;
+                let s = self.map.get(&r.id);
+                let (kind, detail) = match s {
+                    Some(s) if s.checked => s.problem.clone()?,
+                    // A block rule is in force without a reading.
+                    _ if allow => (PinKind::Unchecked, String::new()),
+                    _ => return None,
+                };
                 Some(PinProblem {
                     id: r.id,
                     kind,
                     detail,
-                    still_allowed: r.action == RuleAction::Allow && s.permit != Permit::None,
+                    still_allowed: allow && s.is_some_and(|s| s.permit != Permit::None),
                 })
             })
             .collect()
@@ -187,7 +218,7 @@ impl Pins {
             ids.push("...".into());
         }
         let mut s = format!(
-            "the pinned program of {} rule(s) changed or cannot be read (rule {}): allow rules among them grant nothing, block rules may no longer cover the program",
+            "the pinned program of {} rule(s) changed, cannot be read or is not checked yet (rule {}): allow rules among them grant nothing, block rules may no longer cover the program",
             p.len(),
             ids.join(", ")
         );
@@ -202,25 +233,6 @@ impl Pins {
 }
 
 impl<E: Enforcer> Controller<E> {
-    /// Allow-list filters were just installed for every rule that may be granted.
-    pub(crate) fn mark_entered(&mut self, now: u64) {
-        let ids: Vec<u64> = self
-            .cfg
-            .rules
-            .iter()
-            .filter(|r| {
-                r.pin.is_some()
-                    && r.action == RuleAction::Allow
-                    && !r.is_expired(now)
-                    && self.pins.may_grant(r)
-            })
-            .map(|r| r.id)
-            .collect();
-        for id in ids {
-            self.pins.permit_installed(id);
-        }
-    }
-
     /// Brings the allow filters of a pinned rule in line with its verdict. Returns why that
     /// failed, if it did (the next check retries).
     pub(crate) fn reconcile(&mut self, id: u64, now: u64) -> Option<String> {
@@ -289,7 +301,7 @@ impl<E: Enforcer> Controller<E> {
                     id: r.id,
                     path: path.clone(),
                     pin: pin.clone(),
-                    epoch: self.pins.epoch,
+                    generation: self.pins.generation(r.id),
                 }),
                 _ => None,
             })
@@ -310,7 +322,7 @@ impl<E: Enforcer> Controller<E> {
             .rules
             .iter()
             .any(|r| r.id == target.id && r.pin.as_deref() == Some(target.pin.as_str()));
-        if !current || target.epoch != self.pins.epoch {
+        if !current || target.generation != self.pins.generation(target.id) {
             return Vec::new();
         }
         let mut log: Vec<String> = self
@@ -328,7 +340,7 @@ impl<E: Enforcer> Controller<E> {
             Some(r) => match &r.pin {
                 Some(p) if self.pins.is_good(id) => format!("rule {id} added, pinned to {p}"),
                 Some(_) => format!(
-                    "rule {id} added, pin not checked yet: an allow rule grants nothing until its program has been read (a few seconds, see `netgate list`)"
+                    "rule {id} added, pin not checked yet: an allow rule grants nothing until its program has been read (see `netgate list`)"
                 ),
                 None => format!("rule {id} added"),
             },
@@ -372,7 +384,11 @@ mod tests {
             )
             .0
         {
-            Response::Ok { message } => message,
+            Response::Ok { message } => {
+                // The service wakes its periodic check right after this request.
+                check(c, 0);
+                message
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -450,6 +466,55 @@ mod tests {
     }
 
     #[test]
+    fn entering_allow_list_grants_a_pinned_rule_only_after_a_new_reading() {
+        let mut c = with_file('1');
+        c.handle(
+            Request::AddPinned {
+                rule: allow_rule(APP),
+            },
+            0,
+        );
+        let old = c.pin_targets(0).remove(0);
+        let (resp, _) = c.handle(
+            Request::SetMode {
+                mode: Mode::AllowList,
+                confirm: true,
+            },
+            0,
+        );
+        assert!(matches!(resp, Response::Ok { ref message } if message.contains("NOT granted")));
+        assert!(c.enforcer.live.is_empty());
+        assert_eq!(problems(&mut c)[0].kind, PinKind::Unchecked);
+        // A reading that was under way before does not count.
+        assert!(c.apply_pin_result(&old, Ok(digest('1')), 0).is_empty());
+        assert!(c.enforcer.live.is_empty());
+        check(&mut c, 0);
+        assert!(c.enforcer.live.contains(&1));
+        assert!(problems(&mut c).is_empty());
+    }
+
+    #[test]
+    fn a_pin_request_does_not_drop_the_readings_of_other_rules() {
+        let mut c = with_file('1');
+        c.enforcer.files.insert(r"C:\b.exe".into(), digest('5'));
+        c.handle(
+            Request::AddPinned {
+                rule: allow_rule(APP),
+            },
+            0,
+        );
+        let other = c.pin_targets(0).remove(0);
+        c.handle(
+            Request::AddPinned {
+                rule: allow_rule(r"C:\b.exe"),
+            },
+            0,
+        );
+        let log = c.apply_pin_result(&other, Ok(digest('2')), 0);
+        assert_eq!(log.len(), 1, "{log:?}");
+    }
+
+    #[test]
     fn a_changed_program_is_not_granted_when_allow_list_starts() {
         let mut c = with_file('1');
         c.handle(
@@ -463,6 +528,7 @@ mod tests {
         let message = enter(&mut c);
         assert!(message.contains("NOT granted"), "{message}");
         assert!(c.enforcer.live.is_empty());
+        assert_eq!(problems(&mut c)[0].kind, PinKind::Changed);
         let (resp, _) = c.handle(Request::Status, 0);
         assert!(matches!(resp, Response::Ok { ref message } if message.contains("pinned program")));
     }

@@ -11,6 +11,7 @@ use std::io::{BufReader, Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::windows::io::FromRawHandle;
 use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
@@ -398,32 +399,38 @@ pub fn run() -> Result<(), String> {
         });
     }
 
-    spawn_pin_watch(Arc::clone(&ctl));
+    let (wake, woken) = channel();
+    spawn_pin_watch(Arc::clone(&ctl), woken);
 
-    serve(&ctl, &path)
+    serve(&ctl, &path, &wake)
 }
 
-/// Pause between two rounds over the pinned programs, at least; four times as long as the round
-/// took when that is more, so hashing never takes more than about a fifth of one processor. A
+/// Pause between two rounds over the pinned programs, at least; four times as long as the
+/// reading of the round took when that is more, so hashing never takes more than about a fifth
+/// of one processor. A request that adds rules or enters allow-list mode ends the pause. A
 /// replaced program keeps its permit for at most about a round and a pause.
 const PIN_CHECK_EVERY: Duration = Duration::from_secs(5);
-/// Longest wait for one file: one that is being held back (an oplock, a dying disk) counts as
-/// unreadable, so it can neither stop the checks of the others nor the request that asked.
+/// Longest wait of the periodic check for one file: one that is being held back (an oplock, a
+/// dying disk) counts as unreadable.
 const PIN_READ_LIMIT: Duration = Duration::from_secs(15);
+/// The same while a request waits: shorter than a client retries a busy pipe (about 10 s), so a
+/// held file cannot keep `panic` out.
+const PIN_REQUEST_LIMIT: Duration = Duration::from_secs(8);
 
-fn read_pinned(path: &str) -> Result<String, String> {
-    pinfile::digest_within(path, PIN_READ_LIMIT).map_err(|e| e.to_string())
+fn read_pinned(path: &str, limit: Duration) -> Result<String, String> {
+    pinfile::digest_within(path, limit).map_err(|e| e.to_string())
 }
 
 /// Watches pinned programs. Every file is read anew each round: nothing a standard user can set
 /// on a file (all its timestamps included) proves that the content is still the same. Files are
 /// read without the controller lock.
-fn spawn_pin_watch(ctl: Arc<Mutex<Controller<WfpEnforcer>>>) {
+fn spawn_pin_watch(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, wake: Receiver<()>) {
     std::thread::spawn(move || {
         // Lines printed in the last round: a failure that repeats is reported once.
         let mut said: HashSet<String> = HashSet::new();
         loop {
-            let started = Instant::now();
+            // Time spent on files that were read; waiting for a held one costs no processor.
+            let mut reading = Duration::ZERO;
             let targets = ctl
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -434,7 +441,14 @@ fn spawn_pin_watch(ctl: Arc<Mutex<Controller<WfpEnforcer>>>) {
             for t in &targets {
                 let read = round
                     .entry(t.path.as_str())
-                    .or_insert_with(|| read_pinned(&t.path))
+                    .or_insert_with(|| {
+                        let started = Instant::now();
+                        let read = read_pinned(&t.path, PIN_READ_LIMIT);
+                        if read.is_ok() {
+                            reading = reading.saturating_add(started.elapsed());
+                        }
+                        read
+                    })
                     .clone();
                 let log = ctl
                     .lock()
@@ -448,12 +462,20 @@ fn spawn_pin_watch(ctl: Arc<Mutex<Controller<WfpEnforcer>>>) {
                 }
             }
             said = lines;
-            std::thread::sleep(PIN_CHECK_EVERY.max(started.elapsed().saturating_mul(4)));
+            let pause = PIN_CHECK_EVERY.max(reading.saturating_mul(4));
+            if wake.recv_timeout(pause) == Err(RecvTimeoutError::Disconnected) {
+                std::thread::sleep(pause);
+            }
+            while wake.try_recv().is_ok() {}
         }
     });
 }
 
-fn serve(ctl: &Mutex<Controller<WfpEnforcer>>, cfg_path: &std::path::Path) -> Result<(), String> {
+fn serve(
+    ctl: &Mutex<Controller<WfpEnforcer>>,
+    cfg_path: &std::path::Path,
+    wake: &Sender<()>,
+) -> Result<(), String> {
     let sddl: Vec<u16> = PIPE_SDDL.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sd = PSECURITY_DESCRIPTOR::default();
     // SAFETY: `sddl` is NUL terminated and outlives the call; `sd` is a valid out pointer.
@@ -522,7 +544,18 @@ fn serve(ctl: &Mutex<Controller<WfpEnforcer>>, cfg_path: &std::path::Path) -> Re
         set_phase(&conn, Phase::Handling);
         let reply = match read {
             Ok(Some(line)) => match serde_json::from_str::<Request>(&line) {
-                Ok(req) => dispatch(ctl, cfg_path, req),
+                Ok(req) => {
+                    // These can leave pinned rules waiting for a reading.
+                    let unread = matches!(
+                        req,
+                        Request::Add { .. } | Request::Import { .. } | Request::SetMode { .. }
+                    );
+                    let reply = dispatch(ctl, cfg_path, req);
+                    if unread {
+                        let _ = wake.send(());
+                    }
+                    reply
+                }
                 Err(e) => Response::Error {
                     message: format!("bad request: {e}"),
                 },
@@ -605,7 +638,7 @@ fn dispatch(
         .unwrap_or_else(|e| e.into_inner())
         .path_to_read(&req);
     let prepared = path.map(|p| {
-        let read = read_pinned(&p);
+        let read = read_pinned(&p, PIN_REQUEST_LIMIT);
         (p, read)
     });
     // After a panic elsewhere the state is still the best we have, and `panic` must keep working.

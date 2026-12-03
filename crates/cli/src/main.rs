@@ -134,6 +134,7 @@ fn pin_problem_line(id: u64, problems: &[PinProblem]) -> Option<String> {
     let what = match p.kind {
         PinKind::Changed => format!("the program CHANGED, it is now {}", p.detail),
         PinKind::Unreadable => format!("the program cannot be read: {}", p.detail),
+        PinKind::Unchecked => "the program is not checked yet, nothing is granted".to_string(),
     };
     let permit = if p.still_allowed {
         " (its permit could NOT be withdrawn yet)"

@@ -346,7 +346,7 @@ impl<E: Enforcer> Controller<E> {
         let in_allow = self.cfg.mode == Mode::AllowList;
         if verified {
             if let Some(pin) = self.cfg.rules.last().and_then(|r| r.pin.clone()) {
-                self.pins.looked();
+                self.pins.looked(id);
                 self.pins.set_verdict(id, Ok(pin.clone()), &pin);
             }
         }
@@ -411,7 +411,7 @@ impl<E: Enforcer> Controller<E> {
         let read = self.enforcer.digest(path);
         // Whatever happens next, this reading is newer than any the periodic check holds.
         if let Some(pin) = &rule.pin {
-            self.pins.looked();
+            self.pins.looked(id);
             self.pins.set_verdict(id, read.clone(), pin);
             // A failure is retried by the periodic check.
             let _ = self.reconcile(id, now);
@@ -436,8 +436,8 @@ impl<E: Enforcer> Controller<E> {
             self.pins.permit_installed(id);
         }
         let old = self.cfg.rules[i].pin.replace(digest.clone());
-        // The controller read the file itself: older results of the periodic check are stale.
-        self.pins.looked();
+        // Read for this request: older results of the periodic check are stale.
+        self.pins.looked(id);
         self.pins.set_verdict(id, Ok(digest.clone()), &digest);
         let message = match old {
             Some(o) if o == digest => format!("rule {id}: the file is unchanged, pin {digest}"),
@@ -565,6 +565,8 @@ impl<E: Enforcer> Controller<E> {
                 false,
             );
         }
+        // Pinned rules are left out here and granted by the check that follows at once.
+        self.pins.forget_verdicts(&self.cfg.rules);
         if let Err(e) = self.enforcer.enter_allow_list(&self.allow_rules(now)) {
             return (
                 Response::err(format!(
@@ -573,7 +575,6 @@ impl<E: Enforcer> Controller<E> {
                 false,
             );
         }
-        self.mark_entered(now);
         self.cfg.mode = Mode::AllowList;
         self.pending_until = Some(now.saturating_add(ALLOW_LIST_CONFIRM_SECS));
         self.revert_error = None;
@@ -592,7 +593,7 @@ impl<E: Enforcer> Controller<E> {
             .count();
         if withheld > 0 {
             message.push_str(&format!(
-                ". WARNING: {withheld} pinned allow rule(s) NOT granted (yet): their program changed, cannot be read or is not checked yet (see `netgate list`)"
+                ". {withheld} pinned allow rule(s) NOT granted yet: each is granted once its program has been read and matches (see `netgate list`)"
             ));
         }
         (Response::ok(message), true)

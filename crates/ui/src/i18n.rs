@@ -173,13 +173,14 @@ strings! {
     PinHeading => "Pinned programs that do not match", "Chương trình đã ghim không khớp";
     PinChanged => "Rule {0}: the program changed.", "Luật {0}: chương trình đã thay đổi.";
     PinUnreadable => "Rule {0}: the program cannot be read.", "Luật {0}: không đọc được chương trình.";
+    PinUnchecked => "Rule {0}: not checked yet, nothing is granted.", "Luật {0}: chưa kiểm tra, chưa cấp quyền.";
     PinStillAllowed => "Its permit could not be withdrawn yet.", "Chưa thu hồi được quyền cho phép.";
     PinTrust => "Trust new file", "Tin file mới";
     MsgPinAdded => "Rule {0} added and pinned", "Đã thêm và ghim luật {0}";
-    MsgPinUnchecked => "Rule {0} added. Its pin is checked within seconds; an allow rule grants nothing until then.", "Đã thêm luật {0}. Mã ghim được kiểm tra trong vài giây; trước đó luật cho phép chưa cấp quyền.";
+    MsgPinUnchecked => "Rule {0} added. Its pin is not checked yet; an allow rule grants nothing until then.", "Đã thêm luật {0}. Mã ghim chưa được kiểm tra; trước đó luật cho phép chưa cấp quyền.";
     MsgPinNotInForce => "Rule {0} pinned, but the permit was NOT granted: {1}", "Đã ghim luật {0} nhưng CHƯA cấp quyền: {1}";
     MsgPinned => "Rule {0} now trusts the current file", "Luật {0} đã tin cậy file hiện tại";
-    MsgPinWithheld => "Some pinned allow rules are NOT granted (yet): their program changed, cannot be read or is not checked yet.", "Một số luật cho phép đã ghim CHƯA được cấp quyền: chương trình đã đổi, không đọc được hoặc chưa kiểm tra xong.";
+    MsgPinWithheld => "Pinned allow rules are NOT granted yet: each is granted once its program has been read and matches.", "Luật cho phép đã ghim CHƯA được cấp quyền: mỗi luật được cấp khi chương trình đã đọc xong và khớp.";
     ErrCannotPin => "Cannot pin", "Không ghim được";
     // Mode panel
     ModeHeading => "Mode", "Chế độ";
@@ -526,7 +527,8 @@ mod tests {
     fn pin_messages_are_translated() {
         let vi = |m: &str| describe_info(Lang::Vi, m);
         assert_eq!(vi("rule 3 added, pinned to ab12"), "Đã thêm và ghim luật 3");
-        assert!(vi("rule 3 added, pin not checked yet: an allow rule ...").contains("vài giây"));
+        assert!(vi("rule 3 added, pin not checked yet: an allow rule ...")
+            .contains("chưa được kiểm tra"));
         for m in [
             "rule 3 pinned to the new file: ab (was cd); rule 3: could not grant the permit: boom",
             "rule 3: the file is unchanged, pin ab; rule 3: could not grant the permit: boom",

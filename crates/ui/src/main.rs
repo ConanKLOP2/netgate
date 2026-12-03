@@ -757,6 +757,7 @@ impl App {
                         let key = match p.kind {
                             PinKind::Changed => Key::PinChanged,
                             PinKind::Unreadable => Key::PinUnreadable,
+                            PinKind::Unchecked => Key::PinUnchecked,
                         };
                         let mut text = tr_fmt(lang, key, &[&p.id.to_string()]);
                         if p.still_allowed {

@@ -2,10 +2,11 @@
 //! Needs no privileges.
 
 use crate::{resolve_exe, WfpError};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::Win32::Security::Cryptography::{
     BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData, BCRYPT_HASH_HANDLE,
@@ -41,20 +42,27 @@ pub fn digest(path: &str) -> Result<String, WfpError> {
     sha256_hex(f.take(MAX_PIN_BYTES + 1), MAX_PIN_BYTES).map_err(|e| fail(path, e))
 }
 
-/// Paths with a read that has not come back.
-static BUSY: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Per path, the reads that were given up and have not come back yet.
+static OVERDUE: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
 
-fn busy<T>(f: impl FnOnce(&mut HashSet<String>) -> T) -> T {
-    f(BUSY
+fn overdue<T>(f: impl FnOnce(&mut HashMap<String, usize>) -> T) -> T {
+    f(OVERDUE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashSet::new))
+        .get_or_insert_with(HashMap::new))
+}
+
+/// How one read ended up, guarded by the `OVERDUE` lock.
+#[derive(Default)]
+struct Flight {
+    done: AtomicBool,
+    given_up: AtomicBool,
 }
 
 /// [`digest`] on a thread of its own, given up after `limit`: opening or reading a file can be
-/// held back for as long as someone likes (any owner of a file can take an oplock on it). A read
-/// that has not come back blocks no second one of the same path, so at most one thread per path
-/// waits.
+/// held back for as long as someone likes (any owner of a file can take an oplock on it). While a
+/// given-up read of a path has not come back no new one is started, so waiting threads do not
+/// pile up. Reads that are merely running at the same time do not disturb each other.
 pub fn digest_within(path: &str, limit: Duration) -> Result<String, WfpError> {
     let owned = path.to_string();
     run_within(path, limit, move || digest(&owned))
@@ -65,22 +73,42 @@ fn run_within(
     limit: Duration,
     work: impl FnOnce() -> Result<String, WfpError> + Send + 'static,
 ) -> Result<String, WfpError> {
-    if !busy(|b| b.insert(path.to_string())) {
+    if overdue(|o| o.contains_key(path)) {
         return Err(fail(path, "an earlier read of this file has not finished"));
     }
+    let flight = Arc::new(Flight::default());
+    let theirs = Arc::clone(&flight);
     let (tx, rx) = std::sync::mpsc::channel();
     let owned = path.to_string();
-    let spawned = std::thread::Builder::new().spawn(move || {
-        let result = work();
-        busy(|b| b.remove(&owned));
-        let _ = tx.send(result);
-    });
-    if let Err(e) = spawned {
-        busy(|b| b.remove(path));
-        return Err(fail(path, e));
+    std::thread::Builder::new()
+        .spawn(move || {
+            let result = work();
+            overdue(|o| {
+                theirs.done.store(true, Ordering::SeqCst);
+                if theirs.given_up.load(Ordering::SeqCst) {
+                    if let Some(n) = o.get_mut(&owned) {
+                        *n = n.saturating_sub(1);
+                        if *n == 0 {
+                            o.remove(&owned);
+                        }
+                    }
+                }
+            });
+            let _ = tx.send(result);
+        })
+        .map_err(|e| fail(path, e))?;
+    match rx.recv_timeout(limit) {
+        Ok(r) => r,
+        Err(_) => {
+            overdue(|o| {
+                if !flight.done.load(Ordering::SeqCst) {
+                    flight.given_up.store(true, Ordering::SeqCst);
+                    *o.entry(path.to_string()).or_insert(0) += 1;
+                }
+            });
+            Err(fail(path, format!("not read within {} s", limit.as_secs())))
+        }
     }
-    rx.recv_timeout(limit)
-        .unwrap_or_else(|_| Err(fail(path, format!("not read within {} s", limit.as_secs()))))
 }
 
 struct Hash(BCRYPT_HASH_HANDLE);
@@ -195,6 +223,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(again.unwrap(), "x");
+    }
+
+    #[test]
+    fn reads_running_at_the_same_time_do_not_disturb_each_other() {
+        let path = r"C:\twice\at-once.exe";
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, running) = std::sync::mpsc::channel::<()>();
+        let first = std::thread::spawn(move || {
+            run_within(path, Duration::from_secs(30), move || {
+                let _ = started.send(());
+                let _ = held.recv();
+                Ok("first".into())
+            })
+        });
+        running.recv().unwrap();
+        let second = run_within(path, Duration::from_secs(5), || Ok("second".into()));
+        assert_eq!(second.unwrap(), "second");
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap(), "first");
     }
 
     #[test]
