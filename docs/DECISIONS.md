@@ -476,3 +476,13 @@ Proposal 10.
 - The CI job `msi` builds the installer and installs, runs, upgrades and removes it on the throwaway runner, and signs with a throwaway certificate. Not verified: a real certificate with timestamping, the UAC prompt of the shortcut, and behaviour at a real boot.
 - A panic in any thread of the service ends the process (a service without its serving thread would look healthy while `panic` could not reach it), so the filters go and the failure actions restart it; printing never panics. A removal that Windows Installer rolls back registers the service again with its automatic start (`restore`). The C runtime is linked statically (`.cargo/config.toml`): a clean Windows has no redistributable.
 Reverse: uninstall the MSI (or `netgate-service unregister`), revert the PR.
+
+## D46 - Round 7, step 6c: end-to-end checks on the CI runner
+
+Proposal 11.
+- The workflow `e2e` runs `scripts/e2e.ps1 -IncludeAllowList -Internet` elevated on `windows-latest` for every pull request: real service, real dynamic WFP filters, on a machine that is thrown away. The developer's machine is not used for this.
+- `netprobe` (an example of the CLI crate, std only) is the TCP/UDP server and client; rules only ever apply to private copies. Every "blocked" check has a control that succeeds while the rule is in force.
+- First run: 209 checks passed. Verified there: outbound UDP and TCP over IPv4 and `::1`, address and protocol scopes, remote port ranges, inbound rules with local port, rule groups, a pinned block rule whose file changes, outbound HTTPS blocked, drop attribution to the rule id or `(no rule)` in events (this answers the open point of D42), the allow-list denial and its automatic revert.
+- Limits: Windows Server, not a client edition; loopback apart from one outbound connection. Not verified: the fixed DHCP, DNS and ICMPv6 permits, another machine as peer, ICMP, ranges and CIDR, service and package rules, blocklists, schedules, whether open connections are cut, and everything that needs a person at an elevated window or a real reboot.
+- In the allow-list phase the runner's own agent gets an allow rule in the test's private config (`-KeepAllowed`): without it a run was cancelled during the minute of silence of the automatic revert. The same phase checks that an allow rule lets the curl copy reach github.com while the system curl cannot.
+Reverse: delete the workflow and the example; revert `scripts/e2e.ps1`.

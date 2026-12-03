@@ -1,0 +1,45 @@
+name: E2E
+# Runs scripts/e2e.ps1 with the real service and real WFP filters. The hosted runner is the
+# throwaway machine: it is elevated and discarded after the job.
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+jobs:
+  e2e:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (the exact version comes from rust-toolchain.toml)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build the service and the command line client
+        run: cargo build --release --locked -p netgate -p netgate-service
+      - name: Build the test helper
+        run: cargo build --release --locked -p netgate --example netprobe
+      - name: Test the test helper
+        run: cargo test --release --locked -p netgate --example netprobe
+      - name: End-to-end test (real WFP filters; the allow-list phase cuts the network for up to about a minute)
+        timeout-minutes: 15
+        run: |
+          # The runner's agent must keep its connection while allow-list mode is on: a minute of
+          # silence can get the job cancelled.
+          $agent = @(Get-Process -Name 'Runner.Listener', 'Runner.Worker' -ErrorAction SilentlyContinue |
+              ForEach-Object { $_.Path } | Where-Object { $_ } | Sort-Object -Unique)
+          if (-not $agent) { throw 'the runner agent processes were not found' }
+          $agent | ForEach-Object { Write-Host "kept allowed: $_" }
+          ./scripts/e2e.ps1 -IncludeAllowList -Internet -KeepAllowed $agent
+      - name: Report
+        if: always()
+        run: |
+          if (Test-Path -LiteralPath target/e2e/report.txt) { Get-Content -LiteralPath target/e2e/report.txt }
+          else { Write-Host 'no report was written' }
