@@ -14,7 +14,7 @@ bằng Windows Filtering Platform (WFP).
 - Chặn **một file exe** theo chiều ra, vào hoặc cả hai (IPv4 và IPv6), vĩnh viễn hoặc tạm thời (N phút).
 - Mọi filter thuộc provider và sublayer riêng của netgate, nên gỡ bỏ không đụng đến luật của Windows Firewall hay phần mềm khác.
 - Nút **panic** xóa toàn bộ filter của netgate. Filter nằm trong phiên WFP *dynamic*: dừng service hoặc khởi động lại máy là filter biến mất.
-- CLI `netgate` (`status`, `list`, `add`, `remove`, `pin`, `mode`, `confirm`, `panic`, `events`, `export`, `import`) và giao diện egui (xem mục **Giao diện**).
+- CLI `netgate` (`status`, `list`, `add`, `remove`, `pin`, `apps`, `mode`, `confirm`, `panic`, `events`, `export`, `import`) và giao diện egui (xem mục **Giao diện**).
 - Giao tiếp giữa CLI/giao diện và service qua named pipe cục bộ, chỉ SYSTEM và Administrators truy cập được. Không mở cổng TCP nào.
 
 ## Chưa làm / giới hạn thật
@@ -76,6 +76,26 @@ netgate pin 3 <sha256>                                # chỉ nhận nếu file 
 - Một luật cho phép **không ghim** của cùng chương trình vẫn cho phép nó.
 - Tối đa 256 luật ghim, file tối đa 512 MiB. Đây là so khớp nội dung, **không** kiểm tra chữ ký số.
 - Mới kiểm tra bằng test (không cần quyền admin); **chưa chạy với WFP thật**, kể cả việc kết nối đang mở có bị cắt khi thu hồi quyền hay không. Chi tiết: D38 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## Ứng dụng chưa có luật
+
+Tùy chọn, **mặc định tắt**. Khi bật, service ghi lại các chương trình chưa có luật để bạn quyết định, kể cả khi giao diện đóng. Nó chỉ ghi nhận: không bao giờ tự cho phép hay tự chặn.
+
+```powershell
+netgate apps on                  # bắt đầu theo dõi
+netgate apps                     # xem danh sách (thêm --ignored để xem mục đã bỏ qua)
+netgate add --exe "C:\Path\App.exe" --allow --pin   # quyết định cho từng chương trình
+netgate apps ignore "C:\Path\App.exe"               # ẩn khỏi danh sách (không tạo luật)
+netgate apps unignore "C:\Path\App.exe"
+netgate apps clear               # quên danh sách
+netgate apps off
+```
+
+- Hai nguồn: kết nối bị chặn (sự kiện WFP) và bảng kết nối TCP đọc 3 giây một lần. **Danh sách không đầy đủ:** kết nối quá ngắn và UDP không được thấy. Kết nối đầu tiên của một ứng dụng không giữ lại được để hỏi.
+- Trong giao diện (mục ứng dụng mới): **Cho phép** (bấm hai lần, chiều đi ra, có thể ghim), **Chặn**, **Bỏ qua**. `svchost.exe` không có nút Cho phép; hãy dùng luật theo service. Đường dẫn có ký tự vô hình hoặc đảo chiều chữ được hiện thành `\u{..}` và cũng không có nút Cho phép.
+- Luật cho phép chỉ có tác dụng ở chế độ allow-list, nên có thể duyệt trước rồi mới bật chế độ đó.
+- Lưu ở `%ProgramData%\netgate\apps.json` (chỉ SYSTEM và Administrators): đường dẫn chương trình, thời điểm và số lần; không lưu địa chỉ đích. Tối đa 500 chương trình (32 mỗi thư mục) và 256 mục bỏ qua. Người dùng thường vẫn có thể làm đầy danh sách bằng cách chạy nhiều chương trình từ nhiều thư mục.
+- Chưa chạy với service thật. Chi tiết: D39 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Chế độ allow-list (chặn mặc định)
 

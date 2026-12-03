@@ -123,9 +123,68 @@ fn is_short_name(c: &str) -> bool {
         && (ext.is_empty() || (ext.starts_with('.') && ext.len() <= 4 && !ext[1..].contains('.')))
 }
 
+/// True for characters that could hide or reorder what a printed path really says: controls,
+/// line separators, bidirectional marks and overrides, zero-width and other invisible characters.
+pub fn is_deceptive(c: char) -> bool {
+    c.is_control()
+        // Every other blank (no-break space, em space, the blank Braille cell) looks like the
+        // ordinary space of `Program Files`.
+        || (c != ' ' && (c.is_whitespace() || c == '\u{2800}'))
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{17b4}'
+                | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// A path as it is safe to show: deceptive characters become `\u{..}`.
+pub fn safe_path(p: &str) -> String {
+    let mut out = String::with_capacity(p.len());
+    for c in p.chars() {
+        if is_deceptive(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn look_alike_blanks_are_spelled_out_but_ordinary_spaces_stay() {
+        for c in ['\u{a0}', '\u{2003}', '\u{202f}', '\u{3000}', '\u{2800}'] {
+            assert!(is_deceptive(c), "{c:?}");
+        }
+        assert!(!is_deceptive(' '));
+        assert_eq!(
+            safe_path("C:\\Program\u{a0}Files\\a.exe"),
+            r"C:\Program\u{a0}Files\a.exe"
+        );
+        assert_eq!(
+            safe_path(r"C:\Program Files\a.exe"),
+            r"C:\Program Files\a.exe"
+        );
+    }
 
     #[test]
     fn dos_device_names_are_refused_but_lookalikes_are_not() {

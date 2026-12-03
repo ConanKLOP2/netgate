@@ -232,6 +232,33 @@ strings! {
     LogRowHint => "Right-click the app for more actions", "Bấm chuột phải vào ứng dụng để xem thêm";
     BlockShort => "Block", "Chặn";
     NewAppCounts => "(dropped {0}, allowed {1})", "(chặn {0}, cho qua {1})";
+    // Programs without a rule, as kept by the service
+    TrackCheck => "Track programs without a rule (kept by the service)", "Theo dõi chương trình chưa có luật (dịch vụ lưu lại)";
+    TrackHint => "Programs the service noticed that have no rule. The list may be incomplete, and a program's first connection cannot be held. Nothing is allowed or blocked until you press a button.", "Các chương trình chưa có luật mà dịch vụ nhận thấy. Danh sách có thể chưa đầy đủ, và không giữ lại được kết nối đầu tiên của chương trình. Không có gì được cho phép hay chặn cho tới khi bạn bấm nút.";
+    TrackEmpty => "Nothing noticed yet.", "Chưa nhận thấy chương trình nào.";
+    TrackCounts => "(dropped {0}, connected {1})", "(bị chặn {0}, đã kết nối {1})";
+    TrackListens => "waits for incoming connections", "đang chờ kết nối đến";
+    TrackEvicted => "The list was full: {0} program(s) were dropped from it.", "Danh sách đã đầy: {0} chương trình bị loại khỏi danh sách.";
+    TrackPin => "Pin the file content when allowing", "Ghim nội dung file khi cho phép";
+    TrackDeceptive => "Hidden characters in the path", "Đường dẫn có ký tự ẩn";
+    TrackDeceptiveHelp => "The path contains invisible or reordering characters (shown as \\u{..}), which can imitate another program. Allowing it from this list is off.", "Đường dẫn có ký tự vô hình hoặc đảo chiều chữ (hiện thành \\u{..}), có thể giả dạng chương trình khác. Không cho phép từ danh sách này.";
+    TrackSharedHost => "No Allow here", "Không có nút Cho phép";
+    TrackSharedHostHelp => "svchost.exe runs many Windows services, so allowing the program would allow all of them. Use a service rule instead.", "svchost.exe chạy nhiều dịch vụ Windows, nên cho phép chương trình này là cho phép tất cả. Hãy dùng luật theo dịch vụ.";
+    Ignore => "Ignore", "Bỏ qua";
+    IgnoreHelp => "Hide this program from the list. It stays without a rule.", "Ẩn chương trình khỏi danh sách. Nó vẫn không có luật.";
+    Unignore => "Un-ignore", "Thôi bỏ qua";
+    IgnoredHeading => "Ignored programs ({0})", "Chương trình đã bỏ qua ({0})";
+    ClearList => "Clear list", "Xóa danh sách";
+    ClearListHelp => "Forget the listed programs. Rules and ignored programs stay.", "Quên các chương trình trong danh sách. Luật và danh sách bỏ qua được giữ nguyên.";
+    ConfirmNoticed => "{0} noticed programs have no allow or block rule. The list may be incomplete.", "{0} chương trình đã nhận thấy chưa có luật cho phép hay chặn. Danh sách có thể chưa đầy đủ.";
+    MsgTrackOn => "Tracking of programs without a rule is on", "Đã bật theo dõi chương trình chưa có luật";
+    MsgTrackOff => "Tracking of programs without a rule is off", "Đã tắt theo dõi chương trình chưa có luật";
+    MsgIgnored => "Program ignored", "Đã bỏ qua chương trình";
+    MsgUnignored => "Program is no longer ignored", "Đã thôi bỏ qua chương trình";
+    MsgAppsCleared => "List of programs cleared", "Đã xóa danh sách chương trình";
+    ErrNotListed => "This program is not in the list", "Chương trình này không có trong danh sách";
+    ErrNotIgnored => "This program is not ignored", "Chương trình này không bị bỏ qua";
+    ErrTooManyIgnored => "At most {0} programs can be ignored", "Chỉ có thể bỏ qua tối đa {0} chương trình";
     // Errors
     ErrPrefix => "Error", "Lỗi";
     ErrExeEmpty => "Enter the path to the .exe file", "Hãy nhập đường dẫn tới file .exe";
@@ -316,6 +343,29 @@ pub fn localize_service(lang: Lang, raw: &str) -> Option<String> {
     }
     if r == "nothing to confirm" {
         return Some(tr(lang, Key::MsgNothingToConfirm).to_string());
+    }
+    // Programs without a rule (`netgate_core::discovery`): whole messages.
+    let whole = [
+        ("tracking of programs without a rule is on", Key::MsgTrackOn),
+        (
+            "tracking of programs without a rule is off",
+            Key::MsgTrackOff,
+        ),
+        ("ignored", Key::MsgIgnored),
+        ("no longer ignored", Key::MsgUnignored),
+        ("list of programs cleared", Key::MsgAppsCleared),
+        ("this program is not in the list", Key::ErrNotListed),
+        ("this program is not ignored", Key::ErrNotIgnored),
+    ];
+    if let Some((_, k)) = whole.iter().find(|(m, _)| r == *m) {
+        return Some(tr(lang, *k).to_string());
+    }
+    if let Some(t) = numbered(
+        "at most ",
+        " programs can be ignored",
+        Key::ErrTooManyIgnored,
+    ) {
+        return Some(t);
     }
     if r.starts_with("the confirmation window has expired") {
         return Some(tr(lang, Key::MsgConfirmExpired).to_string());
@@ -551,6 +601,34 @@ mod tests {
                 .contains("CHƯA được cấp quyền")
         );
         assert_eq!(vi("rule 5 added"), "Đã thêm luật 5");
+    }
+
+    #[test]
+    fn program_list_messages_are_translated() {
+        // The messages come from the real controller where it can produce them, so a changed
+        // wording in core is noticed here.
+        for m in [
+            "tracking of programs without a rule is on",
+            "tracking of programs without a rule is off",
+            "ignored",
+            "no longer ignored",
+            "list of programs cleared",
+            "this program is not in the list",
+            "this program is not ignored",
+            "at most 256 programs can be ignored",
+        ] {
+            let t = localize_service(Lang::Vi, m);
+            assert!(t.as_deref().is_some_and(|t| t != m), "{m}: {t:?}");
+        }
+        assert_eq!(
+            describe_error(Lang::Vi, "at most 256 programs can be ignored"),
+            "Lỗi: Chỉ có thể bỏ qua tối đa 256 chương trình"
+        );
+        let mut book = netgate_core::AppBook::default();
+        for raw in [book.ignore(r"C:\a.exe"), book.unignore(r"C:\a.exe")] {
+            let raw = raw.expect_err("nothing is listed");
+            assert!(localize_service(Lang::Vi, &raw).is_some(), "{raw}");
+        }
     }
 
     #[test]

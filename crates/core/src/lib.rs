@@ -3,6 +3,7 @@
 pub mod addr;
 pub mod client;
 pub mod config;
+pub mod discovery;
 pub mod events;
 pub mod path;
 pub mod permits;
@@ -13,8 +14,9 @@ pub mod transfer;
 
 pub use addr::{AddrError, AddrSpec};
 pub use config::{Config, ConfigError, Mode};
+pub use discovery::{AppBook, SeenProgram, Sighting};
 pub use events::{EventKind, EventLog, LoggedEvent, NetEvent};
-pub use path::{validate_exe_path, PathError};
+pub use path::{is_deceptive, safe_path, validate_exe_path, PathError};
 pub use permits::{fixed_permits, FixedPermit, PermitLayer};
 pub use pin::{PinKind, PinProblem, PinTarget};
 pub use rule::{
