@@ -11,6 +11,8 @@
     * the service runs in a dynamic WFP session: stopping it (done in 'finally') removes every filter;
     * the allow-list phase can cut the machine's network for up to about a minute, so it only runs with
       -IncludeAllowList.
+  If the window is closed or the script is killed half way, 'finally' does not run: end the leftover
+  netgate-service.exe by hand (its filters go with it) before the next run.
   Build first:  cargo build --release --workspace ; cargo build --release -p netgate --example netprobe
   The report is written to <repo>\target\e2e\report.txt.
 #>
@@ -497,6 +499,8 @@ try {
         Assert-Attributed 'the changed pinned program' $mark $pinned 6 $lo4 $base "rule $id"
         $r = Invoke-Ng @('pin', $id, $after)
         Check 'pin accepts the new content' ($r.Code -eq 0) $r.Out
+        # Longer than a round of the pin watch: a pin that did not stick would be reported again.
+        Start-Sleep -Seconds 8
         $l = Invoke-Ng @('list')
         Check 'after pin the change is no longer reported' ($l.Code -eq 0 -and -not ($l.Out -match 'the program CHANGED')) $l.Out
         Remove-NgRule $id
@@ -549,9 +553,14 @@ try {
             Assert-Counted 'the copy without a rule' $probe
         }
         else { Check 'allow-list attribution could run (netprobe helper)' $false $probeBuilt }
-        $b =Invoke-Ng @('mode', 'block_list')
+        $b = Invoke-Ng @('mode', 'block_list')
         Check 'leave allow-list (block_list)' ($b.Code -eq 0) $b.Out
         Start-Sleep -Milliseconds 500
+        # The mode alone proves nothing: the filters must be gone (loopback would pass either way).
+        if ($haveProbe) {
+            $r = Invoke-Probe $probe 'tcp' $far 9
+            Check 'after leaving allow-list a connection to 192.0.2.1 is not denied locally' ($r.Code -eq 4 -or $r.Code -eq 5) ("exit {0}: {1}" -f $r.Code, $r.Out)
+        }
         # Auto-revert: enter again and do NOT confirm; the service must revert within ~65 s.
         $a = Invoke-Ng @('mode', 'allow_list', '--yes')
         Check 're-enter allow-list for the auto-revert test' ($a.Code -eq 0) $a.Out
@@ -559,6 +568,10 @@ try {
         Start-Sleep -Seconds 66
         $st = Invoke-Ng @('status')
         Check 'unconfirmed allow-list reverted to BlockList by itself' ($st.Out -match 'BlockList') $st.Out
+        if ($haveProbe) {
+            $r = Invoke-Probe $probe 'tcp' $far 9
+            Check 'after the automatic revert a connection to 192.0.2.1 is not denied locally' ($r.Code -eq 4 -or $r.Code -eq 5) ("exit {0}: {1}" -f $r.Code, $r.Out)
+        }
     }
     else {
         Info 'allow-list phase skipped (pass -IncludeAllowList to run it)'

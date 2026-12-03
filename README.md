@@ -3,11 +3,12 @@
 Công cụ Windows viết bằng Rust: quyết định ứng dụng nào trên máy được ra internet, và quản lý lưu lượng vào/ra của máy
 bằng Windows Filtering Platform (WFP).
 
-> **Trạng thái: thử nghiệm (alpha).** Chặn theo exe (cả chiều ra), luật tạm thời, phạm vi (giao thức + cổng, địa chỉ đơn),
-> xuất/nhập, panic, chế độ allow-list và giao diện đã được **chạy thử trên máy thật** bằng `scripts/e2e.ps1` và một lần chạy
-> giao diện thật với service thật (D11, D21). **Chưa kiểm chứng:** dải cổng, UDP, IPv6, luật chiều vào theo cổng, và
-> đồng hồ đếm ngược allow-list trên giao diện thật, hỏi trước khi đóng cửa sổ và hành vi khi thu nhỏ cửa sổ (chỉ có test không cần cửa sổ). Công cụ cần quyền quản trị và có thể ảnh hưởng đến kết nối mạng; đọc
-> [docs/MANUAL_TEST_M3.md](docs/MANUAL_TEST_M3.md) và [docs/MANUAL_TEST_ALLOWLIST.md](docs/MANUAL_TEST_ALLOWLIST.md) trước khi thử.
+> **Trạng thái: thử nghiệm (alpha).** Chặn theo exe, luật tạm thời, xuất/nhập, panic, allow-list và giao diện đã được
+> chạy thử trên máy thật (D11, D21). Mỗi pull request chạy `scripts/e2e.ps1` với filter WFP thật trên máy ảo Windows
+> Server của GitHub: TCP và UDP trên loopback IPv4/IPv6, dải cổng, luật chiều vào, nhóm luật, ghim nội dung, một kết nối
+> ra internet, từ chối trong allow-list (D46). **Chưa kiểm chứng:** xem mục **Kiểm thử**. Công cụ cần quyền quản trị và có
+> thể ảnh hưởng đến kết nối mạng; đọc [docs/MANUAL_TEST_M3.md](docs/MANUAL_TEST_M3.md) và
+> [docs/MANUAL_TEST_ALLOWLIST.md](docs/MANUAL_TEST_ALLOWLIST.md) trước khi thử.
 
 ## Hiện làm được gì
 
@@ -19,7 +20,7 @@ bằng Windows Filtering Platform (WFP).
 
 ## Chưa làm / giới hạn thật
 
-- Chế độ **allow-list** (chặn mặc định) mới được lập trình, **chưa chạy thử trên máy thật** (xem mục bên dưới).
+- Chế độ **allow-list** (chặn mặc định): chưa kiểm chứng việc luật cho phép mở được lưu lượng thật ra ngoài máy, và các quyền cố định cho DHCP, DNS, ICMPv6 (xem mục bên dưới).
 - Hộp hỏi "ứng dụng mới muốn ra mạng" chưa chặn trước được kết nối (WFP chỉ báo sự kiện sau khi đã quyết định).
 - Luật theo **service** (`--service`) và **gói UWP** (`--package`) đã được lập trình và kiểm tra phần tạo điều kiện lọc (SID dịch vụ khớp `sc.exe showsid`), nhưng **chưa chạy thử với WFP thật** (cần máy thật có quyền admin).
 - Luật theo **đường dẫn exe có thể bị vượt qua** bằng cách đổi tên, chuyển chỗ hoặc thay file exe. Ghim nội dung file (mục **Ghim nội dung file**) chặn được việc *thay* file đối với luật cho phép; không giữ được luật chặn khi chương trình bị đổi tên.
@@ -53,8 +54,8 @@ netgate add --package Microsoft.WindowsStore_8wekyb3d8bbwe       # một gói UW
 ```
 
 `--port` và `--local-port` cần `--proto tcp|udp` (ICMP không có cổng); các mục `--addr` là *hoặc* với nhau, các điều kiện khác là *và*; tối đa 64 mục mỗi danh sách; cổng 0 và dải ngược (A lớn hơn B) bị từ chối. Địa chỉ IPv4 chỉ áp dụng cho đường IPv4,
-địa chỉ IPv6 chỉ cho đường IPv6. `netgate list` hiển thị phạm vi của từng luật. Đã chạy thử trên máy thật: TCP + cổng đích
-và địa chỉ đơn (`scripts/e2e.ps1`); chưa thử: dải cổng, UDP, IPv6. Với luật chiều **vào**, `--port` là cổng của phía đối
+địa chỉ IPv6 chỉ cho đường IPv6. `netgate list` hiển thị phạm vi của từng luật. Đã chạy thử với WFP thật (`scripts/e2e.ps1`): TCP,
+UDP, IPv4/IPv6 loopback, địa chỉ đơn, dải cổng đích, cổng cục bộ chiều vào; chưa thử: CIDR, dải địa chỉ, ICMP, `--local-addr`. Với luật chiều **vào**, `--port` là cổng của phía đối
 diện, không phải cổng đang nghe của máy. Xem quyết định D9 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Ghim nội dung file (SHA-256)
@@ -75,7 +76,7 @@ netgate pin 3 <sha256>                                # chỉ nhận nếu file 
 - Người có quyền ghi vào thư mục chứa chương trình và canh đúng lúc kiểm tra để tráo file qua lại vẫn có thể giữ quyền. Nên để chương trình được ghim trong thư mục chỉ quản trị viên ghi được.
 - Một luật cho phép **không ghim** của cùng chương trình vẫn cho phép nó.
 - Tối đa 256 luật ghim, file tối đa 512 MiB. Đây là so khớp nội dung, **không** kiểm tra chữ ký số.
-- Mới kiểm tra bằng test (không cần quyền admin); **chưa chạy với WFP thật**, kể cả việc kết nối đang mở có bị cắt khi thu hồi quyền hay không. Chi tiết: D38 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+- Với WFP thật mới kiểm luật **chặn** có ghim khi file bị đổi (D46). Luật **cho phép** có ghim và việc thu hồi quyền mới có test; **chưa biết** kết nối đang mở có bị cắt khi thu hồi hay không. Chi tiết: D38 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Nhóm luật và lịch theo tuần
 
@@ -92,7 +93,7 @@ netgate group remove games --yes # xóa mọi luật trong nhóm
 - Luật chỉ có hiệu lực trong khung giờ. Luật chặn ngoài giờ không chặn; luật cho phép (ở chế độ allow-list) ngoài giờ không cấp quyền. `--days` không kèm `--hours` là cả ngày; khung qua nửa đêm (`22:00-06:00`) tính theo ngày bắt đầu.
 - Lịch ghi sẵn độ lệch so với UTC lúc tạo (mặc định của máy, hoặc `--utc-offset +07:00`), vì người dùng thường đổi được múi giờ Windows. Đổi lại, lịch **không theo giờ mùa hè**. Giờ được xét theo đồng hồ hệ thống (đổi đồng hồ cần quyền).
 - Service xét lại mỗi giây. Thêm hoặc gỡ bộ lọc thất bại thì được báo trong `netgate status` và thử lại.
-- Mới kiểm bằng test; **chưa chạy với WFP thật**, kể cả việc kết nối đang mở có bị cắt khi khung giờ bắt đầu hay không. Chi tiết: D40 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+- Với WFP thật đã kiểm bật/tắt và gỡ nhóm luật (D46). **Lịch** mới kiểm bằng test; chưa biết kết nối đang mở có bị cắt khi khung giờ bắt đầu hay không. Chi tiết: D40 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Blocklist địa chỉ
 
@@ -145,12 +146,12 @@ netgate log off
 
 - Thống kê đếm theo sự kiện WFP, giữ trong bộ nhớ của service (mất khi khởi động lại), tối đa 300 chương trình. Cột "bởi netgate" tách các lần chặn do filter của netgate khỏi Windows Firewall hay phần mềm khác. Kết nối được phép chỉ đếm được khi Windows bật audit; **không đo dung lượng**.
 - File nhật ký (gỡ cài đặt giữ lại nó, trừ khi dùng `-RemoveConfig`): `%ProgramData%\netgate\logs\netgate.log` (chỉ SYSTEM và Administrators đọc được), mỗi dòng một JSON, tối đa 5 MiB mỗi file và 4 file cũ. File chứa **địa chỉ đích** của các kết nối bị chặn (và cả kết nối được phép nếu Windows bật audit). Chương trình bất kỳ tạo ra nhiều kết nối bị chặn có thể đẩy dòng cũ ra ngoài, nên đây không phải bằng chứng kiểm toán.
-- Mới kiểm bằng test; **chưa chạy với WFP thật**. Chi tiết: D42 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+- Với WFP thật đã kiểm: sự kiện chặn được gắn đúng số luật hoặc "(no rule)" và được đếm là "bởi netgate". File nhật ký mới kiểm bằng test. Chi tiết: D42 và D46 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Chế độ allow-list (chặn mặc định)
 
 > **CẢNH BÁO: chế độ này chặn TOÀN BỘ lưu lượng mạng, trừ loopback, DHCP, DNS, ICMPv6 và các ứng dụng có luật cho phép.
-> Nó có thể cắt máy bạn khỏi mạng và chưa được kiểm chứng trên máy thật. Hãy thử trên máy ảo hoặc khi có đường vào thứ hai
+> Nó có thể cắt máy bạn khỏi mạng và mới được kiểm chứng một phần. Hãy thử trên máy ảo hoặc khi có đường vào thứ hai
 > (ví dụ phát wifi từ điện thoại). Làm theo [docs/MANUAL_TEST_ALLOWLIST.md](docs/MANUAL_TEST_ALLOWLIST.md).**
 
 ```powershell
@@ -182,7 +183,7 @@ có quyền thì giao diện báo "access denied"). Giao diện có:
 - Cảnh báo màu đỏ khi có luật không được áp dụng lúc khởi động, khi PANIC làm dở, khi allow-list không vào được lúc khởi động.
 - Sau mỗi lệnh, các nút chờ trạng thái mới từ service (tối đa 3 giây) để một cú bấm đúp không thêm luật hai lần.
 - Mất kết nối: banner có hướng dẫn, các nút bị khóa, số liệu cũ bị xóa. Menu **Ngôn ngữ** (Tự động, English, Tiếng Việt).
-- Không có icon khay hệ thống (D4, D6).
+- Icon khay hệ thống là tùy chọn (mục bên dưới).
 
 ## Biểu tượng khay và thông báo
 
@@ -190,7 +191,7 @@ Trong tab **Log** của giao diện, mặc định cả hai đều tắt:
 
 - **Biểu tượng ở khay hệ thống:** thu nhỏ sẽ ẩn cửa sổ; bấm biểu tượng để mở lại; menu có Mở, Chương trình bị chặn gần nhất, Thoát. Đóng cửa sổ vẫn thoát netgate.
 - **Thông báo khi một chương trình bị chặn:** chỉ trong chế độ allow-list, cho chương trình chưa có luật; mỗi chương trình tối đa một lần trong 10 phút, tất cả cộng lại tối đa một lần trong 15 giây. Bấm thông báo mở cửa sổ hỏi; **cho phép chiều ra 10 phút** cần thêm một cú bấm trong cửa sổ đó, hết giờ luật tự gỡ. Không có nút này cho `svchost.exe`, đường dẫn có ký tự ẩn và chương trình có luật ghim nội dung. Vì có giới hạn tần suất, một chương trình liên tục đổi đường dẫn có thể làm lỡ thông báo của chương trình khác; tab Log và Thống kê vẫn đầy đủ.
-- Netgate phải đang chạy thì mới có thông báo (giao diện chạy quyền admin; chưa có tự khởi động cùng Windows).
+- Netgate phải đang chạy thì mới có thông báo (giao diện chạy quyền admin và không tự khởi động cùng Windows; riêng service thì bật được, xem mục **Bộ cài MSI**).
 - Đã thử trên máy thật: thu nhỏ, mở lại từ biểu tượng, cửa sổ khi bấm thông báo (gửi message thẳng vào cửa sổ, giao diện **không** chạy quyền admin, service không chạy). **Chưa thử:** thông báo hiện thật khi có kết nối bị chặn, và biểu tượng khi giao diện chạy quyền admin. Chi tiết: D43 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Khóa giao diện bằng mật khẩu
@@ -214,9 +215,16 @@ cargo test --workspace                          # logic, giao thức và test gi
 $env:NETGATE_UI_SNAPSHOTS = "$PWD\snaps"; cargo test -p netgate-ui render_tests -- --test-threads=1   # ảnh PNG các màn hình
 ```
 
-`e2e.ps1` chỉ chặn một bản sao của curl, chỉ gọi tới 127.0.0.1, dùng thư mục cấu hình riêng và phiên WFP dynamic; báo cáo ở
-`target\e2e\report.txt`. Sự kiện kết nối (`netgate events`) được WFP giao theo lô nên có thể đến trễ một lúc; trong các lần
-chạy E2E, lưu lượng bị chặn tới 127.0.0.1 cũng như tới địa chỉ LAN của máy đều có sự kiện Drop (D26). Test giao diện (`render_tests`) vẽ mọi màn hình với dữ liệu giả và kiểm tra không có nút nào tràn ra ngoài (D22).
+`e2e.ps1` chỉ chặn các bản sao riêng (curl và chương trình thử `netprobe`, build bằng
+`cargo build --release -p netgate --example netprobe`), dùng thư mục cấu hình riêng và phiên WFP dynamic. Máy chủ thử nằm
+trên loopback; thêm `-Internet` mới gọi ra `https://github.com`. Báo cáo ở `target\e2e\report.txt`. Sự kiện kết nối
+(`netgate events`) được WFP giao theo lô nên có thể đến trễ (D26). Test giao diện (`render_tests`) vẽ mọi màn hình với dữ
+liệu giả (D22).
+
+**Chưa kiểm chứng với WFP thật:** luật cho phép mở lưu lượng thật trong allow-list và việc thu hồi nó khi file ghim đổi;
+quyền cố định DHCP, DNS, ICMPv6; IPv6 và chiều vào với máy khác; ICMP, CIDR, dải địa chỉ, `--local-addr`; luật service và
+package; blocklist; lịch; kết nối đang mở có bị cắt hay không. Trên giao diện thật quyền admin: thông báo bị chặn, icon
+khay, khóa mật khẩu, đồng hồ đếm ngược allow-list. Bộ cài: chứng chỉ ký thật, hộp UAC của shortcut, khởi động lại máy.
 
 ## Dùng thử
 
