@@ -461,11 +461,13 @@ fn spawn_timer(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, cfg_path: PathBuf, apps
                 (c.apps.take_save(now()), c.journal.take(wall_clock()))
             };
             if let Some(text) = lines {
-                if !log.write(&text) {
-                    ctl.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .journal
-                        .unwritten(&text);
+                let written = log.write(&text);
+                if written < text.len() {
+                    let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
+                    // Not once the log is off: that would retry for good.
+                    if c.cfg.log_to_file {
+                        c.journal.unwritten(&text[written..]);
+                    }
                 }
             }
             let Some(text) = apps else {
@@ -504,20 +506,25 @@ impl LogFile {
         }
     }
 
-    /// Lines that cannot be written are dropped (false): the log never holds the service up.
-    fn write(&mut self, text: &str) -> bool {
+    /// Returns how many bytes of `text` went in. The rest is dropped: the log never holds the
+    /// service up.
+    fn write(&mut self, text: &str) -> usize {
         let done = if self.ready {
             Ok(())
         } else {
             crate::secure_dir::ensure_private_dir(&self.dir)
         }
+        .map_err(|e| (0, e))
         .and_then(|()| {
             self.ready = true;
-            journal::append(&self.dir, text).map_err(|e| e.to_string())
+            journal::append(&self.dir, text).map_err(|u| (u.written, u.error.to_string()))
         });
         match done {
-            Ok(()) => self.failing = false,
-            Err(e) => {
+            Ok(()) => {
+                self.failing = false;
+                text.len()
+            }
+            Err((written, e)) => {
                 // The folder is checked and, if need be, made again next time.
                 self.ready = false;
                 if !self.failing {
@@ -527,9 +534,9 @@ impl LogFile {
                     );
                 }
                 self.failing = true;
+                written
             }
         }
-        !self.failing
     }
 }
 

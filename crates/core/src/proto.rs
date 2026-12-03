@@ -448,21 +448,23 @@ impl<E: Enforcer> Controller<E> {
         self.collect_events(now);
         let mut mode_changed = false;
         if self.pending_until.is_some_and(|d| now >= d) {
+            // A failed panic leaves the same retry behind.
+            let why = if self.panic_failed {
+                "leaving allow-list mode after a failed panic"
+            } else {
+                "allow-list mode not confirmed"
+            };
             match self.leave_allow_mode() {
                 Ok(c) => {
                     mode_changed = c;
-                    self.log_own(
-                        now,
-                        "allow-list mode not confirmed",
-                        Response::ok("reverted"),
-                    );
+                    self.log_own(now, why, Response::ok("reverted"));
                 }
                 // Stays pending and expired, so the next tick retries.
                 Err(e) => {
                     // Once, not at every retry.
                     if self.revert_error.is_none() {
                         let failed = Response::err(format!("could not revert: {e}"));
-                        self.log_own(now, "allow-list mode not confirmed", failed);
+                        self.log_own(now, why, failed);
                     }
                     self.revert_error = Some(e);
                 }

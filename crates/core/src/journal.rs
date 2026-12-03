@@ -194,9 +194,17 @@ impl Journal {
         }
     }
 
-    /// Text from [`Self::take`] that could not be written: its lines are counted as lost.
+    /// The part of a [`Self::take`] text that could not be written: its lines are counted as
+    /// lost, and a line that already counted lost ones keeps its number.
     pub fn unwritten(&mut self, text: &str) {
-        self.lost(text.lines().count() as u64);
+        let lines = text.lines().fold(0u64, |n, line| {
+            let counted = serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .filter(|v| v["type"] == "lost")
+                .and_then(|v| v["lines"].as_u64());
+            n.saturating_add(counted.unwrap_or(1))
+        });
+        self.lost(lines);
     }
 
     pub(crate) fn change(&mut self, now: u64, what: String, resp: &Response) {
@@ -261,79 +269,102 @@ impl Journal {
     }
 }
 
+/// A write that did not finish: `written` bytes of the text, whole lines, are in the log.
+#[derive(Debug)]
+pub struct Unfinished {
+    pub written: usize,
+    pub error: io::Error,
+}
+
 /// Appends `text`, whole lines, to the log in `dir`, rotating so that no file passes the size
 /// limit (a single line longer than that gets a file of its own).
-pub fn append(dir: &Path, text: &str) -> io::Result<()> {
+pub fn append(dir: &Path, text: &str) -> Result<(), Unfinished> {
     append_within(dir, text, MAX_FILE_BYTES, ROTATED)
 }
 
-fn append_within(dir: &Path, text: &str, max: u64, keep: u32) -> io::Result<()> {
-    let current = dir.join(FILE_NAME);
-    let mut rest = text;
-    while !rest.is_empty() {
-        let size = match fs::metadata(&current) {
-            Ok(m) => m.len(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(e),
-        };
-        let mut fits = 0;
-        for line in rest.split_inclusive('\n') {
-            if size.saturating_add((fits + line.len()) as u64) > max {
-                break;
-            }
-            fits += line.len();
+fn append_within(dir: &Path, text: &str, max: u64, keep: u32) -> Result<(), Unfinished> {
+    let mut written = 0;
+    while written < text.len() {
+        match append_some(dir, &text[written..], max, keep) {
+            Ok(n) => written += n,
+            Err(error) => return Err(Unfinished { written, error }),
         }
-        if fits == 0 {
-            if size > 0 {
-                rotate(dir, keep)?;
-                continue;
-            }
-            fits = rest.find('\n').map_or(rest.len(), |i| i + 1);
-        }
-        let (now, later) = rest.split_at(fits);
-        fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&current)?
-            .write_all(now.as_bytes())?;
-        rest = later;
     }
     Ok(())
 }
 
+/// Writes the lines of `text` that fit into the current file, rotating first when none does.
+/// Returns how many bytes went in (0 right after a rotation).
+fn append_some(dir: &Path, text: &str, max: u64, keep: u32) -> io::Result<usize> {
+    let current = dir.join(FILE_NAME);
+    let size = match fs::metadata(&current) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    let mut fits = 0;
+    for line in text.split_inclusive('\n') {
+        if size.saturating_add((fits + line.len()) as u64) > max {
+            break;
+        }
+        fits += line.len();
+    }
+    if fits == 0 {
+        if size > 0 {
+            rotate(dir, keep)?;
+            return Ok(0);
+        }
+        fits = text.find('\n').map_or(text.len(), |i| i + 1);
+    }
+    fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&current)?
+        .write_all(&text.as_bytes()[..fits])?;
+    Ok(fits)
+}
+
 /// Moves the current file to `netgate.1.log` and the older ones up. A step that fails (a file
 /// held open by another program) must not cost history, however often it is tried again: the
-/// current file is moved first, so nothing is touched while it is held, and older files move
-/// only into a free place; the oldest is deleted only when there is none.
+/// current file is moved aside first, so nothing is touched while it is held.
 fn rotate(dir: &Path, keep: u32) -> io::Result<()> {
     let current = dir.join(FILE_NAME);
     let staging = dir.join(STAGING_NAME);
-    let old = |i: u32| dir.join(format!("netgate.{i}.log"));
+    // Left by a rotation that was cut short: it takes its place first, never written over.
+    if staging.try_exists()? {
+        shift_in(dir, &staging, keep)?;
+    }
     fs::rename(&current, &staging)?;
-    let shifted = (|| {
-        let mut free = None;
-        for i in 1..=keep {
-            if !old(i).try_exists()? {
-                free = Some(i);
-                break;
-            }
-        }
-        let free = match free {
-            Some(i) => i,
-            None => {
-                fs::remove_file(old(keep))?;
-                keep
-            }
-        };
-        for i in (1..free).rev() {
-            fs::rename(old(i), old(i + 1))?;
-        }
-        fs::rename(&staging, old(1))
-    })();
+    let shifted = shift_in(dir, &staging, keep);
     if shifted.is_err() {
+        // Should this fail too, the next rotation picks the file up.
         let _ = fs::rename(&staging, &current);
     }
     shifted
+}
+
+/// Makes `file` the newest of the older logs. Older files move only into a free place; the
+/// oldest is deleted only when there is none.
+fn shift_in(dir: &Path, file: &Path, keep: u32) -> io::Result<()> {
+    let old = |i: u32| dir.join(format!("netgate.{i}.log"));
+    let mut free = None;
+    for i in 1..=keep {
+        if !old(i).try_exists()? {
+            free = Some(i);
+            break;
+        }
+    }
+    let free = match free {
+        Some(i) => i,
+        None => {
+            fs::remove_file(old(keep))?;
+            keep
+        }
+    };
+    for i in (1..free).rev() {
+        fs::rename(old(i), old(i + 1))?;
+    }
+    fs::rename(file, old(1))
 }
 
 #[cfg(test)]
@@ -467,9 +498,24 @@ mod tests {
         j.started(5);
         let text = j.take(9).unwrap();
         assert!(text.contains("service started"));
+        // 4000 connections, the change and the 3 already lost; failing again keeps the number.
         j.unwritten(&text);
-        let again = lines(&j.take(10).unwrap());
-        assert_eq!(again[0]["lines"], MAX_PENDING as u64 + 2);
+        let again = j.take(10).unwrap();
+        j.unwritten(&again);
+        let again = lines(&j.take(11).unwrap());
+        assert_eq!(again[0]["lines"], MAX_PENDING as u64 + 4);
+    }
+
+    #[test]
+    fn a_file_left_by_a_cut_short_rotation_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(STAGING_NAME), "left\n").unwrap();
+        append_within(dir.path(), "line 0\n", 10, 4).unwrap();
+        append_within(dir.path(), "line 1\n", 10, 4).unwrap();
+        let read = |n: &str| fs::read_to_string(dir.path().join(n)).unwrap();
+        assert_eq!(read("netgate.2.log"), "left\n");
+        assert_eq!(read("netgate.1.log"), "line 0\n");
+        assert!(!dir.path().join(STAGING_NAME).exists());
     }
 
     #[test]
