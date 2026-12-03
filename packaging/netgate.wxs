@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  netgate installer (WiX 5). Build it with scripts\build-msi.ps1.
+  Installs to Program Files only (the service runs as SYSTEM), registers the Windows service to
+  start on demand, keeps the chosen start type across upgrades, and keeps the rules in
+  %ProgramData%\netgate when uninstalled.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="netgate" Manufacturer="netgate" Version="$(var.Version)"
+           UpgradeCode="6f0d2c55-3a7e-4c1f-9d2e-8b7a4e0f51c9" Scope="perMachine">
+    <SummaryInformation Description="netgate per-application firewall" />
+    <!-- The old version is removed inside the transaction, so a failed upgrade brings it back. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer netgate is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="netgate" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main">
+      <ComponentGroupRef Id="Files" />
+    </Feature>
+
+    <ComponentGroup Id="Files" Directory="INSTALLFOLDER">
+      <Component>
+        <File Id="ServiceExe" Source="$(var.BinDir)\netgate-service.exe" KeyPath="yes" />
+        <!-- Stopping it drops every netgate filter and releases the file. -->
+        <ServiceControl Id="StopNetgate" Name="netgate" Stop="both" Wait="yes" />
+      </Component>
+      <Component>
+        <File Id="CliExe" Source="$(var.BinDir)\netgate.exe" KeyPath="yes" />
+      </Component>
+      <Component>
+        <File Id="UiExe" Source="$(var.BinDir)\netgate-ui.exe" KeyPath="yes">
+          <Shortcut Id="UiShortcut" Directory="ProgramMenuFolder" Name="netgate" Arguments="--elevate"
+                    Description="netgate (asks for administrator rights)"
+                    WorkingDirectory="INSTALLFOLDER" Advertise="yes" />
+        </File>
+      </Component>
+      <Component>
+        <File Id="LicenseFile" Source="$(var.Root)\LICENSE" KeyPath="yes" />
+      </Component>
+      <Component>
+        <File Id="ThirdPartyFile" Source="$(var.Licenses)" Name="THIRD_PARTY_LICENSES.txt" KeyPath="yes" />
+      </Component>
+      <Component>
+        <File Id="InstallDoc" Source="$(var.Root)\docs\INSTALL.md" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <CustomAction Id="RegisterService" FileRef="ServiceExe" ExeCommand="register"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="UnregisterOnRollback" FileRef="ServiceExe" ExeCommand="unregister"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="UnregisterService" FileRef="ServiceExe" ExeCommand="unregister"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+
+    <InstallExecuteSequence>
+      <!-- A real removal only: an upgrade keeps the registration and with it the start type. -->
+      <Custom Action="UnregisterService" Before="RemoveFiles"
+              Condition="(REMOVE=&quot;ALL&quot;) AND (NOT UPGRADINGPRODUCTCODE)" />
+      <Custom Action="UnregisterOnRollback" Before="RegisterService"
+              Condition="(NOT Installed) AND (NOT WIX_UPGRADE_DETECTED)" />
+      <Custom Action="RegisterService" After="InstallFiles" Condition="NOT (REMOVE=&quot;ALL&quot;)" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

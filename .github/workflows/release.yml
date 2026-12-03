@@ -31,6 +31,44 @@ jobs:
       - run: cargo build --release --workspace --locked
       - name: Third-party licence list
         run: python scripts/third_party_licenses.py > THIRD_PARTY_LICENSES.txt
+      # Signing happens only for tags and only when the repository has a certificate in its
+      # secrets; otherwise the build stays unsigned.
+      - name: Sign the programs
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          NETGATE_SIGN_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          if (-not $env:SIGNING_PFX_BASE64) { Write-Host 'no certificate configured: unsigned build'; exit 0 }
+          $pfx = Join-Path $env:RUNNER_TEMP 'sign.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
+            ./scripts/sign.ps1 -PfxPath $pfx -Files target\release\netgate.exe, target\release\netgate-service.exe, target\release\netgate-ui.exe
+          } finally { Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue }
+      - name: Installer
+        shell: pwsh
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          NETGATE_SIGN_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          if ($env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+)') { $version = $Matches[1] }
+          elseif ($env:GITHUB_REF -like 'refs/tags/*') { throw "the tag $env:GITHUB_REF_NAME is not v<major>.<minor>.<patch>" }
+          else { $version = '0.0.1' }
+          $name = if ($env:GITHUB_REF -like 'refs/tags/*') { $env:GITHUB_REF_NAME } else { 'manual' }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $msi = "dist\netgate-$name-windows-x64.msi"
+          ./scripts/build-msi.ps1 -Version $version -Licenses THIRD_PARTY_LICENSES.txt -Out $msi
+          if ($env:GITHUB_REF -like 'refs/tags/*' -and $env:SIGNING_PFX_BASE64) {
+            $pfx = Join-Path $env:RUNNER_TEMP 'sign.pfx'
+            try {
+              [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
+              ./scripts/sign.ps1 -PfxPath $pfx -Files $msi
+            } finally { Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue }
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $msi)" | Out-File -Encoding ascii "$msi.sha256"
       - name: Package
         run: |
           name="netgate-${GITHUB_REF_NAME:-manual}-windows-x64"
@@ -46,6 +84,7 @@ jobs:
           name: netgate-windows-x64
           path: |
             dist/*.zip
+            dist/*.msi
             dist/*.sha256
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -65,6 +104,6 @@ jobs:
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
-          gh release create "$TAG" dist/*.zip dist/*.sha256 --repo "$REPO" \
+          gh release create "$TAG" dist/*.zip dist/*.msi dist/*.sha256 --repo "$REPO" \
             --title "netgate $TAG" \
-            --notes "Unsigned Windows x64 build (alpha). Read INSTALL.md in the zip and verify the SHA-256 file first. The install scripts and the elevated end-to-end scripts were run on one machine only."
+            --notes "Windows x64 build (alpha). Signed only if this repository has a signing certificate configured; check the file properties. Verify the SHA-256 file and read INSTALL.md first."

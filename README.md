@@ -216,6 +216,23 @@ cargo build --release
 Chi tiết cài đặt và gỡ cài đặt: [docs/INSTALL.md](docs/INSTALL.md). Thiết kế: [docs/DESIGN.md](docs/DESIGN.md).
 Quyết định: [docs/DECISIONS.md](docs/DECISIONS.md). Quy tắc làm việc: [AGENTS.md](AGENTS.md).
 
+## Bộ cài MSI và service Windows
+
+Bản phát hành có file `.msi`: cài vào `%ProgramFiles%
+etgate` và đăng ký service **netgate**. Sau khi cài, không có gì
+tự chạy; bạn tự bật (PowerShell quyền admin):
+
+```powershell
+Start-Service netgate
+& "$env:ProgramFiles
+etgate
+etgate-service.exe" autostart on
+```
+
+Dừng service là mọi filter của netgate biến mất. Gỡ bộ cài giữ lại luật và nhật ký trong `%ProgramData%
+etgate`. Bản
+phát hành chỉ được ký số khi kho mã có chứng chỉ; netgate không kèm chứng chỉ nào. Chi tiết: `docs/INSTALL.md`.
+
 ## Cấu trúc
 
 | Thư mục | Nội dung |

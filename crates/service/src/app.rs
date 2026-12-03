@@ -281,6 +281,11 @@ fn wall_clock() -> u64 {
 }
 
 fn config_path() -> Result<PathBuf, String> {
+    Ok(data_dir()?.join("config.json"))
+}
+
+/// `%ProgramData%\netgate`, made private (SYSTEM and Administrators).
+pub fn data_dir() -> Result<PathBuf, String> {
     let base = std::env::var_os("ProgramData").ok_or("ProgramData is not set")?;
     let dir = PathBuf::from(base).join("netgate");
     // Parent folders may be missing in odd setups; the data folder itself is created private.
@@ -288,7 +293,7 @@ fn config_path() -> Result<PathBuf, String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     crate::secure_dir::ensure_private_dir(&dir)?;
-    Ok(dir.join("config.json"))
+    Ok(dir)
 }
 
 /// Moves a config file we will not use aside under a name that never overwrites an older one.
@@ -540,7 +545,11 @@ impl LogFile {
     }
 }
 
-pub fn run() -> Result<(), String> {
+/// Makes the controller hold still for good: whoever calls it is about to end the process.
+pub type Quiesce = Box<dyn FnOnce() + Send>;
+
+/// Serves until something fails. `listening` is called once the pipe accepts clients.
+pub fn run(listening: impl FnOnce(Quiesce)) -> Result<(), String> {
     let path = config_path()?;
     let apps_path = path.with_file_name("apps.json");
     let cfg = load_config(&path);
@@ -593,7 +602,12 @@ pub fn run() -> Result<(), String> {
     let (wake, woken) = channel();
     spawn_pin_watch(Arc::clone(&ctl), woken);
 
-    serve(&ctl, &path, &wake)
+    let held = Arc::clone(&ctl);
+    let quiesce: Quiesce = Box::new(move || {
+        // Never unlocked: no request or timer round starts after this one.
+        std::mem::forget(held.lock().unwrap_or_else(|e| e.into_inner()));
+    });
+    serve(&ctl, &path, &wake, move || listening(quiesce))
 }
 
 /// Pause between two rounds over the pinned programs, at least; four times as long as the
@@ -666,6 +680,7 @@ fn serve(
     ctl: &Mutex<Controller<WfpEnforcer>>,
     cfg_path: &std::path::Path,
     wake: &Sender<()>,
+    listening: impl FnOnce(),
 ) -> Result<(), String> {
     let sddl: Vec<u16> = PIPE_SDDL.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -707,7 +722,8 @@ fn serve(
             std::io::Error::last_os_error()
         ));
     }
-    eprintln!("netgate-service listening on {PIPE_NAME} (Ctrl-C to stop; filters vanish with it)");
+    eprintln!("netgate-service listening on {PIPE_NAME} (filters vanish when it stops)");
+    listening();
 
     loop {
         // SAFETY: valid pipe handle; a client that connected early gives ERROR_PIPE_CONNECTED.
