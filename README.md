@@ -92,7 +92,7 @@ netgate apps off
 ```
 
 - Hai nguồn: kết nối bị chặn (sự kiện WFP) và bảng kết nối TCP đọc 3 giây một lần. **Danh sách không đầy đủ:** kết nối quá ngắn và UDP không được thấy. Kết nối đầu tiên của một ứng dụng không giữ lại được để hỏi.
-- Trong giao diện (mục ứng dụng mới): **Cho phép** (bấm hai lần, chiều đi ra, có thể ghim), **Chặn**, **Bỏ qua**. `svchost.exe` không có nút Cho phép; hãy dùng luật theo service.
+- Trong giao diện (mục ứng dụng mới): **Cho phép** (bấm hai lần, chiều đi ra, có thể ghim), **Chặn**, **Bỏ qua**. `svchost.exe` không có nút Cho phép; hãy dùng luật theo service. Đường dẫn có ký tự vô hình hoặc đảo chiều chữ được hiện thành `\u{..}` và cũng không có nút Cho phép.
 - Luật cho phép chỉ có tác dụng ở chế độ allow-list, nên có thể duyệt trước rồi mới bật chế độ đó.
 - Lưu ở `%ProgramData%\netgate\apps.json` (chỉ SYSTEM và Administrators): đường dẫn chương trình, thời điểm và số lần; không lưu địa chỉ đích. Tối đa 500 chương trình (32 mỗi thư mục) và 256 mục bỏ qua. Người dùng thường vẫn có thể làm đầy danh sách bằng cách chạy nhiều chương trình từ nhiều thư mục.
 - Chưa chạy với service thật. Chi tiết: D39 trong [docs/DECISIONS.md](docs/DECISIONS.md).

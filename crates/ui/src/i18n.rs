@@ -240,6 +240,8 @@ strings! {
     TrackListens => "waits for incoming connections", "đang chờ kết nối đến";
     TrackEvicted => "The list was full: {0} program(s) were dropped from it.", "Danh sách đã đầy: {0} chương trình bị loại khỏi danh sách.";
     TrackPin => "Pin the file content when allowing", "Ghim nội dung file khi cho phép";
+    TrackDeceptive => "Hidden characters in the path", "Đường dẫn có ký tự ẩn";
+    TrackDeceptiveHelp => "The path contains invisible or reordering characters (shown as \\u{..}), which can imitate another program. Allowing it from this list is off.", "Đường dẫn có ký tự vô hình hoặc đảo chiều chữ (hiện thành \\u{..}), có thể giả dạng chương trình khác. Không cho phép từ danh sách này.";
     TrackSharedHost => "No Allow here", "Không có nút Cho phép";
     TrackSharedHostHelp => "svchost.exe runs many Windows services, so allowing the program would allow all of them. Use a service rule instead.", "svchost.exe chạy nhiều dịch vụ Windows, nên cho phép chương trình này là cho phép tất cả. Hãy dùng luật theo dịch vụ.";
     Ignore => "Ignore", "Bỏ qua";

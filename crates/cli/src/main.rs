@@ -18,8 +18,8 @@ use netgate_core::discovery::SeenProgram;
 use netgate_core::proto::{Request, Response, MAX_REQUEST};
 use netgate_core::transfer::{export_rules, import_rules, MAX_BYTES};
 use netgate_core::{
-    AddrSpec, AppId, Config, Direction, Mode, PinKind, PinProblem, Protocol, Rule, RuleAction,
-    Scope, PIN_LEN,
+    is_deceptive, safe_path, AddrSpec, AppId, Config, Direction, Mode, PinKind, PinProblem,
+    Protocol, Rule, RuleAction, Scope, PIN_LEN,
 };
 use std::io::Read;
 use std::path::Path;
@@ -152,46 +152,6 @@ fn pin_problem_line(id: u64, problems: &[PinProblem]) -> Option<String> {
     Some(format!("      ! {what}{permit}"))
 }
 
-/// True for characters that could hide or reorder what a printed path really says: controls,
-/// line separators, bidirectional marks and overrides, zero-width and other invisible characters.
-fn is_deceptive(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}'
-                | '\u{034f}'
-                | '\u{061c}'
-                | '\u{115f}'
-                | '\u{1160}'
-                | '\u{17b4}'
-                | '\u{17b5}'
-                | '\u{180b}'..='\u{180f}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}'
-                | '\u{feff}'
-                | '\u{ffa0}'
-                | '\u{fff9}'..='\u{fffb}'
-                | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0000}'..='\u{e0fff}'
-        )
-}
-
-/// A path as it is safe to print: deceptive characters become `\u{..}`.
-fn safe_path(p: &str) -> String {
-    let mut out = String::with_capacity(p.len());
-    for c in p.chars() {
-        if is_deceptive(c) {
-            out.extend(c.escape_unicode());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// One program in `apps` output.
 fn app_line(a: &SeenProgram) -> String {
     format!(
@@ -226,6 +186,11 @@ fn apps_text(
     } else {
         out.push(format!("programs without a rule ({}):", apps.len()));
         out.extend(apps.iter().map(app_line));
+    }
+    if apps.iter().any(|a| a.path.chars().any(is_deceptive))
+        || (show_ignored && ignored.iter().any(|p| p.chars().any(is_deceptive)))
+    {
+        out.push("WARNING: a path above contains invisible or reordering characters, shown as \\u{..}. That text is NOT the real path: do not copy it into add or ignore.".into());
     }
     if evicted > 0 {
         out.push(format!(

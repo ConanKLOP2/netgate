@@ -16,7 +16,7 @@ use crate::path::validate_exe_path;
 use crate::proto::{Controller, Enforcer, Response};
 use crate::rule::{AppId, Rule};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
@@ -70,12 +70,31 @@ pub struct AppBook {
     /// Keyed by the ASCII-lower-cased path (Windows file names; no Unicode folding, D32).
     apps: BTreeMap<String, SeenProgram>,
     ignored: BTreeMap<String, String>,
-    /// Programs pushed out because the list or a folder was full.
+    /// Programs pushed out, or at least once left out, because the list or a folder was full.
     evicted: u64,
     dirty: bool,
     /// Something the user asked for is not on disk yet: save without waiting.
     urgent: bool,
+    /// The text taken last carried such a change.
+    taken_urgent: bool,
+    /// An urgent save that failed is not tried again before this.
+    retry_at: u64,
     saved_at: u64,
+}
+
+/// Pause before a failed save of the user's change is tried again.
+const RETRY_AFTER_SECS: u64 = 5;
+
+/// Lower-cased (ASCII) paths that an unexpired exe rule names.
+fn ruled_paths(rules: &[Rule], now: u64) -> HashSet<String> {
+    rules
+        .iter()
+        .filter(|r| !r.is_expired(now))
+        .filter_map(|r| match &r.app {
+            AppId::Exe(p) => Some(p.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn folder(key: &str) -> &str {
@@ -120,8 +139,14 @@ impl AppBook {
                     .iter()
                     .filter(|(k, _)| !full_folder || folder(k) == here)
                     .min_by_key(|(_, a)| a.last_seen)
-                    .map(|(k, _)| k.clone())?;
-                self.apps.remove(&oldest);
+                    .map(|(k, a)| (k.clone(), a.last_seen))?;
+                // Only something seen longer ago makes room. Otherwise more programs than fit,
+                // all running, would push each other out in turn and lose every history.
+                if oldest.1 >= time {
+                    self.evicted = self.evicted.max(1);
+                    return None;
+                }
+                self.apps.remove(&oldest.0);
                 self.evicted = self.evicted.saturating_add(1);
             }
         }
@@ -139,7 +164,9 @@ impl AppBook {
     }
 
     pub fn record_event(&mut self, e: &NetEvent) {
-        let Some(path) = e.app.as_deref() else {
+        // A replacement character means the name could not be converted: a rule made from it
+        // would name another file.
+        let Some(path) = e.app.as_deref().filter(|p| !p.contains('\u{fffd}')) else {
             return;
         };
         let kind = e.kind;
@@ -157,6 +184,23 @@ impl AppBook {
                 Sighting::Connected => a.connected = a.connected.saturating_add(1),
                 Sighting::Listening => a.listens = true,
             }
+        }
+    }
+
+    /// One reading of the connections. Programs already listed are refreshed first, so that a
+    /// newcomer can only take the place of one that was not seen this time.
+    pub fn record_sample(&mut self, found: &[(String, Sighting)], time: u64) {
+        let listed = |b: &Self, p: &str| b.apps.contains_key(&p.to_ascii_lowercase());
+        let (known, new): (Vec<_>, Vec<_>) = found.iter().partition(|(p, _)| listed(self, p));
+        for (path, how) in known.into_iter().chain(new) {
+            self.record_sighting(path, *how, time);
+        }
+    }
+
+    /// Drops a program that got a rule: it needs no decision and must not hold a place.
+    pub(crate) fn forget(&mut self, path: &str) {
+        if self.apps.remove(&path.to_ascii_lowercase()).is_some() {
+            self.dirty = true;
         }
     }
 
@@ -196,14 +240,7 @@ impl AppBook {
     /// Listed programs that no unexpired exe rule names, in the order they first appeared (so
     /// that rows do not move under the pointer).
     pub fn without_rule(&self, rules: &[Rule], now: u64) -> Vec<SeenProgram> {
-        let ruled: std::collections::HashSet<String> = rules
-            .iter()
-            .filter(|r| !r.is_expired(now))
-            .filter_map(|r| match &r.app {
-                AppId::Exe(p) => Some(p.to_ascii_lowercase()),
-                _ => None,
-            })
-            .collect();
+        let ruled = ruled_paths(rules, now);
         let mut v: Vec<SeenProgram> = self
             .apps
             .iter()
@@ -221,7 +258,8 @@ impl AppBook {
     /// The text to write now, if anything is due: changes the user asked for at once,
     /// observations at most every [`SAVE_EVERY_SECS`].
     pub fn take_save(&mut self, now: u64) -> Option<String> {
-        let due = self.urgent || now.saturating_sub(self.saved_at) >= SAVE_EVERY_SECS;
+        let due = (self.urgent && now >= self.retry_at)
+            || now.saturating_sub(self.saved_at) >= SAVE_EVERY_SECS;
         if !self.dirty || !due {
             return None;
         }
@@ -233,14 +271,17 @@ impl AppBook {
         };
         let text = serde_json::to_string(&file).ok()?;
         self.dirty = false;
+        self.taken_urgent = self.urgent;
         self.urgent = false;
         self.saved_at = now;
         Some(text)
     }
 
-    /// A save failed: try again at the next occasion.
+    /// A save failed. A change the user asked for is tried again after a few seconds.
     pub fn save_failed(&mut self) {
         self.dirty = true;
+        self.urgent |= self.taken_urgent;
+        self.retry_at = self.saved_at.saturating_add(RETRY_AFTER_SECS);
     }
 
     /// Reads a saved book, applying every limit again. A missing file is an empty book that is
@@ -293,18 +334,46 @@ impl AppBook {
 
 impl<E: Enforcer> Controller<E> {
     /// Moves new network events into the program list (nothing while collection is off).
-    pub(crate) fn collect_events(&mut self) {
-        let Ok(log) = self.events.lock() else {
-            return;
+    pub(crate) fn collect_events(&mut self, now: u64) {
+        let new = {
+            let Ok(log) = self.events.lock() else {
+                return;
+            };
+            if !self.apps.tracking() {
+                self.events_read = log.last_seq();
+                return;
+            }
+            log.since(self.events_read, usize::MAX)
         };
-        if !self.apps.tracking() {
-            self.events_read = log.last_seq();
+        if new.is_empty() {
             return;
         }
-        for e in log.since(self.events_read, usize::MAX) {
+        let ruled = ruled_paths(&self.cfg.rules, now);
+        for e in new {
             self.events_read = e.seq;
-            self.apps.record_event(&e.event);
+            let has_rule = e
+                .event
+                .app
+                .as_ref()
+                .is_some_and(|p| ruled.contains(&p.to_ascii_lowercase()));
+            if !has_rule {
+                self.apps.record_event(&e.event);
+            }
         }
+    }
+
+    /// A reading of the connections made by the service. Programs with a rule are left out.
+    pub fn record_sample(&mut self, found: &[(String, Sighting)], now: u64) {
+        if !self.apps.tracking() || found.is_empty() {
+            return;
+        }
+        let ruled = ruled_paths(&self.cfg.rules, now);
+        let unruled: Vec<(String, Sighting)> = found
+            .iter()
+            .filter(|(p, _)| !ruled.contains(&p.to_ascii_lowercase()))
+            .cloned()
+            .collect();
+        self.apps.record_sample(&unruled, now);
     }
 
     pub(crate) fn apps_reply(&self, now: u64) -> Response {
@@ -317,9 +386,9 @@ impl<E: Enforcer> Controller<E> {
         }
     }
 
-    pub(crate) fn set_tracking(&mut self, on: bool) -> Response {
+    pub(crate) fn set_tracking(&mut self, on: bool, now: u64) -> Response {
         // What happened before the switch was turned on is not collected.
-        self.collect_events();
+        self.collect_events(now);
         self.apps.set_tracking(on);
         Response::Ok {
             message: if on {
@@ -421,6 +490,71 @@ mod tests {
         }
         assert_eq!(b.without_rule(&[], 20_000).len(), MAX_APPS);
         assert!(b.evicted() > 0);
+    }
+
+    #[test]
+    fn one_program_too_many_does_not_push_the_others_out_in_turn() {
+        let mut b = on();
+        let found: Vec<(String, Sighting)> = (0..=MAX_PER_FOLDER)
+            .map(|i| (format!(r"C:\one\a{i:02}.exe"), Sighting::Connected))
+            .collect();
+        for t in 1..=5u64 {
+            b.record_sample(&found, t * 3);
+        }
+        let v = b.without_rule(&[], 100);
+        assert_eq!(v.len(), MAX_PER_FOLDER);
+        assert!(
+            v.iter().all(|a| a.first_seen == 3 && a.connected == 5),
+            "{v:?}"
+        );
+        // One that stops being seen makes room.
+        b.record_sample(&found[1..], 100);
+        assert!(b
+            .without_rule(&[], 100)
+            .iter()
+            .any(|a| a.path == found[MAX_PER_FOLDER].0));
+    }
+
+    #[test]
+    fn programs_with_a_rule_hold_no_place() {
+        let mut c = ctl();
+        c.handle(Request::AppsTrack { on: true }, 0);
+        let path = |i: usize| format!(r"C:\one\r{i}.exe");
+        for i in 0..MAX_PER_FOLDER {
+            c.record_sample(&[(path(i), Sighting::Connected)], 1);
+            c.handle(
+                Request::Add {
+                    rule: exe_rule(&path(i)),
+                },
+                1,
+            );
+        }
+        let mut found: Vec<(String, Sighting)> = (0..MAX_PER_FOLDER)
+            .map(|i| (path(i), Sighting::Connected))
+            .collect();
+        found.push((r"C:\one\new.exe".into(), Sighting::Connected));
+        c.record_sample(&found, 2);
+        c.record_sample(&found, 5);
+        assert_eq!(listed(&mut c, 6).len(), 1);
+        assert_eq!(c.apps.evicted(), 0);
+        c.apps.clear();
+        assert!(c.apps.without_rule(&[], 9).is_empty());
+    }
+
+    #[test]
+    fn a_failed_save_of_a_user_change_is_retried_soon() {
+        let mut b = on();
+        assert!(b.take_save(1000).is_some());
+        b.save_failed();
+        assert_eq!(b.take_save(1001), None);
+        assert!(b.take_save(1000 + RETRY_AFTER_SECS).is_some());
+    }
+
+    #[test]
+    fn a_name_that_could_not_be_converted_is_not_listed() {
+        let mut b = on();
+        b.record_event(&event("C:\\x\\a\u{fffd}.exe", EventKind::Drop, 1));
+        assert!(b.without_rule(&[], 2).is_empty());
     }
 
     #[test]

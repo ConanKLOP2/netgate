@@ -251,6 +251,20 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
+/// [`file_name`] of a path already made safe to show: the `\u{..}` spellings contain no
+/// separator of their own, a backslash followed by `u{` stays with the name.
+pub fn file_name_of_shown(shown: &str) -> &str {
+    let mut end = shown.len();
+    while let Some(i) = shown[..end].rfind(['\\', '/']) {
+        if shown[i + 1..].starts_with("u{") {
+            end = i;
+        } else {
+            return &shown[i + 1..];
+        }
+    }
+    shown
+}
+
 /// `svchost.exe` hosts many services at once: allowing the program would allow all of them.
 pub fn is_service_host(path: &str) -> bool {
     file_name(path).eq_ignore_ascii_case("svchost.exe")
@@ -292,7 +306,7 @@ pub fn action_label(a: RuleAction, lang: Lang) -> &'static str {
 
 pub fn app_label(a: &AppId, lang: Lang) -> String {
     match a {
-        AppId::Exe(p) => p.clone(),
+        AppId::Exe(p) => netgate_core::safe_path(p),
         AppId::Package(p) => i18n::tr_fmt(lang, Key::AppPackage, &[p]),
         AppId::Service(s) => i18n::tr_fmt(lang, Key::AppService, &[s]),
     }
@@ -592,6 +606,8 @@ mod tests {
         assert!(!is_service_host(r"C:\x\notsvchost.exe"));
         assert!(!is_service_host(r"C:\svchost.exe\app.exe"));
         assert_eq!(file_name(r"C:\a\b.exe"), "b.exe");
+        assert_eq!(file_name_of_shown(r"C:\a\b\u{200b}.exe"), r"b\u{200b}.exe");
+        assert_eq!(file_name_of_shown(r"C:\a\b.exe"), "b.exe");
     }
 
     #[test]

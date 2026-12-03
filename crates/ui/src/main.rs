@@ -11,7 +11,9 @@ mod worker;
 use eframe::egui;
 use i18n::{tr, tr_fmt, Key, Lang, LangSetting};
 use model::{LogBuffer, Notice, SeenApps, ServiceApps};
-use netgate_core::{Direction, EventKind, Mode, PinKind, PinProblem, Rule, RuleAction};
+use netgate_core::{
+    is_deceptive, safe_path, Direction, EventKind, Mode, PinKind, PinProblem, Rule, RuleAction,
+};
 use settings::Settings;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1037,11 +1039,11 @@ impl App {
                                 sized(
                                     ui,
                                     [w_app, row_h],
-                                    egui::Label::new(&r.app)
+                                    egui::Label::new(safe_path(&r.app))
                                         .truncate()
                                         .sense(egui::Sense::click()),
                                 )
-                                .on_hover_text(&r.app)
+                                .on_hover_text(safe_path(&r.app))
                                 .context_menu(|ui| {
                                     if !known {
                                         return;
@@ -1215,7 +1217,10 @@ impl App {
                         }
                         ui.weak(counts);
                         ui.horizontal_wrapped(|ui| {
-                            if model::is_service_host(&a.path) {
+                            if a.path.chars().any(is_deceptive) {
+                                ui.colored_label(red(ui), tr(lang, Key::TrackDeceptive))
+                                    .on_hover_text(tr(lang, Key::TrackDeceptiveHelp));
+                            } else if model::is_service_host(&a.path) {
                                 ui.weak(tr(lang, Key::TrackSharedHost))
                                     .on_hover_text(tr(lang, Key::TrackSharedHostHelp));
                             } else {
@@ -1352,7 +1357,7 @@ impl App {
                     block = Some(a.path.clone());
                 }
                 ui.vertical(|ui| {
-                    ui.label(&a.path);
+                    ui.label(safe_path(&a.path));
                     ui.weak(tr_fmt(
                         lang,
                         Key::NewAppCounts,
@@ -1393,10 +1398,15 @@ enum AppAction {
 /// A program as two lines that never widen the panel: the file name, then the whole path (both
 /// cut short when needed, the full path on hover).
 fn path_lines(ui: &mut egui::Ui, path: &str) {
-    ui.add(egui::Label::new(egui::RichText::new(model::file_name(path)).strong()).truncate())
-        .on_hover_text(path);
-    ui.add(egui::Label::new(egui::RichText::new(path).small().weak()).truncate())
-        .on_hover_text(path);
+    // Invisible and reordering characters are spelled out: a look-alike must not look alike.
+    let shown = safe_path(path);
+    ui.add(
+        egui::Label::new(egui::RichText::new(model::file_name_of_shown(&shown)).strong())
+            .truncate(),
+    )
+    .on_hover_text(&shown);
+    ui.add(egui::Label::new(egui::RichText::new(&shown).small().weak()).truncate())
+        .on_hover_text(&shown);
 }
 
 /// A button of a program's row, named "`verb` `path`" for accessibility so rows can be told apart.
@@ -1410,7 +1420,11 @@ fn path_button(
     let resp = ui.add_enabled(enabled, button);
     let enabled = resp.enabled();
     resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, enabled, format!("{verb} {path}"))
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            enabled,
+            format!("{verb} {}", safe_path(path)),
+        )
     });
     resp
 }
@@ -2165,6 +2179,23 @@ mod render_tests {
                 usize::from(shown)
             );
         }
+    }
+
+    #[test]
+    fn a_look_alike_path_is_spelled_out_and_offers_no_allow_button() {
+        let fake = "C:\\Program\u{200b} Files\\chrome.exe";
+        let mut a = connected(Lang::En);
+        a.noticed = Some(ServiceApps {
+            tracking: true,
+            apps: vec![program(fake)],
+            ignored: vec![],
+            evicted: 0,
+        });
+        let mut h = harness(egui::vec2(1100.0, 1400.0), a);
+        h.run_steps(3);
+        let shown = safe_path(fake);
+        assert_eq!(h.query_all_by_label(&format!("Block {shown}")).count(), 1);
+        assert_eq!(h.query_all_by_label(&format!("Allow {shown}")).count(), 0);
     }
 
     #[test]

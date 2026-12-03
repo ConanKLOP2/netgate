@@ -333,7 +333,7 @@ impl<E: Enforcer> Controller<E> {
     /// Revert an unconfirmed allow-list mode, remove expired rules (and their filters).
     /// Returns true when the config changed.
     pub fn tick(&mut self, now: u64) -> bool {
-        self.collect_events();
+        self.collect_events(now);
         let mut mode_changed = false;
         if self.pending_until.is_some_and(|d| now >= d) {
             match self.leave_allow_mode() {
@@ -394,7 +394,12 @@ impl<E: Enforcer> Controller<E> {
             Some(_) => Ok(()),
         };
         match applied {
-            Ok(()) => Ok(id),
+            Ok(()) => {
+                if let Some(AppId::Exe(p)) = self.cfg.rules.last().map(|r| &r.app) {
+                    self.apps.forget(p);
+                }
+                Ok(id)
+            }
             Err(e) => {
                 self.pins.forget(id);
                 let _ = self.cfg.remove(id);
@@ -877,7 +882,7 @@ impl<E: Enforcer> Controller<E> {
                     .unwrap_or_default(),
             },
             Request::Apps => self.apps_reply(now),
-            Request::AppsTrack { on } => self.set_tracking(on),
+            Request::AppsTrack { on } => self.set_tracking(on, now),
             Request::AppsIgnore { path } => match self.apps.ignore(&path) {
                 Ok(()) => Response::ok("ignored"),
                 Err(e) => Response::err(e),

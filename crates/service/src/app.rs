@@ -403,10 +403,7 @@ fn spawn_app_sampler(ctl: Arc<Mutex<Controller<WfpEnforcer>>>) {
                 Ok(found) => {
                     failing = false;
                     let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
-                    let time = now();
-                    for (path, how) in &found {
-                        c.apps.record_sighting(path, *how, time);
-                    }
+                    c.record_sample(&found, now());
                 }
                 Err(e) => {
                     if !failing {
