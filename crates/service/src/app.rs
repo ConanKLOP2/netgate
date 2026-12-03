@@ -281,6 +281,11 @@ fn wall_clock() -> u64 {
 }
 
 fn config_path() -> Result<PathBuf, String> {
+    Ok(data_dir()?.join("config.json"))
+}
+
+/// `%ProgramData%\netgate`, made private (SYSTEM and Administrators).
+pub fn data_dir() -> Result<PathBuf, String> {
     let base = std::env::var_os("ProgramData").ok_or("ProgramData is not set")?;
     let dir = PathBuf::from(base).join("netgate");
     // Parent folders may be missing in odd setups; the data folder itself is created private.
@@ -288,7 +293,7 @@ fn config_path() -> Result<PathBuf, String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     crate::secure_dir::ensure_private_dir(&dir)?;
-    Ok(dir.join("config.json"))
+    Ok(dir)
 }
 
 /// Moves a config file we will not use aside under a name that never overwrites an older one.
@@ -298,7 +303,7 @@ fn quarantine(path: &std::path::Path, why: &str) {
         .map_or(0, |d| d.as_secs());
     let bad = path.with_extension(format!("json.bad.{stamp}"));
     let kept = std::fs::rename(path, &bad).is_ok();
-    eprintln!(
+    say!(
         "WARNING: config not used ({why}); starting with the default config{}",
         if kept {
             format!(", the old file was kept as {}", bad.display())
@@ -364,7 +369,7 @@ fn load_config(path: &std::path::Path) -> Config {
         .map_or(0, |d| d.as_secs());
     let copy = path.with_extension(format!("json.unreadable.{stamp}"));
     let _ = std::fs::copy(path, &copy);
-    eprintln!(
+    say!(
         "WARNING: config could not be read ({}); starting with the default config, the file was left in place (copy: {})",
         last_io.unwrap_or_default(),
         copy.display()
@@ -391,7 +396,7 @@ fn load_apps(path: &std::path::Path) -> AppBook {
             .map_or(0, |d| d.as_secs());
         let bad = path.with_extension(format!("json.bad.{stamp}"));
         let kept = std::fs::rename(path, &bad).is_ok();
-        eprintln!(
+        say!(
             "WARNING: {} not used ({why}); tracking of programs without a rule is off and its list empty{}",
             path.display(),
             if kept {
@@ -432,7 +437,7 @@ fn spawn_app_sampler(ctl: Arc<Mutex<Controller<WfpEnforcer>>>) {
                 }
                 Err(e) => {
                     if !failing {
-                        eprintln!("warning: cannot read the connections: {e}");
+                        say!("warning: cannot read the connections: {e}");
                     }
                     failing = true;
                 }
@@ -481,7 +486,7 @@ fn spawn_timer(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, cfg_path: PathBuf, apps
                         .apps
                         .save_failed();
                     if !apps_failing {
-                        eprintln!("warning: could not save {}: {e}", apps_path.display());
+                        say!("warning: could not save {}: {e}", apps_path.display());
                     }
                     apps_failing = true;
                 }
@@ -528,7 +533,7 @@ impl LogFile {
                 // The folder is checked and, if need be, made again next time.
                 self.ready = false;
                 if !self.failing {
-                    eprintln!(
+                    say!(
                         "warning: could not write the log in {}: {e}",
                         self.dir.display()
                     );
@@ -540,7 +545,11 @@ impl LogFile {
     }
 }
 
-pub fn run() -> Result<(), String> {
+/// Makes the controller hold still for good: whoever calls it is about to end the process.
+pub type Quiesce = Box<dyn FnOnce() + Send>;
+
+/// Serves until something fails. `listening` is called once the pipe accepts clients.
+pub fn run(listening: impl FnOnce(Quiesce)) -> Result<(), String> {
     let path = config_path()?;
     let apps_path = path.with_file_name("apps.json");
     let cfg = load_config(&path);
@@ -556,7 +565,7 @@ pub fn run() -> Result<(), String> {
     }) {
         Ok(s) => Some(s),
         Err(e) => {
-            eprintln!("warning: no network events: {e}");
+            say!("warning: no network events: {e}");
             None
         }
     };
@@ -581,7 +590,7 @@ pub fn run() -> Result<(), String> {
         ctl.journal.started(wall_clock());
     }
     for w in ctl.startup(now()) {
-        eprintln!("warning: {w}");
+        say!("warning: {w}");
     }
     let ctl = Arc::new(Mutex::new(ctl));
 
@@ -593,7 +602,12 @@ pub fn run() -> Result<(), String> {
     let (wake, woken) = channel();
     spawn_pin_watch(Arc::clone(&ctl), woken);
 
-    serve(&ctl, &path, &wake)
+    let held = Arc::clone(&ctl);
+    let quiesce: Quiesce = Box::new(move || {
+        // Never unlocked: no request or timer round starts after this one.
+        std::mem::forget(held.lock().unwrap_or_else(|e| e.into_inner()));
+    });
+    serve(&ctl, &path, &wake, move || listening(quiesce))
 }
 
 /// Pause between two rounds over the pinned programs, at least; four times as long as the
@@ -647,7 +661,7 @@ fn spawn_pin_watch(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, wake: Receiver<()>)
                     .apply_pin_result(t, read, now());
                 for line in log {
                     if !said.contains(&line) {
-                        eprintln!("warning: {line}");
+                        say!("warning: {line}");
                     }
                     lines.insert(line);
                 }
@@ -666,6 +680,7 @@ fn serve(
     ctl: &Mutex<Controller<WfpEnforcer>>,
     cfg_path: &std::path::Path,
     wake: &Sender<()>,
+    listening: impl FnOnce(),
 ) -> Result<(), String> {
     let sddl: Vec<u16> = PIPE_SDDL.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -707,13 +722,14 @@ fn serve(
             std::io::Error::last_os_error()
         ));
     }
-    eprintln!("netgate-service listening on {PIPE_NAME} (Ctrl-C to stop; filters vanish with it)");
+    say!("netgate-service listening on {PIPE_NAME} (filters vanish when it stops)");
+    listening();
 
     loop {
         // SAFETY: valid pipe handle; a client that connected early gives ERROR_PIPE_CONNECTED.
         if let Err(e) = unsafe { ConnectNamedPipe(pipe, None) } {
             if e.code() != ERROR_PIPE_CONNECTED.to_hresult() {
-                eprintln!("connect: {e}");
+                say!("connect: {e}");
                 // A client that connected and left between two clients (ERROR_NO_DATA) leaves
                 // the pipe in the closing state: without a disconnect every retry fails the same
                 // way and the service would spin without ever serving `panic` again.

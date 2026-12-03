@@ -1,0 +1,4 @@
+# The C runtime is linked into the programs: a clean Windows does not have the Visual C++
+# redistributable, and the installer runs netgate-service.exe while installing.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

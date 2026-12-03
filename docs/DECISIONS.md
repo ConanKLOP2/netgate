@@ -465,3 +465,14 @@ Reverse: revert the PR; `tray` and `notify` in `ui.json` are then ignored.
 - The first row of the top bar has a fixed height: a centred layout there made the panel grow with every frame while any line stood below it.
 - Checked by unit and headless UI tests with private temp folders. Not verified: a real window (minimise, tray, 5 idle minutes, typing with an input method), the elevated UI with the real ProgramData folder, a real access-denied file, and the time 600000 iterations take on the UI thread.
 Reverse: revert the PR; delete `ui-lock.json` from an elevated shell.
+
+## D45 - Round 7, step 6b: Windows service, MSI and signing
+
+Proposal 10.
+- `netgate-service` is now also a Windows service (`register`, `unregister`, `autostart on|off`, `service` for the service control manager). A newly registered service starts on demand only; registering again keeps the chosen start type and starts an automatic one. `register` refuses a program outside `%ProgramFiles%` (it runs as LocalSystem), quotes the command line, depends on BFE and restarts three times after a crash. Stopping ends the process, so the dynamic session drops every filter; before that the controller lock is taken for good, so nothing is half saved. Errors go to `service.log` in the data folder (1 MiB, one older file).
+- The MSI (WiX 5.0.2, per machine, `%ProgramFiles%\netgate` only) calls `register`/`unregister` itself instead of using the service tables, because those would reset the start type on every upgrade. Uninstall keeps `%ProgramData%\netgate`. A service started by hand stays stopped after an upgrade. A running UI or CLI holds its file and makes Windows Installer ask for a restart.
+- The Start menu shortcut passes `--elevate`: the UI starts itself again with "runas" and Windows asks.
+- Signing is a hook (`scripts/sign.ps1`, secrets `SIGNING_PFX_BASE64`/`SIGNING_PFX_PASSWORD`, tags only). No certificate exists, so releases are unsigned until the owner adds one; key stores that cannot export a PFX need another signing step.
+- The CI job `msi` builds the installer and installs, runs, upgrades and removes it on the throwaway runner, and signs with a throwaway certificate. Not verified: a real certificate with timestamping, the UAC prompt of the shortcut, and behaviour at a real boot.
+- A panic in any thread of the service ends the process (a service without its serving thread would look healthy while `panic` could not reach it), so the filters go and the failure actions restart it; printing never panics. A removal that Windows Installer rolls back registers the service again with its automatic start (`restore`). The C runtime is linked statically (`.cargo/config.toml`): a clean Windows has no redistributable.
+Reverse: uninstall the MSI (or `netgate-service unregister`), revert the PR.

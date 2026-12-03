@@ -1,4 +1,36 @@
-# Install and uninstall (M5)
+# Install and uninstall
+
+## MSI installer
+
+Run `netgate-<version>-windows-x64.msi` (it asks for administrator rights), or quietly from an elevated shell:
+
+```powershell
+msiexec /i netgate-<version>-windows-x64.msi /qn
+```
+
+- Installs to `%ProgramFiles%\netgate` and registers the Windows service **netgate**. Nothing is started and nothing
+  starts with Windows until you choose it:
+
+```powershell
+Start-Service netgate
+& "$env:ProgramFiles\netgate\netgate-service.exe" autostart on
+```
+
+- The Start menu shortcut **netgate** opens the UI and asks for administrator rights.
+- Installing a newer MSI upgrades in place: the service is stopped (its filters go), the start type is kept, and a
+  service that starts with Windows is started again. A service you had started by hand stays stopped.
+- Uninstalling stops and removes the service and the program files. Rules and logs stay in `%ProgramData%\netgate`.
+- Do not mix it with `install.ps1`: run `uninstall.ps1` first if you used the scripts.
+- The MSI is signed only when the release was built with a certificate (see "Signing").
+
+## Signing
+
+`scripts\sign.ps1` signs files with a PFX. The release workflow signs the programs and the MSI on a version tag when the
+repository has the secrets `SIGNING_PFX_BASE64` (the PFX, base64) and `SIGNING_PFX_PASSWORD`. netgate ships no
+certificate. Publicly trusted code signing certificates are now usually kept in a hardware or cloud key store and cannot
+be exported to a PFX; such a store needs its own signing step in place of this one.
+
+## Install scripts (without the MSI)
 
 All commands in an **elevated** PowerShell. Both scripts support `-WhatIf` (preview, changes nothing).
 
@@ -52,7 +84,7 @@ Stops and removes the task, stops netgate processes that run from the install fo
 removes the shortcut and the install folder (only if it carries the marker), and keeps `%ProgramData%\netgate` unless
 `-RemoveConfig` is given.
 
-Not done: a signed installer exe (SmartScreen will warn on unsigned binaries), adding `netgate.exe` to PATH, a real
-Windows service (SCM) instead of the scheduled task. See D5 in `DECISIONS.md`.
+The scripts use a scheduled task; the MSI registers a real Windows service. Neither adds `netgate.exe` to PATH. See D5
+and D45 in `DECISIONS.md`.
 
 The scripts are tested end to end (private folders, no scheduled task) by running them elevated; see D23.

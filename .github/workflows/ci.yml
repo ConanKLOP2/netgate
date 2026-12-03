@@ -30,6 +30,42 @@ jobs:
         run: ./scripts/check-scripts.ps1
       - name: Third-party licence list builds
         run: python scripts/third_party_licenses.py > /dev/null
+  msi:
+    # Builds the installer, then installs, runs, upgrades and removes it on this throwaway runner.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (the exact version comes from rust-toolchain.toml)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --release --workspace --locked
+      - name: The programs need no Visual C++ redistributable
+        run: |
+          foreach ($exe in 'netgate.exe', 'netgate-service.exe', 'netgate-ui.exe') {
+            $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("target\release\$exe"))
+            if ($text -match '(?i)(vcruntime140[^\\/]{0,4}\.dll|api-ms-win-crt-)') { throw "$exe imports $($Matches[1])" }
+            Write-Host "$exe is self contained"
+          }
+      - run: dotnet tool install --global wix --version 5.0.2
+      - name: Build two versions of the installer
+        run: |
+          python scripts/third_party_licenses.py | Out-File -Encoding utf8 THIRD_PARTY_LICENSES.txt
+          ./scripts/build-msi.ps1 -Version 0.0.1 -Licenses THIRD_PARTY_LICENSES.txt -Out netgate-1.msi
+          ./scripts/build-msi.ps1 -Version 0.0.2 -Licenses THIRD_PARTY_LICENSES.txt -Out netgate-2.msi
+      - name: Signing works (throwaway certificate)
+        run: |
+          $env:NETGATE_SIGN_PASSWORD = [guid]::NewGuid().ToString()
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=netgate CI throwaway' -CertStoreLocation Cert:\CurrentUser\My
+          $secure = ConvertTo-SecureString $env:NETGATE_SIGN_PASSWORD -AsPlainText -Force
+          Export-PfxCertificate -Cert $cert -FilePath "$env:RUNNER_TEMP\ci.pfx" -Password $secure | Out-Null
+          Copy-Item target\release\netgate.exe "$env:RUNNER_TEMP\signed.exe"
+          Copy-Item netgate-1.msi "$env:RUNNER_TEMP\signed.msi"
+          ./scripts/sign.ps1 -PfxPath "$env:RUNNER_TEMP\ci.pfx" -Files "$env:RUNNER_TEMP\signed.exe", "$env:RUNNER_TEMP\signed.msi" -NoTimestamp -AllowUntrusted
+      - name: Install, upgrade and remove
+        run: ./scripts/msi-test.ps1 -Msi netgate-1.msi -UpgradeMsi netgate-2.msi
   audit:
     # Known vulnerabilities in the dependencies of Cargo.lock (unmaintained-crate warnings do not fail).
     runs-on: ubuntu-latest
