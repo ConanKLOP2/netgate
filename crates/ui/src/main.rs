@@ -10,7 +10,7 @@ mod worker;
 
 use eframe::egui;
 use i18n::{tr, tr_fmt, Key, Lang, LangSetting};
-use model::{LogBuffer, Notice, ScheduleForm, SeenApps, ServiceApps};
+use model::{LogBuffer, Notice, ScheduleForm, SeenApps, ServiceApps, ServiceStats};
 use netgate_core::{
     is_deceptive, safe_path, Direction, EventKind, Mode, PinKind, PinProblem, Rule, RuleAction,
 };
@@ -111,6 +111,7 @@ fn local_utc_offset_secs() -> i64 {
 enum Tab {
     Rules,
     Log,
+    Stats,
 }
 
 /// State of the pipe connection as last reported by the worker.
@@ -142,6 +143,13 @@ struct App {
     allow_pinned: bool,
     /// An Allow button of that list armed by a first click: (path, when).
     pending_allow: Option<(String, std::time::Instant)>,
+    /// The service's counts per program; `None` until received (never by an older service).
+    stats: Option<ServiceStats>,
+    /// Whether the service writes its log file, as last reported; `None` before the first report
+    /// and from a service without one.
+    log_file: Option<bool>,
+    /// Shared with the worker: true while the statistics tab is open.
+    stats_shown: Arc<AtomicBool>,
     tab: Tab,
     filter: String,
     exe: String,
@@ -212,13 +220,15 @@ impl App {
             .language;
         let system_lang = i18n::system_lang();
         let idle = Arc::new(AtomicBool::new(false));
-        Self::with_worker(
-            worker::spawn(move || ctx.request_repaint(), Arc::clone(&idle)),
-            setting,
-            system_lang,
-            settings_path,
-            idle,
-        )
+        let stats_shown = Arc::new(AtomicBool::new(false));
+        let worker = worker::spawn(
+            move || ctx.request_repaint(),
+            Arc::clone(&idle),
+            Arc::clone(&stats_shown),
+        );
+        let mut app = Self::with_worker(worker, setting, system_lang, settings_path, idle);
+        app.stats_shown = stats_shown;
+        app
     }
 
     /// The initial state around an already running worker (tests pass a detached one).
@@ -242,6 +252,9 @@ impl App {
             noticed: None,
             allow_pinned: false,
             pending_allow: None,
+            stats: None,
+            log_file: None,
+            stats_shown: Arc::new(AtomicBool::new(false)),
             tab: Tab::Rules,
             filter: String::new(),
             exe: String::new(),
@@ -274,6 +287,12 @@ impl App {
             settings_path,
             idle,
         }
+    }
+
+    /// Tells the worker whether the statistics tab is open (it asks for them only then).
+    fn tell_stats_shown(&self) {
+        self.stats_shown
+            .store(self.tab == Tab::Stats, Ordering::Relaxed);
     }
 
     /// Tells the worker whether the window is minimised (it then polls slowly).
@@ -350,8 +369,11 @@ impl App {
                     self.pending_trust = None;
                     self.noticed = None;
                     self.pending_allow = None;
+                    self.stats = None;
+                    self.log_file = None;
                 }
                 Msg::Apps(a) => self.noticed = Some(a),
+                Msg::Stats(s) => self.stats = Some(s),
                 Msg::State {
                     mode,
                     rules,
@@ -360,7 +382,9 @@ impl App {
                     pin_problems,
                     disabled_groups,
                     switched_off,
+                    log_file,
                 } => {
+                    self.log_file = log_file;
                     self.mode = Some(mode);
                     self.rules = rules;
                     self.disabled_groups = disabled_groups;
@@ -387,6 +411,7 @@ impl App {
                     // Another run of the service, possibly one without the list.
                     self.noticed = None;
                     self.pending_allow = None;
+                    self.stats = None;
                 }
                 Msg::Done(r) => {
                     self.in_flight.set(self.in_flight.get().saturating_sub(1));
@@ -1231,9 +1256,32 @@ impl App {
         });
     }
 
+    /// The service's log file switch.
+    fn log_file_check(&mut self, ui: &mut egui::Ui) {
+        // The box follows the service: it moves when the new state arrives.
+        let mut on = self.log_file == Some(true);
+        let check = egui::Checkbox::new(&mut on, self.t(Key::LogFileCheck));
+        // A service that reports a mode but no log switch has none.
+        let old = self.mode.is_some() && self.log_file.is_none() && self.link_up();
+        let help = self.t(if old {
+            Key::LogFileOld
+        } else {
+            Key::LogFileHelp
+        });
+        if ui
+            .add_enabled(self.can_act() && self.log_file.is_some(), check)
+            .on_hover_text(help)
+            .on_disabled_hover_text(help)
+            .changed()
+        {
+            self.send(Cmd::LogFile(on));
+        }
+    }
+
     fn log_tab(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         section(ui, self.t(Key::LogHeading), |ui| {
+            self.log_file_check(ui);
             ui.horizontal(|ui| {
                 ui.label(tr(lang, Key::FilterLabel));
                 ui.add(
@@ -1295,7 +1343,7 @@ impl App {
                                     EventKind::Drop => red(ui),
                                     EventKind::Allow => green(ui),
                                 };
-                                sized(
+                                let kind = sized(
                                     ui,
                                     [w_kind, row_h],
                                     egui::Label::new(
@@ -1303,6 +1351,9 @@ impl App {
                                             .color(color),
                                     ),
                                 );
+                                if let Some(c) = r.cause {
+                                    kind.on_hover_text(model::cause_label(c, lang));
+                                }
                                 let known = r.app != "?";
                                 // Sense::click so the right-click menu works on the label.
                                 sized(
@@ -1368,6 +1419,56 @@ impl App {
             }
             if let Some(a) = action {
                 self.apply_log_action(ui.ctx(), a);
+            }
+        });
+    }
+
+    /// The counts per program, in the order the service sends them.
+    fn stats_tab(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        section(ui, self.t(Key::StatsHeading), |ui| {
+            let idle = self.can_act();
+            let up = self.link_up();
+            let Some(stats) = &self.stats else {
+                let key = if up {
+                    Key::StatsNone
+                } else {
+                    Key::NotConnectedEmpty
+                };
+                ui.label(tr(lang, key));
+                return;
+            };
+            let now = now_secs();
+            let offset = local_utc_offset_secs();
+            let mut clear = false;
+            ui.horizontal(|ui| {
+                let b = egui::Button::new(tr(lang, Key::StatsClear));
+                clear = ui
+                    .add_enabled(idle, b)
+                    .on_hover_text(tr(lang, Key::StatsClearHelp))
+                    .clicked();
+                let since = model::format_seen(stats.since, now, offset, lang);
+                let text = tr_fmt(lang, Key::StatsSince, &[&since]);
+                ui.add(egui::Label::new(text).truncate());
+            });
+            ui.label(egui::RichText::new(tr(lang, Key::StatsNote)).small().weak());
+            for (n, key) in [
+                (stats.missed, Key::StatsMissed),
+                (stats.evicted, Key::StatsEvicted),
+            ] {
+                if n > 0 {
+                    let text = tr_fmt(lang, key, &[&n.to_string()]);
+                    ui.label(egui::RichText::new(text).small().color(red(ui)));
+                }
+            }
+            ui.add_space(6.0);
+            if stats.apps.is_empty() {
+                ui.label(tr(lang, Key::StatsEmpty));
+            } else {
+                stats_table(ui, &stats.apps, now, offset, lang);
+            }
+            if clear {
+                self.send(Cmd::StatsClear);
             }
         });
     }
@@ -1644,6 +1745,88 @@ impl App {
     }
 }
 
+/// The rows of the statistics tab. The program and destination columns share the width that is
+/// left and truncate (full text on hover), so the table fits even in the smallest window.
+fn stats_table(
+    ui: &mut egui::Ui,
+    apps: &[netgate_core::AppStat],
+    now: u64,
+    offset: i64,
+    lang: Lang,
+) {
+    ui.spacing_mut().item_spacing.x = 6.0;
+    let row_h = ui.spacing().interact_size.y;
+    let [w_blocked, w_ours, w_allowed, w_seen] = [58.0, 58.0, 62.0, 66.0];
+    let gaps = ui.spacing().item_spacing.x * 5.0;
+    let rest = ui.available_width() - (w_blocked + w_ours + w_allowed + w_seen) - gaps - 16.0;
+    let w_app = (rest * 0.5).max(60.0);
+    let w_remote = (rest * 0.5).max(60.0);
+    ui.horizontal(|ui| {
+        for (w, k, help) in [
+            (w_app, Key::ColProgram, Key::ColProgram),
+            (w_blocked, Key::ColBlocked, Key::ColBlocked),
+            (w_ours, Key::ColByNetgate, Key::ColByNetgateHelp),
+            (w_allowed, Key::ColAllowed, Key::ColAllowed),
+            (w_remote, Key::ColLastRemote, Key::ColLastRemote),
+            (w_seen, Key::ColLastSeen, Key::ColLastSeen),
+        ] {
+            let text = egui::RichText::new(tr(lang, k)).strong();
+            sized(ui, [w, row_h], egui::Label::new(text).truncate()).on_hover_text(tr(lang, help));
+        }
+    });
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .id_salt("stats_scroll")
+        .auto_shrink([false, false])
+        .show_rows(ui, row_h, apps.len(), |ui, range| {
+            for a in &apps[range] {
+                ui.horizontal(|ui| {
+                    stats_program(ui, a.app.as_deref(), [w_app, row_h], lang);
+                    for (w, n) in [
+                        (w_blocked, a.blocked),
+                        (w_ours, a.by_netgate),
+                        (w_allowed, a.allowed),
+                    ] {
+                        let n = n.to_string();
+                        sized(ui, [w, row_h], egui::Label::new(&n).truncate()).on_hover_text(n);
+                    }
+                    // Only drops have a destination here.
+                    let (remote, hover) = if a.blocked == 0 {
+                        ("-".to_string(), "-".to_string())
+                    } else {
+                        let r = model::remote_label(a.last_remote, a.last_remote_port);
+                        let hover = format!("{} {r}", model::proto_name(a.last_protocol));
+                        (r, hover)
+                    };
+                    sized(ui, [w_remote, row_h], egui::Label::new(remote).truncate())
+                        .on_hover_text(hover);
+                    let seen = model::format_seen(a.last_seen, now, offset, lang);
+                    sized(ui, [w_seen, row_h], egui::Label::new(&seen).truncate())
+                        .on_hover_text(seen);
+                });
+            }
+        });
+}
+
+/// The program cell: the file name, the whole path on hover; a path with characters that can
+/// imitate another one has them spelled out and is marked.
+fn stats_program(ui: &mut egui::Ui, path: Option<&str>, size: [f32; 2], lang: Lang) {
+    let Some(path) = path else {
+        let none = tr(lang, Key::StatsNoApp);
+        sized(ui, size, egui::Label::new(none).truncate()).on_hover_text(none);
+        return;
+    };
+    let shown = safe_path(path);
+    let mut name = egui::RichText::new(model::file_name_of_shown(&shown));
+    let mut hover = shown.clone();
+    if path.chars().any(is_deceptive) {
+        name = name.color(red(ui));
+        hover.push('\n');
+        hover.push_str(tr(lang, Key::TrackDeceptive));
+    }
+    sized(ui, size, egui::Label::new(name).truncate()).on_hover_text(hover);
+}
+
 /// Something the user chose on a log row (applied after the table is drawn).
 enum LogAction {
     Block(String),
@@ -1756,6 +1939,7 @@ impl eframe::App for App {
         // A minimised window runs only this: keep the worker's flag right and its channel empty.
         self.set_idle(ctx.input(|i| i.viewport().minimized.unwrap_or(false)));
         self.drain();
+        self.tell_stats_shown();
         if self.intercept_close(ctx) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1847,11 +2031,14 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::Rules, tr(lang, Key::TabRules));
                     ui.selectable_value(&mut self.tab, Tab::Log, tr(lang, Key::TabLog));
+                    ui.selectable_value(&mut self.tab, Tab::Stats, tr(lang, Key::TabStats));
                 });
+                self.tell_stats_shown();
                 ui.add_space(6.0);
                 match self.tab {
                     Tab::Rules => self.rules_tab(ui),
                     Tab::Log => self.log_tab(ui),
+                    Tab::Stats => self.stats_tab(ui),
                 }
             });
     }
@@ -2015,6 +2202,7 @@ mod render_tests {
                 app,
                 proto: "TCP".into(),
                 remote: remote.into(),
+                cause: None,
             });
         }
         a
@@ -2431,6 +2619,7 @@ mod render_tests {
             pin_problems: Vec::new(),
             disabled_groups: Vec::new(),
             switched_off: Vec::new(),
+            log_file: Some(false),
         })
         .unwrap();
         a.drain();
@@ -2455,6 +2644,7 @@ mod render_tests {
                     local_port: 0,
                     filter_id: None,
                 },
+                cause: None,
             });
         };
         // Switched off, and a service that has no list at all (no switch then).
@@ -2670,6 +2860,7 @@ mod render_tests {
             pin_problems: Vec::new(),
             disabled_groups: vec!["games".into()],
             switched_off: vec![1, 2],
+            log_file: Some(false),
         })
         .unwrap();
         a.drain();
@@ -2955,6 +3146,209 @@ mod render_tests {
         press(&mut h, "Sure? group bl.ads");
         assert!(matches!(cmds.try_recv(), Ok(Cmd::GroupRemove(n)) if n == "bl.ads"));
         assert!(cmds.try_recv().is_err());
+    }
+
+    const FAKE: &str = "C:\\Program\u{200b} Files\\chrome.exe";
+
+    fn app_stat(path: Option<&str>, blocked: u64, allowed: u64) -> netgate_core::AppStat {
+        netgate_core::AppStat {
+            app: path.map(String::from),
+            blocked,
+            by_netgate: blocked / 2,
+            allowed,
+            first_seen: 1,
+            last_seen: now_secs(),
+            last_remote: Some("2001:db8:85a3:1234:5678:8a2e:370:7334".parse().unwrap()),
+            last_remote_port: 443,
+            last_protocol: 6,
+        }
+    }
+
+    fn with_stats(lang: Lang) -> App {
+        let mut a = connected(lang);
+        a.tab = Tab::Stats;
+        let mut apps = vec![
+            app_stat(Some(&long_path()), 1_234_567_890, 987_654_321),
+            app_stat(Some(FAKE), 6, 0),
+            app_stat(None, 4, 1),
+            app_stat(Some(CURL), 0, 3),
+        ];
+        apps.extend((0..40).map(|i| app_stat(Some(&format!(r"C:\Tools\p{i}.exe")), 1, 0)));
+        a.stats = Some(ServiceStats {
+            since: now_secs() - 3 * 86_400,
+            apps,
+            missed: 12,
+            evicted: 3,
+        });
+        a
+    }
+
+    #[test]
+    fn statistics_fit_in_both_languages_and_sizes() {
+        for lang in [Lang::En, Lang::Vi] {
+            for (n, size) in [("big", BIG), ("min", MIN)] {
+                check(&format!("stats_{lang:?}_{n}"), with_stats(lang), size);
+                let mut empty = with_stats(lang);
+                empty.stats = Some(ServiceStats::default());
+                check(&format!("stats_empty_{lang:?}_{n}"), empty, size);
+                let mut none = with_stats(lang);
+                none.stats = None;
+                check(&format!("stats_none_{lang:?}_{n}"), none, size);
+                let mut h = harness(size, with_stats(lang));
+                h.run_steps(3);
+                // The last column and the first row stay inside the window.
+                for label in [
+                    tr(lang, Key::ColLastSeen),
+                    tr(lang, Key::TabStats),
+                    "ngtest-long-path-app.exe",
+                ] {
+                    let r = h.get_by_label(label).rect();
+                    assert!(r.max.x <= size.x && r.max.y <= size.y, "{label}: {r:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn statistics_show_the_notes_and_spell_out_a_look_alike_path() {
+        let mut h = harness(BIG, with_stats(Lang::En));
+        h.run_steps(3);
+        for label in [
+            "Counting since 3 d ago",
+            "12 event(s) came too fast and were not counted.",
+            "Too many programs: 3 were dropped from the counts.",
+            tr(Lang::En, Key::StatsNote),
+            "(no program)",
+        ] {
+            assert!(h.query_by_label(label).is_some(), "{label}");
+        }
+        let shown = safe_path(FAKE);
+        assert!(h
+            .query_by_label(model::file_name_of_shown(&shown))
+            .is_some());
+        assert_eq!(h.query_all_by_label_contains("\u{200b}").count(), 0);
+        let mut a = with_stats(Lang::En);
+        a.stats = Some(ServiceStats::default());
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        assert!(h.query_by_label("Nothing counted yet.").is_some());
+        assert_eq!(h.query_all_by_label_contains("came too fast").count(), 0);
+        assert_eq!(
+            h.query_all_by_label_contains("Too many programs").count(),
+            0
+        );
+    }
+
+    #[test]
+    fn statistics_clear_and_follow_the_link_and_the_tab() {
+        let (worker, tx, cmds) = worker::detached();
+        let mut a = with_stats(Lang::En);
+        a.worker = worker;
+        a.tab = Tab::Rules;
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        assert!(!h.state().stats_shown.load(Ordering::Relaxed));
+        press(&mut h, "Statistics");
+        assert!(h.state().stats_shown.load(Ordering::Relaxed));
+        press(&mut h, "Clear");
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::StatsClear)));
+        assert!(h.get_by_label("Clear").accesskit_node().is_disabled());
+        tx.send(Msg::LogReset).unwrap();
+        h.run_steps(3);
+        assert!(h.state().stats.is_none());
+        tx.send(Msg::Stats(ServiceStats::default())).unwrap();
+        h.run_steps(3);
+        assert!(h.state().stats.is_some());
+        tx.send(Msg::Link(Err("gone".into()))).unwrap();
+        h.run_steps(3);
+        assert!(h.state().stats.is_none());
+        press(&mut h, "Log");
+        assert!(!h.state().stats_shown.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_log_file_box_follows_the_service_and_needs_the_link() {
+        const EN: &str = "Write connections to the log file";
+        for lang in [Lang::En, Lang::Vi] {
+            for (n, size) in [("big", BIG), ("min", MIN)] {
+                let mut a = connected(lang);
+                a.tab = Tab::Log;
+                a.log_file = Some(true);
+                check(&format!("log_file_{lang:?}_{n}"), a, size);
+                let mut a = connected(lang);
+                a.tab = Tab::Log;
+                let mut h = harness(size, a);
+                h.run_steps(3);
+                let r = h.get_by_label(tr(lang, Key::LogFileCheck)).rect();
+                assert!(r.max.x <= size.x && r.max.y <= size.y, "{r:?}");
+            }
+        }
+        let (worker, tx, cmds) = worker::detached();
+        let mut a = connected(Lang::En);
+        a.worker = worker;
+        a.tab = Tab::Log;
+        a.log_file = Some(false);
+        // Also offered while the log is empty.
+        a.log.clear();
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        press(&mut h, EN);
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::LogFile(true))));
+        assert_ne!(
+            h.state().log_file,
+            Some(true),
+            "the box follows the service"
+        );
+        answered(&mut h);
+        tx.send(Msg::State {
+            mode: Mode::BlockList,
+            rules: Vec::new(),
+            pending_secs: None,
+            warning: None,
+            pin_problems: Vec::new(),
+            disabled_groups: Vec::new(),
+            switched_off: Vec::new(),
+            log_file: Some(true),
+        })
+        .unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().log_file, Some(true));
+        press(&mut h, EN);
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::LogFile(false))));
+        answered(&mut h);
+        tx.send(Msg::Link(Err("gone".into()))).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().log_file, None);
+        assert!(h.get_by_label(EN).accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn hovering_a_dropped_row_says_why() {
+        for (cause, why) in [
+            (netgate_core::Cause::NoRule, "no rule allows it"),
+            (netgate_core::Cause::Rule { id: 7 }, "rule 7"),
+            (netgate_core::Cause::Other, "not a current netgate filter"),
+        ] {
+            let mut a = connected(Lang::En);
+            a.tab = Tab::Log;
+            a.log.clear();
+            a.log.push(LogRow {
+                seq: 1,
+                time: "21:00:00".into(),
+                kind: EventKind::Drop,
+                app: CURL.into(),
+                proto: "TCP".into(),
+                remote: "10.0.0.5:80".into(),
+                cause: Some(cause),
+            });
+            let mut h = harness(BIG, a);
+            h.run_steps(3);
+            assert!(h.query_by_label(why).is_none());
+            // A pointer event of the headless harness only; the real mouse is not involved.
+            h.get_by_label("Dropped").hover();
+            h.run_steps(20);
+            assert!(h.query_by_label(why).is_some(), "{why}");
+        }
     }
 
     #[test]

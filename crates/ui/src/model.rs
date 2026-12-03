@@ -3,10 +3,11 @@
 use crate::i18n::{self, Key, Lang};
 use netgate_core::blocklist::GROUP_PREFIX;
 use netgate_core::{
-    valid_group, AddrSpec, AppId, Direction, EventKind, LoggedEvent, Rule, RuleAction, Schedule,
-    ScheduleError, Scope, SeenProgram, ALL_DAYS,
+    valid_group, AddrSpec, AppId, AppStat, Cause, Direction, EventKind, LoggedEvent, Rule,
+    RuleAction, Schedule, ScheduleError, Scope, SeenProgram, ALL_DAYS,
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::net::IpAddr;
 
 /// Most log rows kept in memory.
 pub const MAX_ROWS: usize = 2000;
@@ -21,6 +22,8 @@ pub struct LogRow {
     pub app: String,
     pub proto: String,
     pub remote: String,
+    /// For a drop, what the service found out about it.
+    pub cause: Option<Cause>,
 }
 
 /// `HH:MM:SS` for a unix timestamp shifted by `utc_offset_secs` (positive = east of UTC).
@@ -63,12 +66,48 @@ pub fn kind_key(k: EventKind) -> Key {
     }
 }
 
+/// `address:port`, with `?` for an address that was not reported.
+pub fn remote_label(remote: Option<IpAddr>, port: u16) -> String {
+    remote.map_or_else(
+        || format!("?:{port}"),
+        |a| std::net::SocketAddr::new(a, port).to_string(),
+    )
+}
+
+/// Why a connection was dropped, in a few words.
+pub fn cause_label(cause: Cause, lang: Lang) -> String {
+    match cause {
+        Cause::NoRule => i18n::tr(lang, Key::CauseNoRule).into(),
+        Cause::Rule { id } => i18n::tr_fmt(lang, Key::CauseRule, &[&id.to_string()]),
+        Cause::Other => i18n::tr(lang, Key::CauseOther).into(),
+    }
+}
+
+/// A moment of the service as a time of day, or as a number of days once it is a day old (a time
+/// of day alone would then mislead).
+pub fn format_seen(unix: u64, now: u64, utc_offset_secs: i64, lang: Lang) -> String {
+    match now.saturating_sub(unix) / 86_400 {
+        0 => format_time(unix, utc_offset_secs),
+        days => i18n::tr_fmt(lang, Key::DaysAgo, &[&days.to_string()]),
+    }
+}
+
+/// The service's counts per program (`Response::Stats`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceStats {
+    /// When counting started (unix seconds).
+    pub since: u64,
+    /// In the service's order.
+    pub apps: Vec<AppStat>,
+    /// Events the service could not count.
+    pub missed: u64,
+    /// Programs dropped from the counts because there were too many.
+    pub evicted: u64,
+}
+
 pub fn event_to_row(e: &LoggedEvent, utc_offset_secs: i64) -> LogRow {
     let x = &e.event;
-    let remote = x.remote.map_or_else(
-        || format!("?:{}", x.remote_port),
-        |a| std::net::SocketAddr::new(a, x.remote_port).to_string(),
-    );
+    let remote = remote_label(x.remote, x.remote_port);
     LogRow {
         seq: e.seq,
         time: format_time(x.time, utc_offset_secs),
@@ -76,6 +115,7 @@ pub fn event_to_row(e: &LoggedEvent, utc_offset_secs: i64) -> LogRow {
         app: x.app.clone().unwrap_or_else(|| "?".into()),
         proto: proto_name(x.protocol),
         remote,
+        cause: e.cause.filter(|_| x.kind == EventKind::Drop),
     }
 }
 
@@ -680,6 +720,7 @@ mod tests {
                 local_port: 5000,
                 filter_id: None,
             },
+            cause: None,
         }
     }
 
@@ -707,6 +748,27 @@ mod tests {
         assert_eq!(format_remaining(None, 10, Lang::En), "permanent");
         assert_eq!(format_remaining(Some(10), 10, Lang::En), "expired");
         assert_eq!(format_remaining(Some(71), 10, Lang::En), "2 min left");
+    }
+
+    #[test]
+    fn causes_and_moments_read_in_both_languages() {
+        let mut e = ev(1, None, EventKind::Drop, 0);
+        e.cause = Some(Cause::Rule { id: 4 });
+        assert_eq!(event_to_row(&e, 0).cause, Some(Cause::Rule { id: 4 }));
+        e.event.kind = EventKind::Allow;
+        assert_eq!(event_to_row(&e, 0).cause, None, "only a drop has a cause");
+        assert_eq!(cause_label(Cause::NoRule, Lang::En), "no rule allows it");
+        assert_eq!(cause_label(Cause::Rule { id: 4 }, Lang::En), "rule 4");
+        assert_eq!(
+            cause_label(Cause::Other, Lang::En),
+            "not a current netgate filter"
+        );
+        assert_eq!(cause_label(Cause::Rule { id: 4 }, Lang::Vi), "luật 4");
+        assert_eq!(format_seen(60, 100, 0, Lang::En), "00:01:00");
+        // A clock behind the service's does not underflow.
+        assert_eq!(format_seen(60, 0, 0, Lang::En), "00:01:00");
+        assert_eq!(format_seen(60, 60 + 2 * 86_400, 0, Lang::En), "2 d ago");
+        assert_eq!(format_seen(60, 60 + 86_400, 0, Lang::Vi), "1 ngày trước");
     }
 
     #[test]

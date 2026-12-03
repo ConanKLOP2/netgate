@@ -351,6 +351,8 @@ impl<E: Enforcer> Controller<E> {
             match self.add_rule(rule, false, now) {
                 Ok(id) => added.push(id),
                 Err(e) => {
+                    // Their drops are told apart while their filters are still known.
+                    self.observe_events(now);
                     let stuck = self.drop_rules(&added);
                     if stuck == 0 {
                         self.cfg.next_id = saved_next_id;
@@ -367,6 +369,7 @@ impl<E: Enforcer> Controller<E> {
                 }
             }
         }
+        self.observe_events(now);
         let stuck = self.drop_rules(&old);
         self.cfg.prune_groups();
         let message = format!(
