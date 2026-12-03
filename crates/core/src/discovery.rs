@@ -28,6 +28,10 @@ pub const MAX_PER_FOLDER: usize = 32;
 pub const MAX_IGNORED: usize = 256;
 /// Largest file read back.
 const MAX_FILE: u64 = 1024 * 1024;
+/// A listed program is only pushed out once it has not been seen for this long: far longer than
+/// the pause between two samples or between the retries of a blocked program, so programs that
+/// are all active do not push each other out in turn.
+const KEPT_FOR_SECS: u64 = 60;
 /// Shortest time between two saves that only count observations.
 pub const SAVE_EVERY_SECS: u64 = 60;
 const FILE_VERSION: u32 = 1;
@@ -140,9 +144,11 @@ impl AppBook {
                     .filter(|(k, _)| !full_folder || folder(k) == here)
                     .min_by_key(|(_, a)| a.last_seen)
                     .map(|(k, a)| (k.clone(), a.last_seen))?;
-                // Only something seen longer ago makes room. Otherwise more programs than fit,
-                // all running, would push each other out in turn and lose every history.
-                if oldest.1 >= time {
+                // Only something not seen for a while makes room; otherwise the newcomer is left
+                // out. A time far ahead of now (the clock was set back) does not protect.
+                let recent = oldest.1.saturating_add(KEPT_FOR_SECS) > time
+                    && oldest.1 <= time.saturating_add(KEPT_FOR_SECS);
+                if recent {
                     self.evicted = self.evicted.max(1);
                     return None;
                 }
@@ -197,11 +203,12 @@ impl AppBook {
         }
     }
 
-    /// Drops a program that got a rule: it needs no decision and must not hold a place.
-    pub(crate) fn forget(&mut self, path: &str) {
-        if self.apps.remove(&path.to_ascii_lowercase()).is_some() {
-            self.dirty = true;
-        }
+    /// Drops programs that got a rule: they need no decision and must not hold a place.
+    pub(crate) fn forget_ruled(&mut self, rules: &[Rule], now: u64) {
+        let ruled = ruled_paths(rules, now);
+        let before = self.apps.len();
+        self.apps.retain(|k, _| !ruled.contains(k));
+        self.dirty |= self.apps.len() != before;
     }
 
     /// Hide a listed program from now on. It stays without a rule.
@@ -349,8 +356,10 @@ impl<E: Enforcer> Controller<E> {
             return;
         }
         let ruled = ruled_paths(&self.cfg.rules, now);
-        for e in new {
+        for mut e in new {
             self.events_read = e.seq;
+            // One clock for the whole list: the service's, not the time stamp of the event.
+            e.event.time = now;
             let has_rule = e
                 .event
                 .app
@@ -516,6 +525,53 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_newcomer_between_two_samples_costs_no_one_their_history() {
+        let mut b = on();
+        let found: Vec<(String, Sighting)> = (0..MAX_PER_FOLDER)
+            .map(|i| (format!(r"C:\one\a{i:02}.exe"), Sighting::Connected))
+            .collect();
+        b.record_sample(&found, 3);
+        b.record_event(&event(r"C:\one\new.exe", EventKind::Drop, 4));
+        b.record_sample(&found, 6);
+        let v = b.without_rule(&[], 10);
+        assert_eq!(v.len(), MAX_PER_FOLDER);
+        assert!(
+            v.iter().all(|a| a.first_seen == 3 && a.connected == 2),
+            "{v:?}"
+        );
+        // Entries stamped far in the future (the clock was set back) can be replaced.
+        let mut b = on();
+        b.record_sample(&found, 100_000);
+        b.record_event(&event(r"C:\one\new.exe", EventKind::Drop, 10));
+        assert!(b
+            .without_rule(&[], 11)
+            .iter()
+            .any(|a| a.path == r"C:\one\new.exe"));
+    }
+
+    #[test]
+    fn an_import_that_is_rolled_back_keeps_the_list() {
+        let mut c = ctl();
+        c.handle(Request::AppsTrack { on: true }, 0);
+        c.record_sample(&[(r"C:\a.exe".into(), Sighting::Connected)], 1);
+        let (resp, _) = c.handle(
+            Request::Import {
+                rules: vec![exe_rule(r"C:\a.exe"), exe_rule(r"..\bad.exe")],
+            },
+            2,
+        );
+        assert!(matches!(resp, Response::Error { .. }), "{resp:?}");
+        assert_eq!(listed(&mut c, 3).len(), 1);
+        c.handle(
+            Request::Import {
+                rules: vec![exe_rule(r"C:\a.exe")],
+            },
+            4,
+        );
+        assert!(listed(&mut c, 5).is_empty());
+    }
+
+    #[test]
     fn programs_with_a_rule_hold_no_place() {
         let mut c = ctl();
         c.handle(Request::AppsTrack { on: true }, 0);
@@ -606,7 +662,7 @@ mod tests {
         }
         for i in 0..MAX_IGNORED {
             let p = format!(r"C:\ignored{i}\{long}.exe");
-            b.record_sighting(&p, Sighting::Connected, 2);
+            b.record_sighting(&p, Sighting::Connected, 1000);
             b.ignore(&p).unwrap();
         }
         let text = b.take_save(10).unwrap();

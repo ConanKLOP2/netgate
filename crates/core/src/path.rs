@@ -127,6 +127,9 @@ fn is_short_name(c: &str) -> bool {
 /// line separators, bidirectional marks and overrides, zero-width and other invisible characters.
 pub fn is_deceptive(c: char) -> bool {
     c.is_control()
+        // Every other blank (no-break space, em space, the blank Braille cell) looks like the
+        // ordinary space of `Program Files`.
+        || (c != ' ' && (c.is_whitespace() || c == '\u{2800}'))
         || matches!(
             c,
             '\u{00ad}'
@@ -166,6 +169,22 @@ pub fn safe_path(p: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn look_alike_blanks_are_spelled_out_but_ordinary_spaces_stay() {
+        for c in ['\u{a0}', '\u{2003}', '\u{202f}', '\u{3000}', '\u{2800}'] {
+            assert!(is_deceptive(c), "{c:?}");
+        }
+        assert!(!is_deceptive(' '));
+        assert_eq!(
+            safe_path("C:\\Program\u{a0}Files\\a.exe"),
+            r"C:\Program\u{a0}Files\a.exe"
+        );
+        assert_eq!(
+            safe_path(r"C:\Program Files\a.exe"),
+            r"C:\Program Files\a.exe"
+        );
+    }
 
     #[test]
     fn dos_device_names_are_refused_but_lookalikes_are_not() {

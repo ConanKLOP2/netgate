@@ -394,12 +394,7 @@ impl<E: Enforcer> Controller<E> {
             Some(_) => Ok(()),
         };
         match applied {
-            Ok(()) => {
-                if let Some(AppId::Exe(p)) = self.cfg.rules.last().map(|r| &r.app) {
-                    self.apps.forget(p);
-                }
-                Ok(id)
-            }
+            Ok(()) => Ok(id),
             Err(e) => {
                 self.pins.forget(id);
                 let _ = self.cfg.remove(id);
@@ -802,6 +797,7 @@ impl<E: Enforcer> Controller<E> {
             Request::Add { rule } => match self.add_rule(rule, false) {
                 Ok(id) => {
                     changed = true;
+                    self.apps.forget_ruled(&self.cfg.rules, now);
                     Response::ok(self.added_message(id))
                 }
                 Err(e) => Response::err(e),
@@ -809,6 +805,7 @@ impl<E: Enforcer> Controller<E> {
             Request::AddPinned { rule } => match self.add_pinned(rule) {
                 Ok(id) => {
                     changed = true;
+                    self.apps.forget_ruled(&self.cfg.rules, now);
                     Response::ok(self.added_message(id))
                 }
                 Err(e) => Response::err(e),
@@ -821,6 +818,7 @@ impl<E: Enforcer> Controller<E> {
             Request::Import { rules } => match self.import(rules, now) {
                 Ok((summary, any)) => {
                     changed |= any;
+                    self.apps.forget_ruled(&self.cfg.rules, now);
                     Response::ok(summary)
                 }
                 Err((e, save)) => {
