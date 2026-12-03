@@ -11,7 +11,8 @@
     * the service runs in a dynamic WFP session: stopping it (done in 'finally') removes every filter;
     * the allow-list phase can cut the machine's network for up to about a minute, so it only runs with
       -IncludeAllowList. -KeepAllowed names programs that get an allow rule (in this test's private
-      config) for that phase, so that they keep their connection: CI passes the runner's own agent.
+      config; each must be an .exe) for that phase, so that they keep their connection: CI passes the
+      runner's own agent.
       With -Internet the phase also checks that an allow rule for the curl copy lets it reach
       github.com while the system curl cannot.
   If the window is closed or the script is killed half way, 'finally' does not run: end the leftover

@@ -33,7 +33,7 @@ jobs:
         run: |
           # The runner's agent must keep its connection while allow-list mode is on: a minute of
           # silence can get the job cancelled.
-          $agent = @(Get-Process -Name 'Runner.Listener', 'Runner.Worker', 'hosted-compute-agent' -ErrorAction SilentlyContinue |
+          $agent = @(Get-Process -Name 'Runner.Listener', 'Runner.Worker' -ErrorAction SilentlyContinue |
               ForEach-Object { $_.Path } | Where-Object { $_ } | Sort-Object -Unique)
           if (-not $agent) { throw 'the runner agent processes were not found' }
           $agent | ForEach-Object { Write-Host "kept allowed: $_" }
