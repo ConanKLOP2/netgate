@@ -147,7 +147,15 @@ pub struct Rule {
     /// Unix seconds after which the rule no longer applies; `None` = permanent.
     #[serde(default)]
     pub expires_at: Option<u64>,
+    /// SHA-256 (64 hex digits) of the program file this rule trusts; exe rules only. An allow
+    /// rule grants nothing while the file at its path does not have this content. Left out of the
+    /// file when unset, so files without pins stay readable by older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
 }
+
+/// Length of a pin: a SHA-256 digest in hex.
+pub const PIN_LEN: usize = 64;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RuleError {
@@ -159,6 +167,10 @@ pub enum RuleError {
     PortWithIcmp,
     TooManyAddrs,
     Addr(AddrError),
+    /// A pin is not 64 hex digits.
+    BadPin,
+    /// Only an exe rule has a file to pin.
+    PinNotExe,
 }
 
 impl fmt::Display for RuleError {
@@ -170,6 +182,8 @@ impl fmt::Display for RuleError {
             Self::PortWithoutProtocol => write!(f, "a port needs protocol tcp or udp"),
             Self::PortWithIcmp => write!(f, "icmp has no ports"),
             Self::Addr(e) => write!(f, "{e}"),
+            Self::BadPin => write!(f, "a pin is {PIN_LEN} hex digits (SHA-256)"),
+            Self::PinNotExe => write!(f, "only an exe rule can be pinned to a file"),
             Self::TooManyAddrs => write!(f, "at most {MAX_ADDRS} addresses per list"),
         }
     }
@@ -192,6 +206,15 @@ impl Rule {
             AppId::Package(n) if !valid_name(n) => return Err(RuleError::BadName("package")),
             AppId::Service(n) if !valid_name(n) => return Err(RuleError::BadName("service")),
             _ => {}
+        }
+        if let Some(pin) = &mut self.pin {
+            if !matches!(self.app, AppId::Exe(_)) {
+                return Err(RuleError::PinNotExe);
+            }
+            if pin.len() != PIN_LEN || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(RuleError::BadPin);
+            }
+            pin.make_ascii_lowercase();
         }
         for list in [&self.scope.remote_addr, &self.scope.local_addr] {
             if list.len() > MAX_ADDRS {
@@ -250,6 +273,7 @@ mod tests {
             action: RuleAction::Block,
             scope: Scope::default(),
             expires_at: None,
+            pin: None,
         }
     }
 
@@ -281,6 +305,29 @@ mod tests {
         assert_eq!(r.validate(), Err(RuleError::PortRange));
         r.scope.remote_port = Some((9, 5));
         assert_eq!(r.validate(), Err(RuleError::PortRange));
+    }
+
+    #[test]
+    fn a_pin_is_hex_lower_cased_and_only_for_exes() {
+        let mut r = rule(AppId::Exe(r"C:\x\a.exe".into()));
+        r.pin = Some("AB".repeat(32));
+        r.validate().unwrap();
+        assert_eq!(r.pin, Some("ab".repeat(32)));
+        for bad in ["", "ab", &"g".repeat(64), &"a".repeat(65)] {
+            r.pin = Some(bad.to_string());
+            assert_eq!(r.validate(), Err(RuleError::BadPin), "{bad:?}");
+        }
+        let mut s = rule(AppId::Service("x".into()));
+        s.pin = Some("a".repeat(64));
+        assert_eq!(s.validate(), Err(RuleError::PinNotExe));
+    }
+
+    #[test]
+    fn an_unpinned_rule_is_written_without_the_pin_field() {
+        let r = rule(AppId::Exe(r"C:\x\a.exe".into()));
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("pin"), "{json}");
+        assert_eq!(serde_json::from_str::<Rule>(&json).unwrap(), r);
     }
 
     #[test]
@@ -346,6 +393,7 @@ mod tests {
                 ..Scope::default()
             },
             expires_at: None,
+            pin: None,
         };
         r.validate().unwrap();
         assert_eq!(r.scope.remote_addr, vec![spec("1.2.3.4")]);

@@ -10,6 +10,7 @@
 #![cfg(windows)]
 
 pub mod events;
+pub mod pinfile;
 mod target;
 use netgate_core::{
     fixed_permits, scope_conditions, validate_exe_path, AddrSpec, Family, FixedPermit, PermitLayer,
@@ -173,8 +174,9 @@ fn canonicalize_within(
     }
 }
 
-/// Validate and canonicalise an exe path, then resolve its WFP app id.
-fn prepare_exe(path: &str) -> Result<(String, AppIdBlob), WfpError> {
+/// Validate an exe path and require that it is the file's real name (no links, no network
+/// paths). Returns the cleaned path.
+fn resolve_exe(path: &str) -> Result<String, WfpError> {
     let clean = validate_exe_path(path).map_err(|e| WfpError::Path(e.to_string()))?;
     let canon = canonicalize_within(&clean, std::time::Duration::from_secs(5))?;
     let canon = canon.to_string_lossy();
@@ -187,6 +189,12 @@ fn prepare_exe(path: &str) -> Result<(String, AppIdBlob), WfpError> {
             "path resolves elsewhere ({canon}); use the real path"
         )));
     }
+    Ok(clean)
+}
+
+/// Validate and canonicalise an exe path, then resolve its WFP app id.
+fn prepare_exe(path: &str) -> Result<(String, AppIdBlob), WfpError> {
+    let clean = resolve_exe(path)?;
     let wpath = wide(&clean);
     let mut app_id: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
     // SAFETY: `wpath` is NUL terminated; `app_id` is a valid out pointer.

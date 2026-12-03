@@ -388,3 +388,18 @@ Asked for by the user ("làm hết", after a review of simplewall, Fort Firewall
 Not verified: real WFP behaviour of the new conditions (service, package, CIDR, ranges, local side, ICMP). It needs an elevated run on a real machine with the user's confirmation (AGENTS.md); `scripts/e2e.ps1` gets these cases in the last group.
 Reverse: revert the PR; old config files stay readable.
 
+## D38 - Round 7, step 2: pinned program content (SHA-256)
+
+Proposal 3 (a rule by path can be escaped by renaming or replacing the exe).
+- `Rule.pin` (exe rules only, 64 hex digits, left out of JSON when unset so older versions still read unpinned files). New requests `add_pinned` and `pin {id, expect}`: separate commands so an older service refuses them instead of silently adding an unpinned rule. `pin` with `expect` only trusts the content the user was shown.
+- WFP selects by path, so a pin cannot make a filter follow a file. Semantics: an allow rule grants nothing unless the file has the pinned content (fail closed for changed, missing, unreadable, unchecked); block filters always stay and the rule is reported. A path-escaped block rule (rename) is not preventable this way and is documented as such.
+- The service reads files with Windows CNG SHA-256, under the same path rules as WFP rules (no links, no network paths), with a share mode that never blocks an updater. Holding the file open to prevent replacement was rejected: it would break application updates.
+- Files are never read while the controller is held, and never without a time limit (15 s for the periodic check, 8 s while a request waits, which is less than a client retries the busy pipe): any owner of a file can take an oplock that holds back every open, and the single pipe instance serves `panic`. While a given-up read of a path has not come back no new one is started. Only `add_pinned` and `pin` wait for a read during a request.
+- Start-up and entering allow-list mode give no pinned rule a permit from an earlier reading; `add` with a pin and `import` have none. All are granted by the periodic check, which such requests wake. Until then the rule is listed as `unchecked`.
+- The periodic check hashes every pinned file anew in each round and pauses max(5 s, 4 x the time its successful reads took). A fingerprint cache was built first and removed: a standard user can set every timestamp including the NTFS change time back (verified in review), and fingerprint and content came from two opens.
+- A periodic result for a rule that has since been read for a request (also a refused `pin`) or had its verdict cleared is dropped (a generation per rule).
+- Left open: someone who can write the program's folder and swaps files in time with the checks can keep a permit. A pin guards against replacement, not against an attacker racing the reader.
+- Verdicts are not persisted. A permit that cannot be withdrawn is reported (`still_allowed`) and retried.
+- Limits: 256 pinned rules, 512 MiB per file. The pin is part of the duplicate key of import/export.
+- Not done: Authenticode signer matching (an update would then keep working); not verified: behaviour with real WFP, including whether withdrawing a permit ends connections that are already open.
+Reverse: revert the PR; config files that contain a pin must have the `pin` fields removed first.

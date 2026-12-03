@@ -1,9 +1,10 @@
 //! IPC protocol (one JSON object per line over the local named pipe) and the pure controller that
 //! applies requests to the config through an [`Enforcer`]. No Windows dependency.
 
-use crate::config::{Config, Mode};
+use crate::config::{Config, Mode, MAX_PINNED};
 use crate::events::{EventLog, LoggedEvent};
-use crate::rule::{Rule, RuleAction};
+use crate::pin::{PinProblem, Pins};
+use crate::rule::{AppId, Rule, RuleAction};
 use crate::transfer::{rule_key, MAX_RULES as MAX_IMPORT_RULES};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -29,6 +30,18 @@ pub enum Request {
     List,
     Add {
         rule: Rule,
+    },
+    /// Add an exe rule pinned to the file's current content. A separate command on purpose: an
+    /// older service refuses it instead of silently adding an unpinned rule.
+    AddPinned {
+        rule: Rule,
+    },
+    /// Pin an existing exe rule to what its file contains now (also accepts an updated program).
+    /// With `expect`, only when the content still has that digest (what the user was shown).
+    Pin {
+        id: u64,
+        #[serde(default)]
+        expect: Option<String>,
     },
     Remove {
         id: u64,
@@ -73,6 +86,9 @@ pub enum Response {
         /// revert of allow-list mode); `None` when all is well.
         #[serde(default)]
         warning: Option<String>,
+        /// Pinned rules whose program file does not match.
+        #[serde(default)]
+        pin_problems: Vec<PinProblem>,
     },
     Events {
         events: Vec<LoggedEvent>,
@@ -143,6 +159,9 @@ pub trait Enforcer {
     fn leave_allow_list(&mut self) -> Result<(), String>;
     /// Remove everything we own; returns how many filters went away.
     fn panic(&mut self) -> Result<usize, String>;
+    /// SHA-256 (lower-case hex) of the program file at an exe rule's path. Only called while
+    /// handling the requests [`Controller::path_to_read`] names a file for.
+    fn digest(&mut self, path: &str) -> Result<String, String>;
 }
 
 pub struct Controller<E: Enforcer> {
@@ -162,6 +181,8 @@ pub struct Controller<E: Enforcer> {
     panic_failed: bool,
     /// Why allow-list mode could not be entered at start although it was asked for.
     startup_issue: Option<String>,
+    /// Verdict and filter state of every pinned rule.
+    pub(crate) pins: Pins,
 }
 
 /// What this version can actually enforce. Everything else is refused, never silently stored.
@@ -183,6 +204,7 @@ impl<E: Enforcer> Controller<E> {
             not_enforced: 0,
             panic_failed: false,
             startup_issue: None,
+            pins: Pins::default(),
         }
     }
 
@@ -209,7 +231,10 @@ impl<E: Enforcer> Controller<E> {
             .rules
             .iter()
             .filter(|r| {
-                r.action == RuleAction::Allow && unsupported(r).is_none() && !r.is_expired(now)
+                r.action == RuleAction::Allow
+                    && unsupported(r).is_none()
+                    && !r.is_expired(now)
+                    && self.pins.may_grant(r)
             })
             .cloned()
             .collect()
@@ -236,6 +261,9 @@ impl<E: Enforcer> Controller<E> {
             }
         }
         self.not_enforced = warnings.len();
+        // No verdicts yet: pinned allow rules are granted by the first periodic check, so the
+        // service never waits for a file before it answers the pipe.
+        self.pins = Pins::default();
         if self.cfg.mode == Mode::AllowList {
             if !self.cfg.allow_list_at_start {
                 self.cfg.mode = Mode::BlockList;
@@ -265,6 +293,7 @@ impl<E: Enforcer> Controller<E> {
             return Ok(false);
         }
         self.enforcer.leave_allow_list()?;
+        self.pins.permits_gone(&self.cfg.rules);
         self.cfg.mode = Mode::BlockList;
         self.pending_until = None;
         self.revert_error = None;
@@ -300,29 +329,126 @@ impl<E: Enforcer> Controller<E> {
         self.cfg
             .rules
             .retain(|r| !r.is_expired(now) || stuck.contains(&r.id));
+        self.pins.retain(&self.cfg.rules);
         self.cfg.rules.len() != before || mode_changed
     }
 
     /// The one path for adding a rule: refuse unsupported, validate and store, enforce, roll back on failure.
     /// An allow rule is only applied while allow-list mode is active; otherwise it is just stored.
-    fn add_rule(&mut self, rule: Rule) -> Result<u64, String> {
+    ///
+    /// `verified`: the pin was taken from the file in this very request. Any other pin (sent by
+    /// a client, imported) grants nothing until the periodic check has read the file.
+    fn add_rule(&mut self, rule: Rule, verified: bool) -> Result<u64, String> {
         if let Some(why) = unsupported(&rule) {
             return Err(why.to_string());
         }
         let id = self.cfg.add(rule).map_err(|e| e.to_string())?;
         let in_allow = self.cfg.mode == Mode::AllowList;
+        if verified {
+            if let Some(pin) = self.cfg.rules.last().and_then(|r| r.pin.clone()) {
+                self.pins.looked(id);
+                self.pins.set_verdict(id, Ok(pin.clone()), &pin);
+            }
+        }
         let applied = match self.cfg.rules.last() {
             None => Err("rule vanished".to_string()),
             Some(r) if r.action == RuleAction::Block => self.enforcer.block(r),
-            Some(r) if in_allow => self.enforcer.allow(r),
+            Some(r) if in_allow && self.pins.may_grant(r) => {
+                let done = self.enforcer.allow(r);
+                if done.is_ok() {
+                    self.pins.permit_installed(r.id);
+                }
+                done
+            }
             Some(_) => Ok(()),
         };
         match applied {
             Ok(()) => Ok(id),
             Err(e) => {
+                self.pins.forget(id);
                 let _ = self.cfg.remove(id);
                 Err(format!("could not apply: {e}"))
             }
+        }
+    }
+
+    /// `AddPinned`: take the pin from the file as it is now, then add the rule.
+    fn add_pinned(&mut self, mut rule: Rule) -> Result<u64, String> {
+        rule.pin = None;
+        rule.validate().map_err(|e| e.to_string())?;
+        let AppId::Exe(path) = &rule.app else {
+            return Err(crate::rule::RuleError::PinNotExe.to_string());
+        };
+        let digest = self
+            .enforcer
+            .digest(path)
+            .map_err(|e| format!("cannot pin: {e}"))?;
+        rule.pin = Some(digest);
+        self.add_rule(rule, true)
+    }
+
+    /// `Pin`: trust what the file of an existing rule contains now.
+    fn pin_rule(&mut self, id: u64, expect: Option<&str>, now: u64) -> (Response, bool) {
+        let Some(i) = self.cfg.rules.iter().position(|r| r.id == id) else {
+            return (Response::err(format!("no rule with id {id}")), false);
+        };
+        let rule = self.cfg.rules[i].clone();
+        if rule.is_expired(now) {
+            return (Response::err(format!("rule {id} has expired")), false);
+        }
+        let AppId::Exe(path) = &rule.app else {
+            return (
+                Response::err(crate::rule::RuleError::PinNotExe.to_string()),
+                false,
+            );
+        };
+        if rule.pin.is_none() && self.cfg.pinned_count() >= MAX_PINNED {
+            return (
+                Response::err(crate::config::ConfigError::TooManyPins.to_string()),
+                false,
+            );
+        }
+        let read = self.enforcer.digest(path);
+        // Whatever happens next, this reading is newer than any the periodic check holds.
+        if let Some(pin) = &rule.pin {
+            self.pins.looked(id);
+            self.pins.set_verdict(id, read.clone(), pin);
+            // A failure is retried by the periodic check.
+            let _ = self.reconcile(id, now);
+        }
+        let digest = match read {
+            Ok(d) => d,
+            Err(e) => return (Response::err(format!("cannot pin: {e}")), false),
+        };
+        if expect.is_some_and(|x| !x.eq_ignore_ascii_case(&digest)) {
+            return (
+                Response::err(format!(
+                    "cannot pin: the file changed again (now {digest}), nothing was pinned"
+                )),
+                false,
+            );
+        }
+        // An unpinned allow rule in allow-list mode already has its permit.
+        if rule.pin.is_none()
+            && rule.action == RuleAction::Allow
+            && self.cfg.mode == Mode::AllowList
+        {
+            self.pins.permit_installed(id);
+        }
+        let old = self.cfg.rules[i].pin.replace(digest.clone());
+        // Read for this request: older results of the periodic check are stale.
+        self.pins.looked(id);
+        self.pins.set_verdict(id, Ok(digest.clone()), &digest);
+        let message = match old {
+            Some(o) if o == digest => format!("rule {id}: the file is unchanged, pin {digest}"),
+            Some(o) => format!("rule {id} pinned to the new file: {digest} (was {o})"),
+            None => format!("rule {id} pinned: {digest}"),
+        };
+        match self.reconcile(id, now) {
+            Some(why) if !self.pins.is_granted(id) => {
+                (Response::err(format!("{message}; {why}")), true)
+            }
+            _ => (Response::ok(message), true),
         }
     }
 
@@ -372,7 +498,7 @@ impl<E: Enforcer> Controller<E> {
                 skipped = skipped.saturating_add(1);
                 continue;
             }
-            match self.add_rule(rule) {
+            match self.add_rule(rule, false) {
                 Ok(id) => added.push(id),
                 Err(e) => {
                     let mut stuck = 0usize;
@@ -380,6 +506,7 @@ impl<E: Enforcer> Controller<E> {
                         // A rule whose filter cannot be deleted stays listed: it still owns a
                         // live filter, and the user can remove it (or panic) later.
                         if self.enforcer.unblock(*id).is_ok() {
+                            self.pins.forget(*id);
                             let _ = self.cfg.remove(*id);
                         } else {
                             stuck += 1;
@@ -438,6 +565,8 @@ impl<E: Enforcer> Controller<E> {
                 false,
             );
         }
+        // Pinned rules are left out here and granted by the check that follows at once.
+        self.pins.forget_verdicts(&self.cfg.rules);
         if let Err(e) = self.enforcer.enter_allow_list(&self.allow_rules(now)) {
             return (
                 Response::err(format!(
@@ -451,12 +580,23 @@ impl<E: Enforcer> Controller<E> {
         self.revert_error = None;
         // The start-up problem is over: allow-list mode is on now.
         self.startup_issue = None;
-        (
-            Response::ok(format!(
-                "allow-list mode ON. Run `netgate confirm` within {ALLOW_LIST_CONFIRM_SECS} seconds to keep it, otherwise it reverts to block_list"
-            )),
-            true,
-        )
+        let mut message = format!(
+            "allow-list mode ON. Run `netgate confirm` within {ALLOW_LIST_CONFIRM_SECS} seconds to keep it, otherwise it reverts to block_list"
+        );
+        let withheld = self
+            .cfg
+            .rules
+            .iter()
+            .filter(|r| {
+                r.action == RuleAction::Allow && !r.is_expired(now) && !self.pins.may_grant(r)
+            })
+            .count();
+        if withheld > 0 {
+            message.push_str(&format!(
+                ". {withheld} pinned allow rule(s) NOT granted yet: each is granted once its program has been read and matches (see `netgate list`)"
+            ));
+        }
+        (Response::ok(message), true)
     }
 
     fn confirm_mode(&mut self, now: u64) -> (Response, bool) {
@@ -485,6 +625,7 @@ impl<E: Enforcer> Controller<E> {
         match self.enforcer.panic() {
             Ok(n) => {
                 self.cfg.rules.clear();
+                self.pins = Pins::default();
                 self.cfg.mode = Mode::BlockList;
                 self.pending_until = None;
                 self.revert_error = None;
@@ -495,6 +636,7 @@ impl<E: Enforcer> Controller<E> {
                 )
             }
             Err(e) if was_allow && left.is_ok() => {
+                self.pins.permits_gone(&self.cfg.rules);
                 self.panic_failed = true;
                 self.cfg.mode = Mode::BlockList;
                 self.pending_until = None;
@@ -545,6 +687,9 @@ impl<E: Enforcer> Controller<E> {
         if let Some(e) = &self.revert_error {
             parts.push(format!("could not leave allow-list mode ({e}), retrying"));
         }
+        if let Some(p) = self.pins.summary(&self.cfg.rules) {
+            parts.push(p);
+        }
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
@@ -576,7 +721,29 @@ impl<E: Enforcer> Controller<E> {
                 ", WARNING: could not leave allow-list mode ({e}); retrying every second, `netgate panic` also works"
             ));
         }
+        if let Some(p) = self.pins.summary(&self.cfg.rules) {
+            s.push_str(&format!(", WARNING: {p}"));
+        }
         s
+    }
+
+    /// The program file `req` needs the digest of. The service reads it before it hands the
+    /// request to [`Self::handle`], without holding the controller.
+    pub fn path_to_read(&self, req: &Request) -> Option<String> {
+        let rule = match req {
+            Request::AddPinned { rule } => {
+                let mut r = rule.clone();
+                r.pin = None;
+                r.validate().ok()?;
+                r
+            }
+            Request::Pin { id, .. } => self.cfg.rules.iter().find(|r| r.id == *id)?.clone(),
+            _ => return None,
+        };
+        match rule.app {
+            AppId::Exe(p) => Some(p),
+            _ => None,
+        }
     }
 
     /// Returns the response and whether the config must be saved (use [`Self::config_to_save`]).
@@ -590,18 +757,31 @@ impl<E: Enforcer> Controller<E> {
                 pending_secs: self.pending_secs_left(now),
                 instance: self.instance,
                 warning: self.warning(now),
+                pin_problems: self.pins.problems(&self.cfg.rules),
             },
             // A rule that is already over would be reported as added and vanish at the next tick.
-            Request::Add { rule } if rule.is_expired(now) => {
+            Request::Add { rule } | Request::AddPinned { rule } if rule.is_expired(now) => {
                 Response::err("rule has already expired (its end time is in the past)")
             }
-            Request::Add { rule } => match self.add_rule(rule) {
+            Request::Add { rule } => match self.add_rule(rule, false) {
                 Ok(id) => {
                     changed = true;
-                    Response::ok(format!("rule {id} added"))
+                    Response::ok(self.added_message(id))
                 }
                 Err(e) => Response::err(e),
             },
+            Request::AddPinned { rule } => match self.add_pinned(rule) {
+                Ok(id) => {
+                    changed = true;
+                    Response::ok(self.added_message(id))
+                }
+                Err(e) => Response::err(e),
+            },
+            Request::Pin { id, expect } => {
+                let (r, c) = self.pin_rule(id, expect.as_deref(), now);
+                changed |= c;
+                r
+            }
             Request::Import { rules } => match self.import(rules, now) {
                 Ok((summary, any)) => {
                     changed |= any;
@@ -621,6 +801,7 @@ impl<E: Enforcer> Controller<E> {
                     match self.enforcer.unblock(id) {
                         Ok(()) => match self.cfg.remove(id) {
                             Ok(_) => {
+                                self.pins.forget(id);
                                 changed = true;
                                 Response::ok(format!("rule {id} removed"))
                             }
@@ -675,21 +856,23 @@ impl<E: Enforcer> Controller<E> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::rule::{AppId, Direction, Protocol, Scope};
     use std::collections::BTreeSet;
     use std::io::Cursor;
 
     #[derive(Default)]
-    struct Fake {
+    pub(crate) struct Fake {
+        /// File contents' digest per path; a missing path cannot be read.
+        pub(crate) files: HashMap<String, String>,
         /// Rule ids with a filter (block or allow).
-        live: BTreeSet<u64>,
-        fail_block: bool,
+        pub(crate) live: BTreeSet<u64>,
+        pub(crate) fail_block: bool,
         fail_enter: bool,
         fail_leave: bool,
         fail_panic: bool,
-        fail_unblock: bool,
+        pub(crate) fail_unblock: bool,
         /// True while block-all and the fixed permits are installed.
         in_allow: bool,
         enter_calls: u32,
@@ -746,6 +929,12 @@ mod tests {
             }
             Ok(())
         }
+        fn digest(&mut self, path: &str) -> Result<String, String> {
+            self.files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| "no file".into())
+        }
         fn panic(&mut self) -> Result<usize, String> {
             if self.fail_panic {
                 return Err("panic boom".into());
@@ -758,7 +947,7 @@ mod tests {
         }
     }
 
-    fn exe_rule(p: &str) -> Rule {
+    pub(crate) fn exe_rule(p: &str) -> Rule {
         Rule {
             id: 0,
             app: AppId::Exe(p.into()),
@@ -766,10 +955,11 @@ mod tests {
             action: RuleAction::Block,
             scope: Scope::default(),
             expires_at: None,
+            pin: None,
         }
     }
 
-    fn ctl() -> Controller<Fake> {
+    pub(crate) fn ctl() -> Controller<Fake> {
         Controller::new(Config::default(), Fake::default())
     }
 
@@ -1488,6 +1678,9 @@ mod tests {
             }
             fn panic(&mut self) -> Result<usize, String> {
                 Ok(0)
+            }
+            fn digest(&mut self, _: &str) -> Result<String, String> {
+                Err("unused".into())
             }
         }
         let mut c = Controller::new(Config::default(), Flaky(BTreeSet::new(), 0));

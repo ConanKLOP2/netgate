@@ -3,13 +3,15 @@ use netgate_core::proto::{
 };
 use netgate_core::{Config, ConfigError, Direction, EventLog, Rule};
 use netgate_wfp::events::Subscription;
+use netgate_wfp::pinfile;
 use netgate_wfp::{Dir, Engine, Target};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::windows::io::FromRawHandle;
 use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
@@ -70,6 +72,8 @@ struct WfpEnforcer {
     set_ids: Vec<u64>,
     /// Rule ids in `ids` that are allow-rule filters; they go away together with `set_ids`.
     allow_rule_ids: Vec<u64>,
+    /// The file read for the request being handled (see `Controller::path_to_read`).
+    prepared: Option<(String, Result<String, String>)>,
 }
 
 fn app_args(rule: &Rule) -> Result<(Target, Dir), String> {
@@ -218,6 +222,13 @@ impl Enforcer for WfpEnforcer {
         Ok(())
     }
 
+    fn digest(&mut self, path: &str) -> Result<String, String> {
+        match self.prepared.take() {
+            Some((p, read)) if p == path => read,
+            _ => Err("the file was not read, try again".into()),
+        }
+    }
+
     fn panic(&mut self) -> Result<usize, String> {
         // Forget the recorded ids only after the provider-wide removal succeeded: on a partial
         // failure they are all still needed by a retry (`leave_allow_list`, `unblock`).
@@ -363,6 +374,7 @@ pub fn run() -> Result<(), String> {
             block_all_ids: Vec::new(),
             set_ids: Vec::new(),
             allow_rule_ids: Vec::new(),
+            prepared: None,
         },
     );
     ctl.events = log;
@@ -387,10 +399,83 @@ pub fn run() -> Result<(), String> {
         });
     }
 
-    serve(&ctl, &path)
+    let (wake, woken) = channel();
+    spawn_pin_watch(Arc::clone(&ctl), woken);
+
+    serve(&ctl, &path, &wake)
 }
 
-fn serve(ctl: &Mutex<Controller<WfpEnforcer>>, cfg_path: &std::path::Path) -> Result<(), String> {
+/// Pause between two rounds over the pinned programs, at least; four times as long as the
+/// reading of the round took when that is more, so hashing never takes more than about a fifth
+/// of one processor. A request that adds rules or enters allow-list mode ends the pause. A
+/// replaced program keeps its permit for at most about a round and a pause.
+const PIN_CHECK_EVERY: Duration = Duration::from_secs(5);
+/// Longest wait of the periodic check for one file: one that is being held back (an oplock, a
+/// dying disk) counts as unreadable.
+const PIN_READ_LIMIT: Duration = Duration::from_secs(15);
+/// The same while a request waits: shorter than a client retries a busy pipe (about 10 s), so a
+/// held file cannot keep `panic` out.
+const PIN_REQUEST_LIMIT: Duration = Duration::from_secs(8);
+
+fn read_pinned(path: &str, limit: Duration) -> Result<String, String> {
+    pinfile::digest_within(path, limit).map_err(|e| e.to_string())
+}
+
+/// Watches pinned programs. Every file is read anew each round: nothing a standard user can set
+/// on a file (all its timestamps included) proves that the content is still the same. Files are
+/// read without the controller lock.
+fn spawn_pin_watch(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, wake: Receiver<()>) {
+    std::thread::spawn(move || {
+        // Lines printed in the last round: a failure that repeats is reported once.
+        let mut said: HashSet<String> = HashSet::new();
+        loop {
+            // Time spent on files that were read; waiting for a held one costs no processor.
+            let mut reading = Duration::ZERO;
+            let targets = ctl
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pin_targets(now());
+            let mut lines = HashSet::new();
+            // Several rules of one program: read once per round.
+            let mut round: HashMap<&str, Result<String, String>> = HashMap::new();
+            for t in &targets {
+                let read = round
+                    .entry(t.path.as_str())
+                    .or_insert_with(|| {
+                        let started = Instant::now();
+                        let read = read_pinned(&t.path, PIN_READ_LIMIT);
+                        if read.is_ok() {
+                            reading = reading.saturating_add(started.elapsed());
+                        }
+                        read
+                    })
+                    .clone();
+                let log = ctl
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .apply_pin_result(t, read, now());
+                for line in log {
+                    if !said.contains(&line) {
+                        eprintln!("warning: {line}");
+                    }
+                    lines.insert(line);
+                }
+            }
+            said = lines;
+            let pause = PIN_CHECK_EVERY.max(reading.saturating_mul(4));
+            if wake.recv_timeout(pause) == Err(RecvTimeoutError::Disconnected) {
+                std::thread::sleep(pause);
+            }
+            while wake.try_recv().is_ok() {}
+        }
+    });
+}
+
+fn serve(
+    ctl: &Mutex<Controller<WfpEnforcer>>,
+    cfg_path: &std::path::Path,
+    wake: &Sender<()>,
+) -> Result<(), String> {
     let sddl: Vec<u16> = PIPE_SDDL.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sd = PSECURITY_DESCRIPTOR::default();
     // SAFETY: `sddl` is NUL terminated and outlives the call; `sd` is a valid out pointer.
@@ -459,7 +544,18 @@ fn serve(ctl: &Mutex<Controller<WfpEnforcer>>, cfg_path: &std::path::Path) -> Re
         set_phase(&conn, Phase::Handling);
         let reply = match read {
             Ok(Some(line)) => match serde_json::from_str::<Request>(&line) {
-                Ok(req) => dispatch(ctl, cfg_path, req),
+                Ok(req) => {
+                    // These can leave pinned rules waiting for a reading.
+                    let unread = matches!(
+                        req,
+                        Request::Add { .. } | Request::Import { .. } | Request::SetMode { .. }
+                    );
+                    let reply = dispatch(ctl, cfg_path, req);
+                    if unread {
+                        let _ = wake.send(());
+                    }
+                    reply
+                }
                 Err(e) => Response::Error {
                     message: format!("bad request: {e}"),
                 },
@@ -536,9 +632,20 @@ fn dispatch(
     cfg_path: &std::path::Path,
     req: Request,
 ) -> Response {
+    // A file the request needs is read first, without the lock: the timer keeps running.
+    let path = ctl
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .path_to_read(&req);
+    let prepared = path.map(|p| {
+        let read = read_pinned(&p, PIN_REQUEST_LIMIT);
+        (p, read)
+    });
     // After a panic elsewhere the state is still the best we have, and `panic` must keep working.
     let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
+    c.enforcer.prepared = prepared;
     let (resp, changed) = c.handle(req, now());
+    c.enforcer.prepared = None;
     if changed {
         if let Err(e) = c.config_to_save().save(cfg_path) {
             return Response::Error {
