@@ -2,15 +2,22 @@
 //!
 //! The UI runs elevated and Explorer does not, so the two window messages Explorer sends here are
 //! let through the integrity filter. That lets any program of the user post them too; all they can
-//! do is show the window or the menu, or report a click on the balloon. Nothing changes without a
-//! further click inside the elevated window or its menu.
+//! do is show the window or the menu, report a click on the balloon, or (by flooding) crowd out
+//! real clicks. Nothing changes without a further click inside the elevated window or its menu.
+//! Ending the thread does not depend on a message getting through.
 
 use std::sync::mpsc::{Receiver, Sender};
+
+/// Most events waiting for the app; more are dropped.
+const WAITING: usize = 16;
 
 /// What the user did with the icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     Open,
+    /// Whether the icon is there: Windows may refuse it for a while (no taskbar yet). Without it
+    /// the window must stay visible.
+    Present(bool),
     /// The balloon was clicked, or the menu entry for the last blocked program chosen.
     ShowBlocked,
     Exit,
@@ -43,7 +50,7 @@ impl Tray {
         #[cfg(windows)]
         {
             let (commands, from_app) = std::sync::mpsc::channel();
-            let (to_app, events) = std::sync::mpsc::channel();
+            let (to_app, events) = std::sync::mpsc::sync_channel(WAITING);
             let window = win::Window::start(labels, from_app, to_app, Box::new(wake))?;
             Ok(Self {
                 commands,
@@ -95,8 +102,11 @@ fn fill(buffer: &mut [u16], text: &str) {
 mod win {
     use super::{fill, Command, Labels, TrayEvent};
     use std::cell::RefCell;
-    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{channel, Receiver, Sender, SyncSender};
+    use std::sync::Arc;
     use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -106,11 +116,12 @@ mod win {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW,
-        PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-        TrackPopupMenu, TranslateMessage, IDI_SHIELD, MF_STRING, MSG, MSGFLT_ALLOW, TPM_NONOTIFY,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
-        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+        DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, GetCursorPos, GetMessageW,
+        KillTimer, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage,
+        IDI_SHIELD, MF_STRING, MSG, MSGFLT_ALLOW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+        WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
     };
 
     /// Sent by Explorer about the icon.
@@ -118,6 +129,11 @@ mod win {
     /// A command waits in the channel.
     const WM_COMMANDS: u32 = WM_APP + 2;
     const ICON_ID: u32 = 1;
+    /// Timer that tries to add a refused icon again.
+    const RETRY: usize = 1;
+    const RETRY_EVERY_MS: u32 = 3000;
+    /// Longest wait for the thread to end when the icon is dropped.
+    const END_WAIT: Duration = Duration::from_secs(2);
     const CLASS: PCWSTR = w!("netgate-tray");
     const MENU_OPEN: usize = 1;
     const MENU_BLOCKED: usize = 2;
@@ -126,8 +142,10 @@ mod win {
     struct State {
         labels: Labels,
         commands: Receiver<Command>,
-        events: Sender<TrayEvent>,
+        events: SyncSender<TrayEvent>,
         wake: Box<dyn Fn() + Send>,
+        /// Set when the app drops the icon.
+        quit: Arc<AtomicBool>,
         /// Explorer broadcasts this when its taskbar is made anew.
         taskbar_created: u32,
     }
@@ -141,6 +159,7 @@ mod win {
     pub struct Window {
         /// The window handle as a number, so that it can cross threads.
         handle: isize,
+        quit: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -157,16 +176,19 @@ mod win {
         pub fn start(
             labels: Labels,
             commands: Receiver<Command>,
-            events: Sender<TrayEvent>,
+            events: SyncSender<TrayEvent>,
             wake: Box<dyn Fn() + Send>,
         ) -> Result<Self, String> {
             let (ready, started) = channel();
+            let quit = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&quit);
             let thread = std::thread::spawn(move || {
-                run(labels, commands, events, wake, &ready);
+                run(labels, commands, events, wake, flag, &ready);
             });
             match started.recv() {
                 Ok(Ok(handle)) => Ok(Self {
                     handle,
+                    quit,
                     thread: Some(thread),
                 }),
                 Ok(Err(e)) => {
@@ -184,8 +206,18 @@ mod win {
 
     impl Drop for Window {
         fn drop(&mut self) {
-            post(self.handle, WM_CLOSE);
-            if let Some(t) = self.thread.take() {
+            self.quit.store(true, Ordering::SeqCst);
+            let Some(t) = self.thread.take() else {
+                return;
+            };
+            // A flooded message queue refuses the poke, but then the thread is busy and sees the
+            // flag by itself. The app is never held up for longer than this.
+            let end = Instant::now() + END_WAIT;
+            while !t.is_finished() && Instant::now() < end {
+                self.poke();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if t.is_finished() {
                 let _ = t.join();
             }
         }
@@ -221,11 +253,34 @@ mod win {
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
+    /// Adds the icon, or leaves a timer that tries again, and tells the app which it is.
+    fn place_icon(window: HWND) {
+        let there = add_icon(window);
+        // SAFETY: our own window; a timer of the same id is replaced, a missing one is no harm.
+        unsafe {
+            if there {
+                let _ = KillTimer(Some(window), RETRY);
+            } else {
+                SetTimer(Some(window), RETRY, RETRY_EVERY_MS, None);
+            }
+        }
+        report(TrayEvent::Present(there));
+    }
+
+    fn quitting() -> bool {
+        STATE.with(|s| {
+            s.borrow()
+                .as_ref()
+                .is_some_and(|s| s.quit.load(Ordering::SeqCst))
+        })
+    }
+
     fn run(
         labels: Labels,
         commands: Receiver<Command>,
-        events: Sender<TrayEvent>,
+        events: SyncSender<TrayEvent>,
         wake: Box<dyn Fn() + Send>,
+        quit: Arc<AtomicBool>,
         ready: &Sender<Result<isize, String>>,
     ) {
         let window = match create() {
@@ -247,16 +302,12 @@ mod win {
                 commands,
                 events,
                 wake,
+                quit,
                 taskbar_created,
             });
         });
-        if !add_icon(window) {
-            // SAFETY: destroying the window this thread created.
-            let _ = unsafe { DestroyWindow(window) };
-            let _ = ready.send(Err("Windows did not take the icon".to_string()));
-            return;
-        }
         let _ = ready.send(Ok(window.0 as isize));
+        place_icon(window);
         let mut message = MSG::default();
         // SAFETY: `message` is a valid out pointer; the loop ends on WM_QUIT (0) or an error.
         while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
@@ -264,6 +315,11 @@ mod win {
             unsafe {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
+            }
+            if quitting() {
+                // SAFETY: our own window, on its own thread.
+                let _ = unsafe { DestroyWindow(window) };
+                break;
             }
         }
         STATE.with(|s| *s.borrow_mut() = None);
@@ -304,7 +360,7 @@ mod win {
     fn report(event: TrayEvent) {
         STATE.with(|s| {
             if let Some(s) = s.borrow().as_ref() {
-                if s.events.send(event).is_ok() {
+                if s.events.try_send(event).is_ok() {
                     (s.wake)();
                 }
             }
@@ -390,14 +446,21 @@ mod win {
                 true
             }
             WM_COMMANDS => {
-                commands(window);
+                if quitting() {
+                    // The menu's own loop would otherwise keep the thread.
+                    // SAFETY: ends a menu of this thread, if one is open.
+                    let _ = unsafe { EndMenu() };
+                } else {
+                    commands(window);
+                }
                 true
             }
-            WM_CLOSE => {
-                // SAFETY: our own window, on its own thread.
-                let _ = unsafe { DestroyWindow(window) };
+            WM_TIMER => {
+                place_icon(window);
                 true
             }
+            // Only dropping the icon ends it: a request to close from outside is ignored.
+            WM_CLOSE => true,
             WM_DESTROY => {
                 let data = icon_data(window);
                 // SAFETY: `data` names our icon.
@@ -413,7 +476,11 @@ mod win {
                         .is_some_and(|s| s.taskbar_created == m && m != 0)
                 });
                 if again {
-                    add_icon(window);
+                    let data = icon_data(window);
+                    // The message also comes while the icon still exists: start over.
+                    // SAFETY: `data` names our icon.
+                    let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
+                    place_icon(window);
                 }
                 again
             }

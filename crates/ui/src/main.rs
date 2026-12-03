@@ -162,6 +162,8 @@ struct App {
     tray: Option<Tray>,
     /// How to wake the app from another thread; `None` in tests, which get no icon.
     wake: Option<egui::Context>,
+    /// Windows shows the icon right now.
+    icon_up: bool,
     /// The window is hidden behind the icon.
     hidden: bool,
     /// Just shown again: not to be hidden until it has been seen not minimised.
@@ -284,6 +286,7 @@ impl App {
             notify_wanted: false,
             tray: None,
             wake: None,
+            icon_up: false,
             hidden: false,
             restoring: false,
             notifier: Notifier::default(),
@@ -406,6 +409,7 @@ impl App {
     fn apply_tray(&mut self) {
         if !self.tray_wanted {
             self.tray = None;
+            self.icon_up = false;
             return;
         }
         let Some(ctx) = self.wake.clone() else {
@@ -421,6 +425,12 @@ impl App {
                 ))),
             }
         }
+    }
+
+    /// Rules without effect right now: switched off, or their pin does not hold.
+    fn held_rules(&self) -> Vec<u64> {
+        let pins = self.pin_problems.iter().map(|p| p.id);
+        self.switched_off.iter().copied().chain(pins).collect()
     }
 
     /// A program was blocked for want of a rule: remember it and, if asked to, say so.
@@ -447,19 +457,37 @@ impl App {
             .map(|t| t.events.try_iter().collect())
             .unwrap_or_default();
         for event in got {
-            match event {
-                TrayEvent::Open => self.show_window(ctx),
-                TrayEvent::ShowBlocked => {
-                    self.show_window(ctx);
-                    if self.blocked_dialog.is_none() {
-                        self.blocked_dialog = Some(self.last_blocked.clone());
+            self.tray_event(ctx, event);
+        }
+    }
+
+    fn tray_event(&mut self, ctx: &egui::Context, event: TrayEvent) {
+        match event {
+            TrayEvent::Present(there) => {
+                self.icon_up = there;
+                if !there {
+                    // Never leave a window that nothing can bring back.
+                    if self.hidden {
+                        self.show_window(ctx);
                     }
+                    self.set_notice(Notice::ServiceError(tr_fmt(
+                        self.lang,
+                        Key::TrayFailed,
+                        &["Shell_NotifyIcon"],
+                    )));
                 }
-                TrayEvent::Exit => {
-                    // Shown first: closing may have a question to ask.
-                    self.show_window(ctx);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            TrayEvent::Open => self.show_window(ctx),
+            TrayEvent::ShowBlocked => {
+                self.show_window(ctx);
+                if self.blocked_dialog.is_none() {
+                    self.blocked_dialog = Some(self.last_blocked.clone());
                 }
+            }
+            TrayEvent::Exit => {
+                // Shown first: closing may have a question to ask.
+                self.show_window(ctx);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
     }
@@ -476,7 +504,7 @@ impl App {
     fn hide_when_minimised(&mut self, ctx: &egui::Context, minimised: bool) {
         if !minimised {
             self.restoring = false;
-        } else if self.tray.is_some() && !self.hidden && !self.restoring {
+        } else if self.icon_up && !self.hidden && !self.restoring {
             self.hidden = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
@@ -517,6 +545,8 @@ impl App {
         let lang = self.lang;
         let mut open = true;
         let mut allow = false;
+        let mut newer = false;
+        let held = self.held_rules();
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::Window::new(tr(lang, Key::BlockedTitle))
             .open(&mut open)
@@ -536,17 +566,25 @@ impl App {
                     ui.label(tr_fmt(lang, Key::BlockedPeer, &[&peer]));
                 }
                 ui.add_space(8.0);
-                let no = match notify::refusal(&b.path) {
+                let ruled = notify::allowed_out(&self.rules, &held, &b.path, now_secs())
+                    || notify::blocked_out(&self.rules, &held, &b.path, now_secs());
+                let no = match notify::refusal(&self.rules, &b.path) {
                     Some(Refusal::Deceptive) => Some(Key::BlockedDeceptive),
                     Some(Refusal::ServiceHost) => Some(Key::BlockedHost),
-                    None if notify::has_rule(&self.rules, &b.path, now_secs()) => {
-                        Some(Key::BlockedRuled)
-                    }
+                    Some(Refusal::Pinned) => Some(Key::BlockedPinned),
+                    None if ruled => Some(Key::BlockedRuled),
                     None if self.mode == Some(Mode::BlockList) => Some(Key::BlockedNotAllowList),
                     None => None,
                 };
                 if let Some(k) = no {
                     ui.colored_label(red(ui), tr(lang, k));
+                }
+                // The dialog stays about its program; a later one is only offered.
+                if let Some(l) = self.last_blocked.as_ref().filter(|l| l.path != b.path) {
+                    let shown = safe_path(&l.path);
+                    let text = tr_fmt(lang, Key::BlockedNewer, &[&shown]);
+                    ui.add(egui::Label::new(text).wrap());
+                    newer = ui.button(tr(lang, Key::ShowIt)).clicked();
                 }
                 ui.horizontal(|ui| {
                     if no.is_none() {
@@ -571,7 +609,9 @@ impl App {
                 }
             }
         }
-        if allow || close || !open {
+        if newer {
+            self.blocked_dialog = Some(self.last_blocked.clone());
+        } else if allow || close || !open {
             self.blocked_dialog = None;
         }
     }
@@ -630,7 +670,8 @@ impl App {
                     for e in &events {
                         self.seen.record(e);
                         self.log.push(model::event_to_row(e, offset));
-                        if let Some(b) = self.notifier.consider(e, &self.rules, now_secs()) {
+                        let held = self.held_rules();
+                        if let Some(b) = self.notifier.consider(e, &self.rules, &held, now_secs()) {
                             self.report_blocked(b);
                         }
                     }
@@ -2175,8 +2216,8 @@ impl eframe::App for App {
         self.hide_when_minimised(ctx, minimised);
         self.tell_stats_shown();
         if self.intercept_close(ctx) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // Hidden or minimised, the question must be seen.
+            self.show_window(ctx);
         }
     }
 
@@ -2774,6 +2815,48 @@ mod render_tests {
             h.run_steps(3);
             assert!(h.query_by_label(label).is_none());
         }
+    }
+
+    #[test]
+    fn a_later_blocked_program_is_offered_without_changing_the_target() {
+        let (worker, _tx, cmds) = worker::detached();
+        let mut a = dialog(Lang::En, r"C:\Tools\first.exe");
+        a.worker = worker;
+        a.last_blocked = Some(Blocked {
+            path: r"C:\Tools\second.exe".into(),
+            remote: None,
+            remote_port: 0,
+        });
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        press(&mut h, "Show it");
+        assert!(cmds.try_recv().is_err());
+        let shown = h.state().blocked_dialog.clone().flatten().unwrap();
+        assert_eq!(shown.path, r"C:\Tools\second.exe");
+        assert!(h.query_by_label("Show it").is_none());
+    }
+
+    #[test]
+    fn the_window_is_hidden_only_while_the_icon_is_there() {
+        let mut a = connected(Lang::En);
+        let ctx = egui::Context::default();
+        a.hide_when_minimised(&ctx, true);
+        assert!(!a.hidden);
+        a.tray_event(&ctx, TrayEvent::Present(true));
+        a.hide_when_minimised(&ctx, true);
+        assert!(a.hidden);
+        // Explorer lost the icon: the window comes back and stays.
+        a.tray_event(&ctx, TrayEvent::Present(false));
+        assert!(!a.hidden);
+        a.hide_when_minimised(&ctx, false);
+        a.hide_when_minimised(&ctx, true);
+        assert!(!a.hidden);
+        // Shown again, it is not hidden before it has been seen restored.
+        a.tray_event(&ctx, TrayEvent::Present(true));
+        a.hide_when_minimised(&ctx, true);
+        a.tray_event(&ctx, TrayEvent::Open);
+        a.hide_when_minimised(&ctx, true);
+        assert!(!a.hidden);
     }
 
     #[test]

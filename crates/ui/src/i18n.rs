@@ -329,6 +329,9 @@ strings! {
     BlockedRuled => "This program has a rule now.", "Chương trình này đã có luật.";
     BlockedNotAllowList => "Allow-list mode is off: nothing is blocked for want of a rule.", "Chế độ allow-list đang tắt: không có gì bị chặn vì thiếu luật.";
     BlockedDeceptive => "The path has hidden or look-alike characters: no allow button.", "Đường dẫn có ký tự ẩn hoặc giả dạng: không có nút cho phép.";
+    BlockedPinned => "A rule pins this program's content: handle it in the Rules tab.", "Có luật ghim nội dung của chương trình này: hãy xử lý ở tab Luật.";
+    BlockedNewer => "Blocked since: {0}", "Bị chặn sau đó: {0}";
+    ShowIt => "Show it", "Xem chương trình đó";
     BlockedHost => "svchost.exe hosts many services: allowing it would allow all of them.", "svchost.exe chứa nhiều dịch vụ: cho phép nó là cho phép tất cả.";
     Close => "Close", "Đóng";
     LogFileCheck => "Write connections to the log file", "Ghi kết nối vào tệp nhật ký";
