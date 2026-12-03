@@ -20,7 +20,7 @@ bằng Windows Filtering Platform (WFP).
 
 ## Chưa làm / giới hạn thật
 
-- Chế độ **allow-list** (chặn mặc định): chưa kiểm chứng việc luật cho phép mở được lưu lượng thật ra ngoài máy, và các quyền cố định cho DHCP, DNS, ICMPv6 (xem mục bên dưới).
+- Chế độ **allow-list** (chặn mặc định): chưa kiểm chứng riêng các quyền cố định cho DHCP, DNS, ICMPv6 (xem mục bên dưới).
 - Hộp hỏi "ứng dụng mới muốn ra mạng" chưa chặn trước được kết nối (WFP chỉ báo sự kiện sau khi đã quyết định).
 - Luật theo **service** (`--service`) và **gói UWP** (`--package`) đã được lập trình và kiểm tra phần tạo điều kiện lọc (SID dịch vụ khớp `sc.exe showsid`), nhưng **chưa chạy thử với WFP thật** (cần máy thật có quyền admin).
 - Luật theo **đường dẫn exe có thể bị vượt qua** bằng cách đổi tên, chuyển chỗ hoặc thay file exe. Ghim nội dung file (mục **Ghim nội dung file**) chặn được việc *thay* file đối với luật cho phép; không giữ được luật chặn khi chương trình bị đổi tên.
@@ -221,7 +221,7 @@ trên loopback; thêm `-Internet` mới gọi ra `https://github.com`. Báo cáo
 (`netgate events`) được WFP giao theo lô nên có thể đến trễ (D26). Test giao diện (`render_tests`) vẽ mọi màn hình với dữ
 liệu giả (D22).
 
-**Chưa kiểm chứng với WFP thật:** luật cho phép mở lưu lượng thật trong allow-list và việc thu hồi nó khi file ghim đổi;
+**Chưa kiểm chứng với WFP thật:** việc thu hồi luật cho phép khi file ghim đổi;
 quyền cố định DHCP, DNS, ICMPv6; IPv6 và chiều vào với máy khác; ICMP, CIDR, dải địa chỉ, `--local-addr`; luật service và
 package; blocklist; lịch; kết nối đang mở có bị cắt hay không. Trên giao diện thật quyền admin: thông báo bị chặn, icon
 khay, khóa mật khẩu, đồng hồ đếm ngược allow-list. Bộ cài: chứng chỉ ký thật, hộp UAC của shortcut, khởi động lại máy.

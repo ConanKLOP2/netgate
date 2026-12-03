@@ -30,7 +30,14 @@ jobs:
         run: cargo test --release --locked -p netgate --example netprobe
       - name: End-to-end test (real WFP filters; the allow-list phase cuts the network for up to about a minute)
         timeout-minutes: 15
-        run: ./scripts/e2e.ps1 -IncludeAllowList -Internet
+        run: |
+          # The runner's agent must keep its connection while allow-list mode is on: a minute of
+          # silence can get the job cancelled.
+          $agent = @(Get-Process -Name 'Runner.Listener', 'Runner.Worker', 'hosted-compute-agent' -ErrorAction SilentlyContinue |
+              ForEach-Object { $_.Path } | Where-Object { $_ } | Sort-Object -Unique)
+          if (-not $agent) { throw 'the runner agent processes were not found' }
+          $agent | ForEach-Object { Write-Host "kept allowed: $_" }
+          ./scripts/e2e.ps1 -IncludeAllowList -Internet -KeepAllowed $agent
       - name: Report
         if: always()
         run: |

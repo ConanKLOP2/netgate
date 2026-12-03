@@ -10,7 +10,10 @@
       -IncludeAllowList tries one connection to 192.0.2.1 (a documentation address nobody has);
     * the service runs in a dynamic WFP session: stopping it (done in 'finally') removes every filter;
     * the allow-list phase can cut the machine's network for up to about a minute, so it only runs with
-      -IncludeAllowList.
+      -IncludeAllowList. -KeepAllowed names programs that get an allow rule (in this test's private
+      config) for that phase, so that they keep their connection: CI passes the runner's own agent.
+      With -Internet the phase also checks that an allow rule for the curl copy lets it reach
+      github.com while the system curl cannot.
   If the window is closed or the script is killed half way, 'finally' does not run: end the leftover
   netgate-service.exe by hand (its filters go with it) before the next run.
   Build first:  cargo build --release --workspace ; cargo build --release -p netgate --example netprobe
@@ -20,6 +23,7 @@
 param(
     [string]$BinDir = '',
     [switch]$IncludeAllowList,
+    [string[]]$KeepAllowed = @(),
     [switch]$Internet
 )
 $ErrorActionPreference = 'Continue'
@@ -538,6 +542,12 @@ try {
             $r = Invoke-Probe $probe 'tcp' $far 9
             Check 'block-list control: a connection to 192.0.2.1 is not denied locally' ($r.Code -eq 4 -or $r.Code -eq 5) ("exit {0}: {1}" -f $r.Code, $r.Out)
         }
+        $allowIds = @()
+        $allowed = @($KeepAllowed | Where-Object { $_ })
+        if ($Internet) { $allowed += $copy }
+        foreach ($exe in $allowed) {
+            $allowIds += Add-NgRule "allow for $(Split-Path -Leaf $exe)" @('--exe', $exe, '--out', '--allow')
+        }
         Info 'ALLOW-LIST PHASE: the network may drop for a few seconds'
         $a = Invoke-Ng @('mode', 'allow_list', '--yes')
         Check 'enter allow-list mode' ($a.Code -eq 0) $a.Out
@@ -553,6 +563,11 @@ try {
             Assert-Counted 'the copy without a rule' $probe
         }
         else { Check 'allow-list attribution could run (netprobe helper)' $false $probeBuilt }
+        if ($Internet) {
+            $site = 'https://github.com'
+            Check 'allow-list: the curl copy with an allow rule reaches https://github.com' (Try-Curl $copy $site 15)
+            Check 'allow-list control: the system curl, without a rule, can NOT reach https://github.com' (-not (Try-Curl (Join-Path $env:SystemRoot 'System32\curl.exe') $site 8))
+        }
         $b = Invoke-Ng @('mode', 'block_list')
         Check 'leave allow-list (block_list)' ($b.Code -eq 0) $b.Out
         Start-Sleep -Milliseconds 500
@@ -572,6 +587,7 @@ try {
             $r = Invoke-Probe $probe 'tcp' $far 9
             Check 'after the automatic revert a connection to 192.0.2.1 is not denied locally' ($r.Code -eq 4 -or $r.Code -eq 5) ("exit {0}: {1}" -f $r.Code, $r.Out)
         }
+        foreach ($id in $allowIds) { Remove-NgRule $id }
     }
     else {
         Info 'allow-list phase skipped (pass -IncludeAllowList to run it)'
