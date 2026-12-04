@@ -15,7 +15,9 @@
       config; each must be an .exe) for that phase, so that they keep their connection: CI passes the
       runner's own agent.
       With -Internet the phase also checks that an allow rule for the curl copy lets it reach
-      github.com while the system curl cannot.
+      github.com while the system curl cannot. The fixed DNS, DHCP-request and ICMPv6 permits are
+      checked with attempts towards documentation addresses (and ff02::1 for ping); what this
+      machine cannot show is reported as NOT TESTABLE.
   If the window is closed or the script is killed half way, 'finally' does not run: end the leftover
   netgate-service.exe by hand (its filters go with it) before the next run.
   Build first:  cargo build --release --workspace ; cargo build --release -p netgate --example netprobe
@@ -112,6 +114,34 @@ function Assert-Unreached([string]$name, $listener, [string]$kind, [string]$ip, 
     $ok = ($r.Code -eq 3 -or $r.Code -eq 4 -or $r.Code -eq 5) -and -not $listener.HasExited
     Check $name $ok ("$kind $ip $toPort exit {0}, listener exited {1}: {2}" -f $r.Code, $listener.HasExited, $r.Out)
     Assert-Reach "$name - control: the same client reaches the unruled server" $script:srvExe $kind $ip $script:base
+}
+
+# --- fixed permits of allow-list mode, towards addresses nobody has ---
+# A blocked UDP datagram looks like an unanswered one to netprobe, so the proof is in the events:
+# the control (the same copy, a port without a permit) is dropped for want of a rule, the permitted
+# port is not. Over IPv6 a machine without a route fails before WFP sees the attempt (exit 5).
+function Assert-Permitted([string]$name, [string]$exe, [string]$kind, [string]$ip, [int]$toPort, [bool]$mustWork) {
+    $proto = if ($kind -eq 'udp') { 17 } else { 6 }
+    $mark = Start-Watch
+    $r = Invoke-Probe $exe $kind $ip $toPort
+    # Tried second: once its drop has arrived, a drop of the first attempt would have too.
+    $c = Invoke-Probe $exe $kind $ip 9
+    if (-not $mustWork -and $c.Code -ne 3 -and $c.Code -ne 4) {
+        Info ("NOT TESTABLE here: $name (the control $kind $ip 9 never gets out: exit {0}: {1})" -f $c.Code, $c.Out)
+        return
+    }
+    Assert-Attributed "$name - control ($kind to $ip port 9)" $mark $exe $proto $ip 9 'no rule'
+    Check $name ($r.Code -eq 4 -or $r.Code -eq 5) ("$kind $ip $toPort exit {0}: {1}" -f $r.Code, $r.Out)
+    $file = [regex]::Escape('netgate-e2e\' + (Split-Path -Leaf $exe))
+    $re = "\sDrop\s.*-> $([regex]::Escape($ip)):$toPort\s.*$file\s*$"
+    $drops = @(Get-EventLines $mark | Where-Object { $_ -match $re })
+    Check "events: $name - nothing to port $toPort was dropped" (-not $drops.Count) ($drops -join ' | ')
+}
+# One echo request. Sent = it left this machine (answered or not); a blocked or unroutable one did not.
+function Invoke-Ping([string]$ip) {
+    $o = (& (Join-Path $env:SystemRoot 'System32\ping.exe') -n 1 -w 1000 $ip 2>&1 | Out-String)
+    $sent = ($o -match 'Reply from|Request timed out') -and -not ($o -match 'General failure|transmit failed')
+    return [pscustomobject]@{ Sent = $sent; Out = (($o -split "`r?`n" | Where-Object { $_.Trim() }) -join ' | ') }
 }
 
 function Start-Echo([string]$exe, [string]$ip, [int[]]$ports) {
@@ -576,11 +606,36 @@ try {
             $r = Invoke-Probe $probe 'tcp' $far 9
             Check 'after leaving allow-list a connection to 192.0.2.1 is not denied locally' ($r.Code -eq 4 -or $r.Code -eq 5) ("exit {0}: {1}" -f $r.Code, $r.Out)
         }
+        # What ping can send before block-all: the later comparison needs it.
+        $icmp4 = (Invoke-Ping $far).Sent
+        $icmp6 = @('2001:db8::1', 'ff02::1') | Where-Object { (Invoke-Ping $_).Sent } | Select-Object -First 1
         # Auto-revert: enter again and do NOT confirm; the service must revert within ~65 s.
         $a = Invoke-Ng @('mode', 'allow_list', '--yes')
         Check 're-enter allow-list for the auto-revert test' ($a.Code -eq 0) $a.Out
-        Info 'not confirming: waiting 66 s for the automatic revert...'
-        Start-Sleep -Seconds 66
+        $revert = [Diagnostics.Stopwatch]::StartNew()
+        Start-Sleep -Milliseconds 800
+        # The fixed permits, checked while the confirmation is still pending. Inbound DHCP needs
+        # another machine and is not checked.
+        if ($haveProbe) {
+            Assert-Permitted 'allow-list: DNS over UDP/IPv4 is permitted' $probe 'udp' $far 53 $true
+            Assert-Permitted 'allow-list: DNS over TCP/IPv4 is permitted' $probe 'tcp' $far 53 $true
+            Assert-Permitted 'allow-list: DHCPv4 requests (UDP to port 67) are permitted' $probe 'udp' $far 67 $true
+            $far6 = '2001:db8::1'
+            Assert-Permitted 'allow-list: DNS over UDP/IPv6 is permitted' $probe 'udp' $far6 53 $false
+            Assert-Permitted 'allow-list: DNS over TCP/IPv6 is permitted' $probe 'tcp' $far6 53 $false
+            Assert-Permitted 'allow-list: DHCPv6 requests (UDP to port 547) are permitted' $probe 'udp' $far6 547 $false
+        }
+        $p4 = Invoke-Ping $far
+        if ($icmp4 -and -not $p4.Sent -and $icmp6) {
+            $p6 = Invoke-Ping $icmp6
+            Check "allow-list: ICMPv6 echo to $icmp6 is permitted while ICMPv4 is not" $p6.Sent $p6.Out
+        }
+        else { Info ("NOT TESTABLE here: ICMPv6 permit (ICMPv4 sent before: $icmp4, ICMPv4 in allow-list: {0}, ICMPv6 target: '$icmp6')" -f $p4.Out) }
+        $st = Invoke-Ng @('status')
+        Check 'the fixed permits were checked while allow-list mode was still on' ($st.Out -match 'confirmation pending') $st.Out
+        Info 'not confirming: waiting for the automatic revert...'
+        $left = 66 - [int]$revert.Elapsed.TotalSeconds
+        if ($left -gt 0) { Start-Sleep -Seconds $left }
         $st = Invoke-Ng @('status')
         Check 'unconfirmed allow-list reverted to BlockList by itself' ($st.Out -match 'BlockList') $st.Out
         if ($haveProbe) {

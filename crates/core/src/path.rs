@@ -258,4 +258,45 @@ mod tests {
         let p = format!("C:\\{}.exe", "a".repeat(300));
         assert_eq!(validate_exe_path(&p), Err(PathError::TooLong));
     }
+
+    #[test]
+    fn the_length_limit_is_inclusive() {
+        let at = |n: usize| format!(r"C:\{}.exe", "a".repeat(n - r"C:\.exe".len()));
+        assert_eq!(at(MAX_LEN).len(), MAX_LEN);
+        assert!(validate_exe_path(&at(MAX_LEN)).is_ok());
+        assert_eq!(validate_exe_path(&at(MAX_LEN + 1)), Err(PathError::TooLong));
+    }
+
+    #[test]
+    fn only_a_drive_letter_colon_and_backslash_start_a_path() {
+        for p in [
+            "C",
+            "C:",
+            r"C:\",
+            r"1:\a.exe",
+            r"C;\a.exe",
+            r"C:a\b.exe",
+            r"\a\b.exe",
+        ] {
+            assert_eq!(
+                validate_exe_path(p),
+                Err(PathError::NotAbsoluteDrivePath),
+                "{p}"
+            );
+        }
+        // Four characters are enough for a shape; this one just is no program.
+        assert_eq!(validate_exe_path(r"C:\a"), Err(PathError::NotExe));
+    }
+
+    #[test]
+    fn the_extension_of_a_short_name_has_at_most_three_characters() {
+        assert!(is_short_name("A~1."));
+        assert!(is_short_name("A~1.abc"));
+        assert!(!is_short_name("A~1.abcd"));
+        assert!(!is_short_name("A~1abc"));
+        assert!(!is_short_name("A~1.a.b"));
+        assert!(!is_short_name("~1"), "a short name has a base");
+        assert!(is_short_name("ABCDEF~1"));
+        assert!(!is_short_name("ABCDEFG~1"));
+    }
 }

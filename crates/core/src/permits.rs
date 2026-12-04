@@ -184,4 +184,11 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn the_family_of_each_layer() {
+        use PermitLayer::*;
+        assert!(!ConnectV4.is_v6() && !RecvAcceptV4.is_v6());
+        assert!(ConnectV6.is_v6() && RecvAcceptV6.is_v6());
+    }
 }
