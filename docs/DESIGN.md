@@ -19,20 +19,20 @@ with our own `FWPM_PROVIDER` and `FWPM_SUBLAYER`. Do not use the Windows Firewal
   recovery path; `netgate panic` deletes every object of our provider; block-by-default needs explicit confirmation.
 - **Filter arbitration**: a WFP permit does not override another sublayer's block (block wins across sublayers). Our sublayer
   weight is chosen so that our permits are evaluated first, but a Windows Firewall block can still win. Documented limitation.
-- **Path-based identity can be bypassed** by renaming or replacing the exe; document honestly, consider file-hash rules later.
+- **Path-based identity can be bypassed** by renaming or replacing the exe; document honestly, an exe rule can be pinned to a SHA-256 (D38).
 - **Elevation**: WFP management needs admin. The pipe DACL admits only SYSTEM and Administrators, so a non-elevated CLI or UI gets "access denied" and says to run from an elevated shell (there is no separate token check in the CLI).
 - **Paths**: canonicalised (no `..`, links, 8.3 names, UNC) before they become a condition; never a shell.
 
 ## Architecture
 Workspace: `core` (rule model, validation, atomic JSON config, no Windows dependency), `wfp` (thin unsafe layer),
-`service` (elevated), `cli` (`netgate list/add/remove/mode/panic`). The UI is egui; a tray icon was skipped (D4, D6).
+`service` (elevated), `cli` (`netgate list/add/remove/mode/panic`). The UI is egui; the tray icon is optional (D43).
 CLI and UI talk to the service over a local named pipe with a restrictive DACL, never a TCP port.
 
 ## Reference tools (ideas only, never copy code)
 simplewall (GPL-3.0), Portmaster, OpenSnitch, TinyWall, Fort Firewall. Licences checked before any idea is adopted;
 no code is copied.
 
-## Open questions for the user
+## Open questions for the user (since answered, see DECISIONS.md)
 1. Approve WFP as the enforcement path?
 2. GitHub repository name (proposal: `netgate`, private) and whether to create it and push.
 3. Tray UI toolkit for M4: egui (single exe, lighter) vs Tauri. Proposal: egui (chosen, D4).

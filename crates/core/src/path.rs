@@ -171,6 +171,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_path_error_says_what_is_wrong() {
+        assert_eq!(PathError::NotExe.to_string(), "path must end with .exe");
+    }
+
+    #[test]
     fn look_alike_blanks_are_spelled_out_but_ordinary_spaces_stay() {
         for c in ['\u{a0}', '\u{2003}', '\u{202f}', '\u{3000}', '\u{2800}'] {
             assert!(is_deceptive(c), "{c:?}");

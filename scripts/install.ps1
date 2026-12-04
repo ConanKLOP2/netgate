@@ -86,7 +86,10 @@ function Set-StrictAcl([string]$Path, [bool]$UsersRead) {
         $rx = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
         $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($id, $rx, $inherit, $none, $allow)))
     }
-    (Get-Item -LiteralPath $Path -Force).SetAccessControl($sec)
+    $item = Get-Item -LiteralPath $Path -Force
+    # PowerShell 7 (.NET) has no instance method for this.
+    if ($PSVersionTable.PSEdition -eq 'Core') { [System.IO.FileSystemAclExtensions]::SetAccessControl($item, $sec) }
+    else { $item.SetAccessControl($sec) }
     # Children that already existed may carry their own explicit entries: make them inherit again.
     & icacls "$Path\*" /reset /T /L /C /Q 2>&1 | Out-Null
 }
@@ -102,7 +105,8 @@ if (-not $SourceDir) {
 if (-not (Test-Path -LiteralPath $SourceDir)) {
     throw "SourceDir not found: $SourceDir. From source run 'cargo build --release' first; from the release zip use -SourceDir ."
 }
-$SourceDir = (Resolve-Path -LiteralPath $SourceDir).Path
+# ProviderPath drops a 'FileSystem::' prefix; GetFullPath expands 8.3 names under Windows PowerShell.
+$SourceDir = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $SourceDir).ProviderPath)
 $required = @('netgate.exe', 'netgate-service.exe')
 foreach ($f in $required) {
     if (-not (Test-Path -LiteralPath (Join-Path $SourceDir $f))) {
@@ -118,7 +122,7 @@ $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
 # cmd.exe (the task action runs through it) would expand %NAME% in the path and run something else.
 if ($InstallDir -match '[%^&!]') { throw "InstallDir must not contain % ^ & ! : $InstallDir" }
 if ((Split-Path -Leaf $InstallDir) -ne 'netgate') { throw "The last folder of InstallDir must be named 'netgate': $InstallDir" }
-# The old binaries are deleted before the new ones are copied: the same folder would delete the source.
+# Installing a folder onto itself is a mistake; the copy below also survives an alias this check misses.
 if (Test-FolderOverlap $SourceDir $InstallDir) {
     throw "SourceDir and InstallDir must be different folders that do not contain each other: $SourceDir, $InstallDir"
 }
@@ -155,9 +159,13 @@ if ($PSCmdlet.ShouldProcess($InstallDir, 'Create folder and copy binaries')) {
     Set-StrictAcl $InstallDir $true
     foreach ($f in ($required + $optional)) {
         $dest = Join-Path $InstallDir $f
-        # Delete first: Copy-Item -Force would keep the ACL of an existing file.
+        # Copy to a new file, then replace: Copy-Item -Force would keep the ACL of an existing file, and
+        # deleting first would lose the binary if SourceDir were this folder under another name.
+        $new = "$dest.new"
+        if (Test-Path -LiteralPath $new) { Remove-Item -LiteralPath $new -Force }
+        Copy-Item -LiteralPath (Join-Path $SourceDir $f) -Destination $new
         if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
-        Copy-Item -LiteralPath (Join-Path $SourceDir $f) -Destination $InstallDir -Force
+        Move-Item -LiteralPath $new -Destination $dest
     }
     Set-Content -LiteralPath (Join-Path $InstallDir $Marker) -Value 'installed by netgate install.ps1' -Encoding ascii
 }

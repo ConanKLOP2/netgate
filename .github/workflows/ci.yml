@@ -45,6 +45,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (the exact version comes from rust-toolchain.toml)
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo build --release --workspace --locked
+      - name: Test install.ps1 and uninstall.ps1 (private folders, Windows PowerShell)
+        shell: powershell
+        run: ./scripts/install-test.ps1
+      - name: The same under PowerShell 7
+        run: ./scripts/install-test.ps1
       - name: The programs need no Visual C++ redistributable
         run: |
           foreach ($exe in 'netgate.exe', 'netgate-service.exe', 'netgate-ui.exe') {

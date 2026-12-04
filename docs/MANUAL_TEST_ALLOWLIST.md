@@ -1,6 +1,8 @@
 # Manual test: allow-list mode (needs the user's explicit OK in chat first)
 
-**This mode can cut the machine off the network. The WFP part was never run on a real machine.**
+**This mode can cut the machine off the network.** `scripts/e2e.ps1 -IncludeAllowList` covers entering, leaving, the
+automatic revert and some fixed permits (D26, D46, D48); DHCP renewal and replies, IPv6 with a real router and a
+Windows client edition still need these manual steps.
 Run it on a VM, or on a machine with a second way in (for example a phone hotspot or a second network adapter), and have
 a console open that does not need the network.
 
