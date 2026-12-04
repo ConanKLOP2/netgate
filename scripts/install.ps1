@@ -60,6 +60,15 @@ function Get-OurTask([string]$Dir) {
     return $null
 }
 
+# True when the two folders are the same or one contains the other. Both get a trailing backslash so the
+# prefix check compares whole path segments: 'netgate-src' is not inside 'netgate'.
+# Tested by install-path-test.ps1.
+function Test-FolderOverlap([string]$First, [string]$Second) {
+    $a = $First.TrimEnd('\') + '\'
+    $b = $Second.TrimEnd('\') + '\'
+    return $a.StartsWith($b, [StringComparison]::OrdinalIgnoreCase) -or $b.StartsWith($a, [StringComparison]::OrdinalIgnoreCase)
+}
+
 # Replace the whole DACL (not just add entries): protected, only the listed rules.
 function Set-StrictAcl([string]$Path, [bool]$UsersRead) {
     $sec = New-Object System.Security.AccessControl.DirectorySecurity
@@ -110,9 +119,7 @@ $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
 if ($InstallDir -match '[%^&!]') { throw "InstallDir must not contain % ^ & ! : $InstallDir" }
 if ((Split-Path -Leaf $InstallDir) -ne 'netgate') { throw "The last folder of InstallDir must be named 'netgate': $InstallDir" }
 # The old binaries are deleted before the new ones are copied: the same folder would delete the source.
-$srcFull = $SourceDir.TrimEnd('') + ''
-$dstFull = $InstallDir + ''
-if ($srcFull.StartsWith($dstFull, [StringComparison]::OrdinalIgnoreCase) -or $dstFull.StartsWith($srcFull, [StringComparison]::OrdinalIgnoreCase)) {
+if (Test-FolderOverlap $SourceDir $InstallDir) {
     throw "SourceDir and InstallDir must be different folders that do not contain each other: $SourceDir, $InstallDir"
 }
 $dataDir = Join-Path $env:ProgramData 'netgate'

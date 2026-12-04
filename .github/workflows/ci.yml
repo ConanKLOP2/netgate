@@ -28,6 +28,9 @@ jobs:
       - name: Check PowerShell scripts
         shell: pwsh
         run: ./scripts/check-scripts.ps1
+      - name: Test the install folder check (install.ps1 is only parsed)
+        shell: pwsh
+        run: ./scripts/install-path-test.ps1
       - name: Third-party licence list builds
         run: python scripts/third_party_licenses.py > /dev/null
   msi:
