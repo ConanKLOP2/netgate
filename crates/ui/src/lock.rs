@@ -5,9 +5,10 @@
 //! writable for administrators only. This module never creates that folder. No egui types besides
 //! the classification of input events.
 
+use crate::settings::write_atomic;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -141,24 +142,10 @@ fn load(path: &Path) -> Found {
     }
 }
 
-/// Writes to a temp file next to the target, flushes, then renames over it. The folder must exist.
+/// Writes the record atomically. The folder must exist.
 fn store(path: &Path, record: &Record) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(record).map_err(std::io::Error::other)?;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let tmp = path.with_extension(format!("json.{}.{nanos}.tmp", std::process::id()));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    let written = f.write_all(json.as_bytes()).and_then(|()| f.sync_all());
-    drop(f);
-    written
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+    write_atomic(path, json.as_bytes())
 }
 
 /// Why a password action was refused.

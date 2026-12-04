@@ -241,17 +241,11 @@ impl SeenApps {
 
     /// Seen apps that have no exe rule yet, most recently seen first.
     pub fn without_rule(&self, rules: &[Rule]) -> Vec<SeenApp> {
-        let ruled: Vec<String> = rules
-            .iter()
-            .filter_map(|r| match &r.app {
-                AppId::Exe(p) => Some(p.to_lowercase()),
-                _ => None,
-            })
-            .collect();
+        let ruled = ruled_exes(rules);
         let mut v: Vec<SeenApp> = self
             .apps
             .iter()
-            .filter(|(k, _)| !ruled.contains(k))
+            .filter(|(k, _)| !ruled.contains(*k))
             .map(|(_, a)| a.clone())
             .collect();
         v.sort_by(|a, b| b.last_time.cmp(&a.last_time).then(a.path.cmp(&b.path)));

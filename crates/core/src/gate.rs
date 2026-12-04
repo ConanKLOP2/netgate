@@ -353,7 +353,7 @@ impl<E: Enforcer> Controller<E> {
                 Err(e) => {
                     // Their drops are told apart while their filters are still known.
                     self.observe_events(now);
-                    let stuck = self.drop_rules(&added);
+                    let (stuck, _) = self.drop_rules(&added);
                     if stuck == 0 {
                         self.cfg.next_id = saved_next_id;
                     }
@@ -370,7 +370,7 @@ impl<E: Enforcer> Controller<E> {
             }
         }
         self.observe_events(now);
-        let stuck = self.drop_rules(&old);
+        let (stuck, _) = self.drop_rules(&old);
         self.cfg.prune_groups();
         let message = format!(
             "group {name} replaced: {} rule(s), {} old one(s) removed",
@@ -435,9 +435,11 @@ impl<E: Enforcer> Controller<E> {
         Ok(())
     }
 
-    /// Removes rules, filters first. Returns how many stay because a delete failed.
-    fn drop_rules(&mut self, ids: &[u64]) -> usize {
+    /// Removes rules, filters first. Returns how many stay because a delete failed, and the
+    /// last of those failures.
+    fn drop_rules(&mut self, ids: &[u64]) -> (usize, Option<String>) {
         let mut stuck = 0;
+        let mut last = None;
         for id in ids {
             match self.enforcer.unblock(*id) {
                 Ok(()) => {
@@ -449,10 +451,11 @@ impl<E: Enforcer> Controller<E> {
                     self.filters
                         .damaged(*id, &format!("could not delete its filters: {e}"));
                     stuck += 1;
+                    last = Some(format!("rule {id}: {e}"));
                 }
             }
         }
-        stuck
+        (stuck, last)
     }
 
     /// `GroupRemove`: remove every rule of a group; one whose filters stay is kept.
@@ -461,31 +464,14 @@ impl<E: Enforcer> Controller<E> {
         if members.is_empty() {
             return (Response::err(format!("no rule is in group {name}")), false);
         }
-        let mut removed = 0usize;
-        let mut kept = None;
-        for id in &members {
-            match self.enforcer.unblock(*id) {
-                Ok(()) => {
-                    if self.cfg.remove(*id).is_ok() {
-                        self.pins.forget(*id);
-                        self.filters.forget(*id);
-                        removed += 1;
-                    }
-                }
-                Err(e) => {
-                    self.filters
-                        .damaged(*id, &format!("could not delete its filters: {e}"));
-                    kept = Some(format!("rule {id}: {e}"));
-                }
-            }
-        }
+        let (stuck, kept) = self.drop_rules(&members);
+        let removed = members.len() - stuck;
         self.cfg.prune_groups();
         let message = format!("group {name}: {removed} rule(s) removed");
         match kept {
             Some(k) => (
                 Response::err(format!(
-                    "{message}, {} NOT removed, their filters could not be deleted (try again): {k}",
-                    members.len() - removed
+                    "{message}, {stuck} NOT removed, their filters could not be deleted (try again): {k}"
                 )),
                 removed > 0,
             ),

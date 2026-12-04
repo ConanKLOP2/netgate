@@ -76,6 +76,16 @@ fn sized(ui: &mut egui::Ui, size: [f32; 2], widget: impl egui::Widget) -> egui::
 fn on_fill(text: &str) -> egui::RichText {
     egui::RichText::new(text).color(egui::Color32::WHITE)
 }
+
+/// A button that needs two presses: once `armed` it asks for confirmation on a red fill.
+fn arm_button(lang: Lang, armed: bool, idle_key: Key) -> egui::Button<'static> {
+    if armed {
+        egui::Button::new(on_fill(tr(lang, Key::RemoveConfirm))).fill(RED_FILL)
+    } else {
+        egui::Button::new(egui::RichText::new(tr(lang, idle_key)))
+    }
+}
+
 /// How long a result message stays under the top bar.
 const NOTICE_SECS: u64 = 10;
 /// How long a first click on Remove stays armed.
@@ -1257,9 +1267,7 @@ impl App {
             return;
         };
         let idle = self.can_act();
-        let pending = self
-            .pending
-            .map(|(at, s)| s.saturating_sub(at.elapsed().as_secs()));
+        let pending = self.pending_left();
         match mode {
             Mode::BlockList => {
                 ui.label(self.t(Key::ModeBlockHelp));
@@ -1497,14 +1505,7 @@ impl App {
                                             && *d == p.detail
                                             && at.elapsed().as_secs() < REMOVE_ARM_SECS
                                     });
-                                let mut b = egui::Button::new(if armed {
-                                    on_fill(tr(lang, Key::RemoveConfirm))
-                                } else {
-                                    egui::RichText::new(tr(lang, Key::PinTrust))
-                                });
-                                if armed {
-                                    b = b.fill(RED_FILL);
-                                }
+                                let b = arm_button(lang, armed, Key::PinTrust);
                                 if ui.add_enabled(idle, b).clicked() {
                                     if armed {
                                         trust = Some((p.id, p.detail.clone()));
@@ -1582,14 +1583,7 @@ impl App {
                                     self.pending_group_remove.as_ref().is_some_and(|(n, at)| {
                                         *n == g.name && at.elapsed().as_secs() < REMOVE_ARM_SECS
                                     });
-                                let mut b = egui::Button::new(if armed {
-                                    on_fill(tr(lang, Key::RemoveConfirm))
-                                } else {
-                                    egui::RichText::new(tr(lang, Key::Remove))
-                                });
-                                if armed {
-                                    b = b.fill(RED_FILL);
-                                }
+                                let b = arm_button(lang, armed, Key::Remove);
                                 let resp = ui.add_enabled(idle, b);
                                 let enabled = resp.enabled();
                                 resp.widget_info(|| {
@@ -1773,14 +1767,7 @@ impl App {
                             let armed = self.pending_remove.is_some_and(|(id, at)| {
                                 id == r.id && at.elapsed().as_secs() < REMOVE_ARM_SECS
                             });
-                            let mut b = egui::Button::new(if armed {
-                                on_fill(tr(lang, Key::RemoveConfirm))
-                            } else {
-                                egui::RichText::new(tr(lang, Key::Remove))
-                            });
-                            if armed {
-                                b = b.fill(RED_FILL);
-                            }
+                            let b = arm_button(lang, armed, Key::Remove);
                             let resp = ui.add_enabled(idle, b);
                             let enabled = resp.enabled();
                             resp.widget_info(|| {
@@ -2176,14 +2163,7 @@ impl App {
                                 } else {
                                     Key::ActionAllow
                                 };
-                                let mut b = egui::Button::new(if armed {
-                                    on_fill(tr(lang, key))
-                                } else {
-                                    egui::RichText::new(tr(lang, key))
-                                });
-                                if armed {
-                                    b = b.fill(RED_FILL);
-                                }
+                                let b = arm_button(lang, armed, Key::ActionAllow);
                                 if path_button(ui, idle, b, tr(lang, key), &a.path).clicked() {
                                     action = Some(if armed {
                                         AppAction::Allow(a.path.clone())
@@ -2858,6 +2838,11 @@ mod render_tests {
                 );
             }
         }
+        snapshot(&mut h, name);
+    }
+
+    /// Writes `<name>.png` when `NETGATE_UI_SNAPSHOTS` names a directory.
+    fn snapshot(h: &mut Harness<'static, App>, name: &str) {
         if let Ok(dir) = std::env::var("NETGATE_UI_SNAPSHOTS") {
             let img = h
                 .render()
@@ -3300,13 +3285,7 @@ mod render_tests {
                         "{k:?} {r:?}"
                     );
                 }
-                if let Ok(out) = std::env::var("NETGATE_UI_SNAPSHOTS") {
-                    let img = h.render().expect("render");
-                    std::fs::create_dir_all(&out).expect("snapshot dir");
-                    let name = format!("lock_dialog_{lang:?}_{n}.png");
-                    img.save(std::path::Path::new(&out).join(name))
-                        .expect("save png");
-                }
+                snapshot(&mut h, &format!("lock_dialog_{lang:?}_{n}"));
             }
         }
     }
@@ -4157,12 +4136,7 @@ mod render_tests {
                     // Inside the left panel.
                     assert!(r.min.x >= 0.0 && r.max.x < 420.0, "{n} {key:?}: {r:?}");
                 }
-                if let Ok(dir) = std::env::var("NETGATE_UI_SNAPSHOTS") {
-                    let img = h.render().expect("render");
-                    std::fs::create_dir_all(&dir).expect("snapshot dir");
-                    img.save(std::path::Path::new(&dir).join(format!("schedule_{lang:?}_{n}.png")))
-                        .expect("save png");
-                }
+                snapshot(&mut h, &format!("schedule_{lang:?}_{n}"));
             }
         }
     }

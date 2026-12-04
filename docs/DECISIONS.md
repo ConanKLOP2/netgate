@@ -506,3 +506,11 @@ Reverse: revert the PR.
 - `scripts/install-test.ps1` (elevated, private folders, no autostart) now runs in the `msi` job under both PowerShell editions. Its `-RemoveConfig` check could not fail before.
 - Documents that still called verified things unverified were corrected; two tests cover the error messages of paths and rules.
 Reverse: revert the PR.
+
+## D50 - Second clean-up pass
+
+A second scan of the whole repository after D47-D49. No intended behaviour change.
+- Removed: the UI translations of the replies to `GroupReplace` and `Import` (only the CLI sends these requests, so the UI never receives those texts; this reverses that part of D24) and the download time limit inside the WinHTTP read loop, which the equal overall `DEADLINE` already covers.
+- Merged copied code: rule removal in the controller, permit removal, security descriptors and moving a bad file aside in the service, the two delete loops of `remove_all`, the atomic file write of the UI settings and the password file, and smaller repeats in the CLI and UI.
+- Corrected stale comments. One edge case differs: when the settings' temp file cannot be created, a file that already has that name is no longer deleted.
+Reverse: revert the PR.

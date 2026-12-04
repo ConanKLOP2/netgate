@@ -59,25 +59,45 @@ fn warn_moved(dir: &Path, text: &str) {
     }
 }
 
+/// A security descriptor built from an SDDL string, freed when dropped.
+pub struct OwnedSd(PSECURITY_DESCRIPTOR);
+
+impl OwnedSd {
+    pub fn from_sddl(sddl: &str) -> Result<Self, String> {
+        let sddl = wide(sddl);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `sddl` is NUL terminated and outlives the call; `sd` is a valid out pointer.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        }
+        .map_err(|e| format!("security descriptor: {e}"))?;
+        Ok(Self(sd))
+    }
+
+    /// The descriptor itself; it must not be used after `self` is dropped.
+    pub fn get(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+}
+
+impl Drop for OwnedSd {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor was allocated by the conversion in `from_sddl`, the only
+        // constructor, and is freed exactly once here.
+        let _ = unsafe { LocalFree(Some(HLOCAL(self.0 .0))) };
+    }
+}
+
 /// Creates `dir` with the restricted DACL, or adopts a trusted existing folder, or moves an
 /// untrusted one aside and creates a fresh one.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    let sddl = wide(DIR_SDDL);
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: `sddl` is NUL terminated and outlives the call; `sd` is a valid out pointer.
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            PCWSTR(sddl.as_ptr()),
-            SDDL_REVISION_1,
-            &mut sd,
-            None,
-        )
-    }
-    .map_err(|e| format!("security descriptor: {e}"))?;
-    let result = prepare(dir, sd);
-    // SAFETY: `sd` was allocated by the API above and is freed exactly once.
-    let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
-    result
+    let sd = OwnedSd::from_sddl(DIR_SDDL)?;
+    prepare(dir, sd.get())
 }
 
 fn prepare(dir: &Path, sd: PSECURITY_DESCRIPTOR) -> Result<(), String> {
@@ -158,9 +178,9 @@ fn owner_trusted(path: &[u16], shown: &Path) -> Result<bool, String> {
     Ok(trusted)
 }
 
-/// Whether the config file may be trusted: owned by SYSTEM or Administrators and not a link. A file
-/// created by a standard user in a folder that used to be writable for them keeps its owner (who
-/// can always change its ACL again), so it must not be loaded.
+/// Whether a data file (config.json, apps.json) may be trusted: owned by SYSTEM or Administrators
+/// and not a link. A file created by a standard user in a folder that used to be writable for them
+/// keeps its owner (who can always change its ACL again), so it must not be loaded.
 pub fn file_trusted(file: &Path) -> Result<bool, String> {
     let meta = std::fs::symlink_metadata(file).map_err(|e| e.to_string())?;
     if meta.file_attributes() & REPARSE_POINT != 0 {
@@ -211,7 +231,7 @@ fn set_protected_dacl(path: &[u16], sd: PSECURITY_DESCRIPTOR, shown: &Path) -> R
         .map_err(|e| format!("dacl: {e}"))?;
     // SAFETY: `path` is NUL terminated; `dacl` is valid as above. A protected DACL replaces the
     // inherited one and propagates to the inheriting children (a child that carries explicit
-    // entries or its own protected DACL is NOT changed: `lock_file` handles the config file).
+    // entries or its own protected DACL is NOT changed: `lock_file` handles the data files).
     let rc = unsafe {
         SetNamedSecurityInfoW(
             PCWSTR(path.as_ptr()),
@@ -236,24 +256,11 @@ fn set_protected_dacl(path: &[u16], sd: PSECURITY_DESCRIPTOR, shown: &Path) -> R
 /// Protected DACL for a single file: SYSTEM and Administrators only.
 const FILE_SDDL: &str = "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)";
 
-/// Replaces the DACL of an existing file (the config) with SYSTEM and Administrators only. The
-/// folder's ACL does not reach a file that carries an explicit entry (for example one restored from
-/// a backup with `Users:Modify`), and an administrator-owned file passes the owner check.
+/// Replaces the DACL of an existing data file (config.json, apps.json) with SYSTEM and
+/// Administrators only. The folder's ACL does not reach a file that carries an explicit entry (for
+/// example one restored from a backup with `Users:Modify`), and an administrator-owned file passes
+/// the owner check.
 pub fn lock_file(file: &Path) -> Result<(), String> {
-    let sddl = wide(FILE_SDDL);
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: `sddl` is NUL terminated and outlives the call; `sd` is a valid out pointer.
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            PCWSTR(sddl.as_ptr()),
-            SDDL_REVISION_1,
-            &mut sd,
-            None,
-        )
-    }
-    .map_err(|e| format!("security descriptor: {e}"))?;
-    let result = set_protected_dacl(&wide(file), sd, file);
-    // SAFETY: `sd` was allocated by the API above and is freed exactly once.
-    let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
-    result
+    let sd = OwnedSd::from_sddl(FILE_SDDL)?;
+    set_protected_dacl(&wide(file), sd.get(), file)
 }

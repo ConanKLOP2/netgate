@@ -4,7 +4,8 @@
 .DESCRIPTION
   Safe by construction:
     * it makes rules only for private COPIES of curl.exe and of the netprobe test helper (paths under
-      %TEMP%\netgate-e2e), never for another app;
+      %TEMP%\netgate-e2e). The one exception: each program named in -KeepAllowed gets an allow rule,
+      kept in this test's private config;
     * requests go to tiny echo/HTTP servers on 127.0.0.1 and ::1, so no internet is needed. Two
       exceptions: -Internet adds outbound checks against https://github.com (curl copy, with the
       system curl as control), and -IncludeAllowList tries connections to 192.0.2.1 (a documentation

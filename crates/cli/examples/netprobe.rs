@@ -7,7 +7,8 @@
 //!   netprobe udp <ip> <port>                 send a datagram, expect the same bytes back
 //!
 //! Exit codes: 0 echo received, 2 usage, 3 denied by the local system (what a WFP block of an
-//! outgoing connection or datagram gives), 4 no answer in time, 5 any other failure.
+//! outgoing TCP connection gives), 4 no answer in time (a blocked UDP datagram can look like
+//! this, like an unanswered one), 5 any other failure.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};

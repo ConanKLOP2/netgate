@@ -111,7 +111,6 @@ fn check_length(got: usize, announced: Option<u32>) -> Result<(), String> {
 mod winhttp {
     use super::{check_length, read_body, HttpsUrl, MAX_LIST_BYTES};
     use std::ffi::c_void;
-    use std::time::{Duration, Instant};
     use windows::core::{w, HSTRING, PCWSTR};
     use windows::Win32::Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
@@ -127,8 +126,6 @@ mod winhttp {
     const CONNECT_MS: i32 = 10_000;
     const SEND_MS: i32 = 15_000;
     const RECEIVE_MS: i32 = 15_000;
-    /// A server that trickles its answer is given up after this long.
-    const TOTAL: Duration = Duration::from_secs(120);
     const MAX_REDIRECTS: u32 = 5;
 
     /// A WinHTTP session, connection or request handle.
@@ -196,7 +193,6 @@ mod winhttp {
     }
 
     pub fn get(url: &HttpsUrl) -> Result<Vec<u8>, String> {
-        let started = Instant::now();
         // SAFETY: the strings are NUL-terminated literals or null (no named proxy).
         let session = unsafe {
             WinHttpOpen(
@@ -263,9 +259,6 @@ mod winhttp {
             return Err(format!("the list is larger than {MAX_LIST_BYTES} bytes"));
         }
         let body = read_body(|buf| {
-            if started.elapsed() > TOTAL {
-                return Err(format!("not downloaded within {} s", TOTAL.as_secs()));
-            }
             let size = u32::try_from(buf.len()).map_err(|e| e.to_string())?;
             let mut read = 0u32;
             // SAFETY: `buf` is writable for `size` bytes and `read` is a valid out pointer; the

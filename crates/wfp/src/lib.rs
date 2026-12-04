@@ -2,8 +2,8 @@
 //!
 //! Safety design (see `docs/DESIGN.md`):
 //! * every object belongs to our own provider and sublayer, so removal never touches others;
-//! * [`Engine::open_dynamic`] opens a *dynamic* session: everything added through it disappears
-//!   when the handle closes or the process dies, which is what experiments use;
+//! * every session is *dynamic* ([`Engine::open_dynamic`]): all objects added through it disappear
+//!   when the handle closes or the process dies;
 //! * [`Engine::remove_all`] is the panic button.
 //!
 //! Every `unsafe` block carries a `SAFETY:` comment.
@@ -445,7 +445,7 @@ impl Engine {
     /// filters on the layers of its own family (the other family cannot match it).
     ///
     /// The path is validated lexically, then must equal its own canonical form on disk (this
-    /// rejects links, junctions and 8.3 names). Use with [`Engine::open_dynamic`] for experiments.
+    /// rejects links, junctions and 8.3 names).
     /// The filters carry the explicit weight [`WEIGHT_BLOCK_RULE`].
     pub fn block_exe(&self, path: &str, dir: Dir, scope: &Scope) -> Result<Vec<u64>, WfpError> {
         self.block(&Target::Exe(path.to_string()), dir, scope)
@@ -780,42 +780,37 @@ impl Engine {
         }
     }
 
+    /// Delete every listed filter, going on after a failure; returns how many were removed, or
+    /// the first error once all of them have been tried.
+    fn remove_each(&self, ids: &[u64]) -> Result<usize, WfpError> {
+        let mut removed = 0usize;
+        let mut first_err = None;
+        for id in ids {
+            // A filter that vanished since the enumeration counts as removed.
+            match self.remove_filter_if_exists(*id) {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(removed),
+        }
+    }
+
     /// Panic button: delete every filter of ours, then our sublayer and provider.
     /// Returns the number of filters removed. Objects of other providers are never touched.
     pub fn remove_all(&self) -> Result<usize, WfpError> {
         let filters = self.list_filters()?;
         let (first, after) = removal_order(&filters);
-        let mut removed = 0usize;
         // Block filters first, and keep going after a failure: leaving a block filter behind
         // because an unrelated delete failed is the worst outcome, so every one gets its chance.
-        let mut first_err = None;
-        for id in &first {
-            // A filter that vanished since the enumeration counts as removed.
-            match self.remove_filter_if_exists(*id) {
-                Ok(()) => removed += 1,
-                Err(e) => {
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-        // Permits and allow rules only once every block filter is gone: with a surviving
-        // block-all they are the machine's only way to DNS, DHCP and loopback.
-        if let Some(e) = first_err {
-            return Err(e);
-        }
-        let mut first_err = None;
-        for id in &after {
-            // A filter that vanished since the enumeration counts as removed.
-            match self.remove_filter_if_exists(*id) {
-                Ok(()) => removed += 1,
-                Err(e) => {
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-        if let Some(e) = first_err {
-            return Err(e);
-        }
+        let mut removed = self.remove_each(&first)?;
+        // Permits and allow rules only once every block filter is gone (the `?` above): with a
+        // surviving block-all they are the machine's only way to DNS, DHCP and loopback.
+        removed += self.remove_each(&after)?;
         // Sublayer and provider may not exist; that is fine.
         // SAFETY: plain calls with pointers to constants that outlive them.
         unsafe {
