@@ -981,4 +981,377 @@ mod tests {
         c.handle(Request::Panic, 0);
         assert!(c.cfg.disabled_groups.is_empty() && c.cfg.rules.is_empty());
     }
+
+    /// A controller whose config holds these rules, without any filter installed yet.
+    fn stored(rules: Vec<Rule>) -> Controller<Fake> {
+        let mut c = ctl();
+        for r in rules {
+            c.cfg.add(r).unwrap();
+        }
+        c
+    }
+
+    fn with_id(id: u64, mut r: Rule) -> Rule {
+        r.id = id;
+        r
+    }
+
+    fn allow(p: &str) -> Rule {
+        let mut r = exe_rule(p);
+        r.action = RuleAction::Allow;
+        r
+    }
+
+    fn error_text(resp: &Response) -> &str {
+        match resp {
+            Response::Error { message } => message,
+            other => panic!("not an error: {other:?}"),
+        }
+    }
+
+    fn ok_text(resp: &Response) -> &str {
+        match resp {
+            Response::Ok { message } => message,
+            other => panic!("not ok: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn leaving_allow_list_forgets_only_the_allow_filters() {
+        let mut f = Filters::default();
+        f.set(1, Installed::Filters);
+        f.set(2, Installed::Filters);
+        f.damaged(4, "half deleted");
+        let rules = [
+            with_id(1, allow(r"C:\a.exe")),
+            with_id(2, exe_rule(r"C:\b.exe")),
+            with_id(3, allow(r"C:\c.exe")),
+            with_id(4, allow(r"C:\d.exe")),
+        ];
+        f.permits_gone(&rules);
+        assert_eq!(f.of(1), Installed::Nothing);
+        assert_eq!(
+            f.of(2),
+            Installed::Filters,
+            "a block rule keeps its filters"
+        );
+        assert!(
+            !f.state.contains_key(&3),
+            "nothing is recorded for an unknown rule"
+        );
+        assert_eq!(f.of(4), Installed::Nothing);
+        assert!(f.summary().is_none(), "nothing is left to rebuild");
+    }
+
+    #[test]
+    fn forgetting_and_retaining_drop_every_trace() {
+        let mut f = Filters::default();
+        f.install_failed(1, "x".into(), 0);
+        f.install_failed(2, "y".into(), 0);
+        f.install_failed(3, "z".into(), 0);
+        f.forget(1);
+        assert_eq!(f.of(1), Installed::Nothing);
+        assert!(!f.failed.contains_key(&1) && !f.wait.contains_key(&1));
+        assert_eq!(f.of(2), Installed::Unsure);
+        f.retain(&[with_id(3, exe_rule(r"C:\c.exe"))]);
+        assert_eq!(f.state.keys().copied().collect::<Vec<_>>(), vec![3]);
+        assert_eq!(f.failed.keys().copied().collect::<Vec<_>>(), vec![3]);
+        assert_eq!(f.wait.keys().copied().collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[test]
+    fn the_summary_counts_all_failures_and_names_the_first_eight() {
+        let mut f = Filters::default();
+        assert_eq!(f.summary(), None);
+        f.damaged(1, "gone wrong");
+        assert_eq!(
+            f.summary().unwrap(),
+            "1 rule(s) could not be put in or out of force (rule 1): rule 1: gone wrong; retrying, `netgate panic` also works"
+        );
+        for id in 2..=8 {
+            f.damaged(id, "x");
+        }
+        let eight = f.summary().unwrap();
+        assert!(eight.contains("(rule 1, 2, 3, 4, 5, 6, 7, 8):"), "{eight}");
+        f.damaged(9, "x");
+        let nine = f.summary().unwrap();
+        assert!(nine.starts_with("9 rule(s) "), "{nine}");
+        assert!(
+            nine.contains("(rule 1, 2, 3, 4, 5, 6, 7, 8, ...):"),
+            "{nine}"
+        );
+    }
+
+    #[test]
+    fn only_rules_whose_filters_come_and_go_are_managed() {
+        let pinned = |mut r: Rule| {
+            r.pin = Some("a".repeat(64));
+            r
+        };
+        assert!(!managed(&exe_rule(r"C:\a.exe")));
+        assert!(!managed(&allow(r"C:\a.exe")));
+        assert!(managed(&scheduled(RuleAction::Block)));
+        assert!(managed(&grouped(r"C:\a.exe", "g")));
+        assert!(managed(&pinned(allow(r"C:\a.exe"))));
+        assert!(
+            !managed(&pinned(exe_rule(r"C:\a.exe"))),
+            "a pinned block rule stays"
+        );
+    }
+
+    #[test]
+    fn a_round_stops_after_three_failed_installations() {
+        let mut c = stored(
+            (0..5)
+                .map(|i| grouped(&format!(r"C:\f{i}.exe"), "g"))
+                .collect(),
+        );
+        c.enforcer.fail_block = true;
+        assert_eq!(c.reconcile_all(100).len(), 3);
+        assert_eq!(c.enforcer.block_calls, 3);
+        // The two that were not tried are due; the three that failed wait.
+        assert_eq!(c.reconcile_all(100).len(), 2);
+        assert_eq!(c.enforcer.block_calls, 5);
+        assert!(c.reconcile_all(100).is_empty());
+        assert_eq!(c.enforcer.block_calls, 5);
+    }
+
+    #[test]
+    fn successful_installations_do_not_count_against_the_round() {
+        let mut c = stored(
+            (0..5)
+                .map(|i| grouped(&format!(r"C:\f{i}.exe"), "g"))
+                .collect(),
+        );
+        assert!(c.reconcile_all(0).is_empty());
+        assert_eq!(c.enforcer.live.len(), 5);
+        assert!(c.reconcile_all(1).is_empty());
+        assert_eq!(c.enforcer.block_calls, 5, "installed rules are left alone");
+    }
+
+    #[test]
+    fn an_unmanaged_rule_is_only_rebuilt_after_a_failed_change() {
+        let mut c = stored(vec![exe_rule(r"C:\a.exe")]);
+        assert!(c.reconcile_all(0).is_empty());
+        assert!(c.reconcile(1, 0).is_none());
+        assert_eq!(c.enforcer.block_calls, 0);
+        c.filters.damaged(1, "half deleted");
+        assert!(c.reconcile_all(0).is_empty());
+        assert!(c.enforcer.live.contains(&1));
+        assert!(c.filters.summary().is_none());
+    }
+
+    #[test]
+    fn permits_are_refused_once_the_confirmation_deadline_has_passed() {
+        let mut c = ctl();
+        let (resp, _) = c.handle(
+            Request::SetMode {
+                mode: Mode::AllowList,
+                confirm: true,
+            },
+            100,
+        );
+        assert!(matches!(resp, Response::Ok { .. }), "{resp:?}");
+        let a = with_id(7, allow(r"C:\a.exe"));
+        let b = with_id(8, exe_rule(r"C:\b.exe"));
+        assert_eq!(c.refusal(&a, 100), None, "the deadline is still ahead");
+        assert_eq!(
+            c.refusal(&a, 1_000_000).as_deref(),
+            Some("rule 7: not granted, allow-list mode is reverting")
+        );
+        assert_eq!(c.refusal(&b, 1_000_000), None, "blocking is never refused");
+    }
+
+    #[test]
+    fn nothing_is_installed_while_a_panic_waits_to_be_run_again() {
+        let mut c = ctl();
+        c.enforcer.fail_panic = true;
+        c.handle(Request::Panic, 0);
+        c.cfg.add(grouped(r"C:\a.exe", "g")).unwrap();
+        assert_eq!(
+            c.refusal(&c.cfg.rules[0], 0).as_deref(),
+            Some("rule 1: not installed, the last panic did not finish")
+        );
+        // The round does not even try, so it reports nothing either.
+        assert!(c.reconcile_all(0).is_empty());
+        assert_eq!(c.enforcer.block_calls, 0);
+        // Asking for one rule says why.
+        assert!(c.reconcile(1, 0).is_some());
+        assert_eq!(c.enforcer.block_calls, 0);
+    }
+
+    #[test]
+    fn entering_records_the_filters_of_managed_rules_only() {
+        let mut c = ctl();
+        let mut g = allow(r"C:\a.exe");
+        g.group = Some("g".into());
+        c.mark_entered(&[with_id(1, g), with_id(2, allow(r"C:\b.exe"))]);
+        assert_eq!(c.filters.of(1), Installed::Filters);
+        assert!(!c.filters.state.contains_key(&2));
+    }
+
+    #[test]
+    fn a_replacement_reports_how_many_rules_came_and_went() {
+        let mut c = ctl();
+        replace(&mut c, list(&["1.2.3.4", "2001:db8::1"]));
+        let (resp, changed) = replace(&mut c, list(&["5.6.7.8"]));
+        assert!(changed);
+        assert_eq!(
+            ok_text(&resp),
+            "group bl.x replaced: 1 rule(s), 2 old one(s) removed"
+        );
+    }
+
+    #[test]
+    fn old_rules_that_cannot_be_removed_are_reported() {
+        let mut c = ctl();
+        replace(&mut c, list(&["1.2.3.4", "2001:db8::1"]));
+        c.enforcer.fail_unblock = true;
+        let (resp, changed) = replace(&mut c, list(&["5.6.7.8"]));
+        assert!(changed);
+        assert_eq!(
+            error_text(&resp),
+            "group bl.x replaced: 1 rule(s), 0 old one(s) removed; 2 old rule(s) could NOT be removed (try again)"
+        );
+        assert_eq!(c.cfg.rules.len(), 3);
+        assert!(c.filters.summary().is_some());
+    }
+
+    #[test]
+    fn a_failed_replacement_says_that_nothing_changed() {
+        let mut c = ctl();
+        c.enforcer.block_limit = Some(1);
+        let (resp, changed) = replace(&mut c, list(&["1.2.3.4", "2001:db8::1"]));
+        assert!(!changed);
+        assert_eq!(
+            error_text(&resp),
+            "group bl.x not replaced: could not apply: boom; nothing was changed"
+        );
+        assert!(c.cfg.rules.is_empty() && c.enforcer.live.is_empty());
+        assert_eq!(c.cfg.next_id, 1, "the ids are given back");
+    }
+
+    #[test]
+    fn new_rules_that_cannot_be_taken_back_stay_and_keep_their_ids() {
+        let mut c = ctl();
+        c.enforcer.block_limit = Some(1);
+        c.enforcer.stuck.insert(1);
+        let (resp, changed) = replace(&mut c, list(&["1.2.3.4", "2001:db8::1"]));
+        assert!(changed);
+        assert_eq!(
+            error_text(&resp),
+            "group bl.x not replaced: could not apply: boom; 1 new rule(s) could not be removed again and stay"
+        );
+        assert_eq!(c.cfg.rules.len(), 1);
+        assert!(c.cfg.next_id > 1, "a rule still uses id 1");
+    }
+
+    fn rejected(c: &Controller<Fake>, name: &str, rules: &[Rule]) -> String {
+        c.check_replacement(name, rules).unwrap_err()
+    }
+
+    #[test]
+    fn a_replacement_needs_a_blocklist_name_and_rules_of_its_own() {
+        let c = ctl();
+        let good = list(&["1.2.3.4"]);
+        assert_eq!(c.check_replacement("bl.x", &good), Ok(()));
+        for name in ["games", "bl.a b"] {
+            let why = rejected(&c, name, &good);
+            assert!(why.starts_with("a blocklist group is called"), "{why}");
+        }
+        assert!(rejected(&c, "bl.x", &[]).starts_with("no rules given"));
+        let own = "every rule of a blocklist";
+        let mut app = good.clone();
+        app[0].app = AppId::Exe(r"C:\a.exe".into());
+        assert!(rejected(&c, "bl.x", &app).starts_with(own));
+        let mut other = good.clone();
+        other[0].group = Some("bl.y".into());
+        assert!(rejected(&c, "bl.x", &other).starts_with(own));
+        let mut ends = good.clone();
+        ends[0].expires_at = Some(5);
+        assert!(rejected(&c, "bl.x", &ends).starts_with(own));
+    }
+
+    #[test]
+    fn a_group_that_holds_other_rules_is_not_replaced() {
+        let c = stored(vec![grouped(r"C:\a.exe", "bl.x")]);
+        assert_eq!(
+            rejected(&c, "bl.x", &list(&["1.2.3.4"])),
+            "group bl.x holds other rules too: it is not replaced"
+        );
+        // Another group's program rules are no obstacle.
+        let c = stored(vec![grouped(r"C:\a.exe", "games")]);
+        assert_eq!(c.check_replacement("bl.x", &list(&["1.2.3.4"])), Ok(()));
+    }
+
+    #[test]
+    fn old_and_new_rules_together_stay_within_the_rule_limit() {
+        let mut c = ctl();
+        c.cfg.rules = (1..MAX_RULES as u64)
+            .map(|id| with_id(id, exe_rule(r"C:\a.exe")))
+            .collect();
+        assert_eq!(c.check_replacement("bl.x", &list(&["1.2.3.4"])), Ok(()));
+        let why = rejected(&c, "bl.x", &list(&["1.2.3.4", "2001:db8::1"]));
+        assert!(why.starts_with("at most"), "{why}");
+    }
+
+    #[test]
+    fn the_address_limit_ignores_the_list_being_replaced() {
+        let one = list(&["1.2.3.4"]);
+        let mut other = grouped(r"C:\a.exe", "games");
+        other.scope.remote_addr = vec![one[0].scope.remote_addr[0]; MAX_TOTAL_ADDRS - 1];
+        let mut old = one[0].clone();
+        old.scope.remote_addr = vec![one[0].scope.remote_addr[0]; MAX_TOTAL_ADDRS];
+        let mut c = ctl();
+        c.cfg.rules = vec![with_id(1, other), with_id(2, old)];
+        assert_eq!(c.check_replacement("bl.x", &one), Ok(()));
+        let why = rejected(&c, "bl.x", &list(&["1.2.3.4", "5.6.7.8"]));
+        assert!(why.contains("does not fit"), "{why}");
+    }
+
+    #[test]
+    fn a_list_that_covers_too_much_is_refused() {
+        let c = ctl();
+        assert_eq!(
+            rejected(&c, "bl.x", &list(&["0.0.0.0/0"])),
+            ListError::CoversTooMuch.to_string()
+        );
+    }
+
+    #[test]
+    fn removing_a_group_reports_what_stayed() {
+        let build = || {
+            let mut c = ctl();
+            for p in [r"C:\a.exe", r"C:\b.exe", r"C:\c.exe"] {
+                add(&mut c, grouped(p, "g"), 0);
+            }
+            c
+        };
+        let remove =
+            |c: &mut Controller<Fake>| c.handle(Request::GroupRemove { name: "g".into() }, 0);
+
+        let mut c = build();
+        let (resp, changed) = remove(&mut c);
+        assert!(changed);
+        assert_eq!(ok_text(&resp), "group g: 3 rule(s) removed");
+        assert!(c.cfg.rules.is_empty() && c.filters.state.is_empty());
+
+        let mut c = build();
+        c.enforcer.stuck.insert(2);
+        let (resp, changed) = remove(&mut c);
+        assert!(changed);
+        assert_eq!(
+            error_text(&resp),
+            "group g: 2 rule(s) removed, 1 NOT removed, their filters could not be deleted (try again): rule 2: unblock failed"
+        );
+        assert_eq!(c.cfg.rules.len(), 1);
+        assert_eq!(c.filters.of(2), Installed::Unsure);
+
+        let mut c = build();
+        c.enforcer.fail_unblock = true;
+        let (resp, changed) = remove(&mut c);
+        assert!(!changed, "nothing was removed");
+        assert!(error_text(&resp).starts_with("group g: 0 rule(s) removed, 3 NOT removed"));
+        assert_eq!(c.cfg.rules.len(), 3);
+    }
 }

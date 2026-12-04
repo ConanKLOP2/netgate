@@ -492,3 +492,10 @@ Reverse: delete the workflow and the example; revert `scripts/e2e.ps1`.
 - Removed, because nothing called them: `Engine::open_standard`, `Engine::allow_exe`, `Engine::remove_filter`, `EventLog::clear`, six unused re-exports of `netgate-core`, and `proto::read_line_limited` with `MAX_LINE` (only a test used them; earlier entries that mention these names are history). No behaviour change.
 - Kept although unreachable or test-only: the `unsupported()` hook in `proto` (refuses a future rule kind that is modelled before it is enforced), the translations of service messages no current service sends (`ErrAllowRules`, `ErrOnlyExe`, `ErrScopes`, `ErrAllowListMode`), `AddrSpec::contains`, and the defensive checks in `netgate-wfp`.
 Reverse: revert the PR.
+
+## D48 - Tests for the mutation survivors, the pipe client and the fixed permits
+
+- Unit tests for what `cargo mutants` left alive in `netgate-core` (mainly `gate`).
+- `client::call` is now `call_on(PIPE_NAME, request, server_is_trusted)`, so that tests can talk to a private pipe and inject the verdict; no behaviour change. The real check is tested against a pipe of the test process: refused from an ordinary shell, accepted on the elevated CI runner, so CI never sees it refuse a real server.
+- The e2e checks the fixed DNS, DHCP-request and ICMPv6 permits while the confirmation is pending, each against a control that is denied. What the runner cannot show (no IPv6 route) is reported as NOT TESTABLE, not as a pass. Inbound DHCP stays unverified.
+Reverse: revert the PR.

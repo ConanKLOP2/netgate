@@ -1156,6 +1156,10 @@ pub(crate) mod tests {
         pub(crate) partial_unblock: bool,
         pub(crate) fail_check: bool,
         pub(crate) block_calls: u32,
+        /// `unblock` fails for these rule ids only.
+        pub(crate) stuck: BTreeSet<u64>,
+        /// `block` fails once it has been called this many times.
+        pub(crate) block_limit: Option<u32>,
         /// What `origin` answers per run-time filter id.
         pub(crate) origins: HashMap<u64, Cause>,
         /// True while block-all and the fixed permits are installed.
@@ -1168,7 +1172,7 @@ pub(crate) mod tests {
     impl Enforcer for Fake {
         fn block(&mut self, r: &Rule) -> Result<(), String> {
             self.block_calls += 1;
-            if self.fail_block {
+            if self.fail_block || self.block_limit.is_some_and(|n| self.block_calls > n) {
                 return Err("boom".into());
             }
             self.live.insert(r.id);
@@ -1188,7 +1192,7 @@ pub(crate) mod tests {
                 self.live.remove(&id);
                 return Err("unblock failed part way".into());
             }
-            if self.fail_unblock {
+            if self.fail_unblock || self.stuck.contains(&id) {
                 return Err("unblock failed".into());
             }
             self.live.remove(&id);
