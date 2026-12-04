@@ -209,6 +209,7 @@ Tùy chọn, **mặc định tắt**. Đặt, đổi hoặc gỡ mật khẩu (4
 ## Kiểm thử
 
 ```powershell
+.\scripts\check.ps1 -Jobs 4                     # trước khi commit: fmt, clippy, test, kiểm script, audit (nếu đã cài)
 cargo test --workspace                          # logic, giao thức và test giao diện không cần cửa sổ
 .\scripts\e2e.ps1                               # E2E trên máy thật (PowerShell quản trị, sau cargo build --release)
 .\scripts\e2e.ps1 -IncludeAllowList             # thêm phần allow-list: có thể cắt mạng tới khoảng một phút

@@ -515,6 +515,19 @@ A second scan of the whole repository after D47-D49. No intended behaviour chang
 - Corrected stale comments. One edge case differs: when the settings' temp file cannot be created, a file that already has that name is no longer deleted.
 Reverse: revert the PR.
 
+## D51 - CI actions and a yanked crate
+
+- `actions/checkout`, `upload-artifact` and `download-artifact` moved to their current major versions (Node.js 24), still pinned to commit SHAs.
+- The audit job runs `cargo audit` (pinned `cargo-audit` 0.23.0) itself instead of `rustsec/audit-check`, whose last release targets Node.js 20; the job needs no `checks: write` any more. This replaces the action named in D28.
+- `pin-project-lite` 0.2.18 (yanked) updated to 0.2.19. The unmaintained-crate warnings stay: they come from egui and from Linux-only dependencies.
+Reverse: revert the PR.
+
+## D52 - One local check script
+
+- `scripts/check.ps1` runs what CI's `check` and `audit` jobs run (fmt, clippy, tests, script checks, licence list, `cargo audit` when installed); it builds and tests only, installs nothing itself and runs no e2e or install script. CI keeps its own steps, so a step added there must be added here too.
+- No skill or subagent was added: `AGENTS.md` already holds the rules and nothing else repeats enough to need one. Merged branches are better handled by GitHub's "delete head branches" setting (off; the owner's choice) than by a script.
+Reverse: delete the script and its README line.
+
 ## D53 - Small UI review leftovers
 
 - While the service link is down, the mode panel, the new-apps list and an empty log say "Not connected" instead of "Connecting", "No apps" or "No events". Log rows already received stay visible.
