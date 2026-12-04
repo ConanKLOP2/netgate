@@ -1683,7 +1683,18 @@ impl App {
             }
             // Fixed columns; the app column takes the rest and truncates long paths (full path
             // on hover), so Expires and Remove never leave the screen.
-            let [w_id, w_dir, w_act, w_exp, w_btn] = [28.0, 56.0, 82.0, 94.0, 76.0];
+            let [w_dir, w_act, w_exp, w_btn] = [56.0, 82.0, 94.0, 76.0];
+            // The id column grows with the longest id: ids are never reused, and a wider label
+            // than its cell would push Remove under the scroll bar.
+            let digits = listed.iter().map(|r| r.id.to_string().len()).max();
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let w_id = ui
+                .painter()
+                .layout_no_wrap("0".repeat(digits.unwrap_or(1)), font, egui::Color32::WHITE)
+                .size()
+                .x
+                .ceil()
+                .max(28.0);
             let gaps = ui.spacing().item_spacing.x * 6.0;
             let w_app =
                 (ui.available_width() - (w_id + w_dir + w_act + w_exp + w_btn) - gaps - 20.0)
@@ -2695,13 +2706,16 @@ fn apply_style(ctx: &egui::Context) {
 
 /// egui's bundled fonts may lack some Vietnamese diacritics; add Segoe UI as a fallback when present.
 fn install_fonts(ctx: &egui::Context) {
-    let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") else {
+    // Read once per process: the UI tests build hundreds of contexts.
+    static SEGOE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    let Some(bytes) = SEGOE.get_or_init(|| std::fs::read(r"C:\Windows\Fonts\segoeui.ttf").ok())
+    else {
         return;
     };
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "segoe".into(),
-        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        std::sync::Arc::new(egui::FontData::from_static(bytes)),
     );
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
         if let Some(list) = fonts.families.get_mut(&family) {
@@ -2882,8 +2896,20 @@ mod render_tests {
 
     /// A harness around `app`; fonts and style are set before its very first frame.
     fn harness(size: egui::Vec2, app: App) -> Harness<'static, App> {
+        styled_harness(size, egui::Theme::Dark, 1.0, app)
+    }
+
+    /// `harness` with a theme and a scale factor; `size` stays in points.
+    fn styled_harness(
+        size: egui::Vec2,
+        theme: egui::Theme,
+        scale: f32,
+        app: App,
+    ) -> Harness<'static, App> {
         Harness::builder()
             .with_size(size)
+            .with_theme(theme)
+            .with_pixels_per_point(scale)
             // The real app gets system fallback fonts from eframe (e.g. for the arrow of the
             // language menu); the harness does not, so draw a box instead of panicking.
             .allow_missing_glyphs()
@@ -2894,24 +2920,88 @@ mod render_tests {
             .build_ui_state(|ui, app: &mut App| app.draw(ui), app)
     }
 
-    /// Draws `app` and checks the layout; optionally saves a PNG.
-    fn check(name: &str, app: App, size: egui::Vec2) {
-        let mut h = harness(size, app);
-        h.run_steps(3);
-        // No button or text field may stick out sideways (a clipped table column would). Vertical
-        // overflow is fine: the left panel and the tables scroll.
-        for role in [
-            egui::accesskit::Role::Button,
-            egui::accesskit::Role::TextInput,
-        ] {
+    const CONTROLS: [egui::accesskit::Role; 6] = [
+        egui::accesskit::Role::Button,
+        egui::accesskit::Role::TextInput,
+        egui::accesskit::Role::CheckBox,
+        egui::accesskit::Role::RadioButton,
+        egui::accesskit::Role::ComboBox,
+        egui::accesskit::Role::SpinButton,
+    ];
+
+    /// What is wrong with the controls of the last frame. Sideways, every control must be inside
+    /// the window and inside the clip area of its panel or scroll area. Vertically the panels and
+    /// tables scroll, but a control of a window above them (a dialog) must be wholly visible.
+    fn layout_faults(h: &Harness<'static, App>, size: egui::Vec2) -> Vec<String> {
+        let widgets: std::collections::HashMap<_, _> = h.ctx.viewport(|v| {
+            let w = &v.prev_pass.widgets;
+            w.layer_ids()
+                .flat_map(|l| w.get_layer(l))
+                .map(|r| (r.id.accesskit_id(), *r))
+                .collect()
+        });
+        // A vertical scroll bar is a tall, narrow strip that takes drags. egui's bars float over
+        // the content, so a control under one is inside the clip area and still partly covered.
+        let bars: Vec<egui::WidgetRect> = widgets
+            .values()
+            .filter(|w| {
+                let r = w.interact_rect;
+                w.sense.senses_drag() && r.width() <= 14.0 && r.height() >= 40.0
+            })
+            .copied()
+            .collect();
+        let mut faults = Vec::new();
+        for role in CONTROLS {
             for node in h.query_all_by_role(role) {
                 let r = node.rect();
-                assert!(
-                    r.min.x >= -1.0 && r.max.x <= size.x + 1.0,
-                    "{name}: a {role:?} sticks out of the {size:?} window sideways: {r:?}"
-                );
+                let name = node.accesskit_node().label().unwrap_or_default();
+                let mut fault =
+                    |what: &str| faults.push(format!("{role:?} {name:?} {what}: {r:?}"));
+                if r.min.x < -1.0 || r.max.x > size.x + 1.0 {
+                    fault("sticks out of the window sideways");
+                }
+                let Some(w) = widgets.get(&node.accesskit_node().locate().0) else {
+                    fault("has no widget rectangle to check");
+                    continue;
+                };
+                let seen = w.interact_rect;
+                if seen.min.x > w.rect.min.x + 1.0 || seen.max.x < w.rect.max.x - 1.0 {
+                    fault(&format!("is cut off sideways (visible {seen:?})"));
+                }
+                for bar in bars.iter().filter(|b| b.layer_id == w.layer_id) {
+                    let both = bar.interact_rect.intersect(seen);
+                    if both.width() > 1.0 && both.height() > 1.0 {
+                        fault(&format!("is under a scroll bar at {:?}", bar.interact_rect));
+                    }
+                }
+                if w.layer_id.order != egui::Order::Background
+                    && (r.min.y < -1.0
+                        || r.max.y > size.y + 1.0
+                        || seen.height() < w.rect.height() - 1.0)
+                {
+                    fault(&format!(
+                        "of a dialog is not wholly visible (visible {seen:?})"
+                    ));
+                }
             }
         }
+        faults
+    }
+
+    /// Draws `app` and checks the layout; optionally saves a PNG.
+    fn check(name: &str, app: App, size: egui::Vec2) {
+        check_styled(name, app, size, egui::Theme::Dark, 1.0);
+    }
+
+    fn check_styled(name: &str, app: App, size: egui::Vec2, theme: egui::Theme, scale: f32) {
+        let mut h = styled_harness(size, theme, scale, app);
+        h.run_steps(3);
+        let faults = layout_faults(&h, size);
+        assert!(
+            faults.is_empty(),
+            "{name} at {size:?}:\n{}",
+            faults.join("\n")
+        );
         snapshot(&mut h, name);
     }
 
@@ -4609,5 +4699,196 @@ mod render_tests {
             blocks > 0 && has_rule > 0,
             "blocks={blocks} has_rule={has_rule}"
         );
+    }
+
+    #[test]
+    fn the_layout_check_reports_a_dialog_that_does_not_fit_and_a_narrow_window() {
+        let faults_at = |size: egui::Vec2, a: App| {
+            let mut h = harness(size, a);
+            h.run_steps(3);
+            layout_faults(&h, size).join("\n")
+        };
+        let mut a = connected(Lang::En);
+        a.panic_open = true;
+        let low = faults_at(egui::vec2(820.0, 100.0), a);
+        assert!(low.contains("of a dialog is not wholly visible"), "{low}");
+        let narrow = faults_at(egui::vec2(420.0, 480.0), connected(Lang::En));
+        assert!(narrow.contains("sideways"), "{narrow}");
+    }
+
+    /// Every screen and dialog, by name. The folders hold the password files of the lock scenes.
+    fn scenes(lang: Lang) -> (Vec<(&'static str, App)>, Vec<lock::TestDir>) {
+        let mut out = vec![("rules", connected(lang))];
+        let tab = |tab| {
+            let mut a = connected(lang);
+            a.tab = tab;
+            a
+        };
+        out.push(("log", tab(Tab::Log)));
+        out.push(("stats", with_stats(lang)));
+
+        let mut a = connected(lang);
+        a.panic_open = true;
+        out.push(("panic_dialog", a));
+        let mut a = tracking(lang);
+        a.confirm_open = true;
+        out.push(("allow_list_dialog", a));
+        let mut a = connected(lang);
+        a.mode = Some(Mode::AllowList);
+        a.pending = Some((std::time::Instant::now(), 45));
+        out.push(("allow_list_pending", a));
+        let mut a = connected(lang);
+        a.mode = Some(Mode::AllowList);
+        a.pending = Some((std::time::Instant::now(), 40));
+        a.close_open = true;
+        out.push(("close_dialog", a));
+        let mut a = app(lang);
+        a.link = Link::Down("service is not running (start netgate-service run, elevated)".into());
+        out.push(("disconnected", a));
+        let mut a = grouped(lang);
+        a.pin_problems = with_pin_problems(lang).pin_problems;
+        a.warning = Some("a rule was not applied".into());
+        out.push(("groups_and_pins", a));
+        let mut a = grouped(lang);
+        a.schedule.on = true;
+        out.push(("schedule", a));
+        out.push(("programs", tracking(lang)));
+        out.push(("blocklists", blocklists(lang)));
+        let p = format!(r"C:\Tools\{}\app.exe", "long folder name ".repeat(12));
+        out.push(("blocked_dialog", dialog(lang, &p)));
+
+        let mut dirs = Vec::new();
+        let (mut a, dir) = locked(lang, &format!("scene-locked-{lang:?}-{}", unique()));
+        a.unlock_error = Some(LockError::Wrong);
+        out.push(("locked", a));
+        let (_, open_dir) = locked(lang, &format!("scene-open-{lang:?}-{}", unique()));
+        std::fs::remove_file(open_dir.file()).expect("remove");
+        let mut l = Lock::open_for_test(open_dir.file());
+        l.set("", "abcd", "abcd", true, Instant::now())
+            .expect("set");
+        let mut a = tab(Tab::Log);
+        a.lock = l;
+        a.lock_form = Some(lock::Form {
+            current: String::new(),
+            new: String::new(),
+            repeat: String::new(),
+            error: Some(LockError::Failed("Access is denied. (os error 5)".into())),
+        });
+        out.push(("lock_dialog", a));
+        dirs.extend([dir, open_dir]);
+        (out, dirs)
+    }
+
+    /// A number no other test of this run gets, for folder names.
+    fn unique() -> u32 {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Between the smallest and the default window, and a maximised full HD one.
+    const MID: egui::Vec2 = egui::vec2(960.0, 600.0);
+    const WIDE: egui::Vec2 = egui::vec2(1920.0, 1080.0);
+
+    fn check_scenes(sizes: &[(&str, egui::Vec2)], theme: egui::Theme, scale: f32) {
+        let mut faults = Vec::new();
+        for lang in [Lang::En, Lang::Vi] {
+            for &(n, size) in sizes {
+                let (all, _dirs) = scenes(lang);
+                for (scene, a) in all {
+                    let name = format!("scene_{scene}_{lang:?}_{n}_{theme:?}_{scale}");
+                    let mut h = styled_harness(size, theme, scale, a);
+                    h.run_steps(3);
+                    let found = layout_faults(&h, size);
+                    faults.extend(found.into_iter().map(|f| format!("{name}: {f}")));
+                    snapshot(&mut h, &name);
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{}", faults.join("\n"));
+    }
+
+    #[test]
+    fn every_scene_fits_at_every_width() {
+        let sizes = [("min", MIN), ("mid", MID), ("big", BIG), ("wide", WIDE)];
+        check_scenes(&sizes, egui::Theme::Dark, 1.0);
+    }
+
+    #[test]
+    fn every_scene_fits_in_the_light_theme() {
+        check_scenes(&[("min", MIN), ("big", BIG)], egui::Theme::Light, 1.0);
+    }
+
+    #[test]
+    fn every_scene_fits_when_scaled_up() {
+        check_scenes(&[("min", MIN), ("big", BIG)], egui::Theme::Dark, 1.5);
+    }
+
+    /// As much of everything as the window keeps: a full log, a full program list, hundreds of
+    /// rules in many groups, long paths and huge counts.
+    fn worst_case(lang: Lang) -> App {
+        let mut a = connected(lang);
+        let deep = |i: usize| long_path().replace("ngtest-long", &format!("ngtest-{i}"));
+        a.rules = (0..400u64)
+            .map(|i| {
+                let mut r = rule(100_000 + i, &deep(i as usize), RuleAction::Block, None);
+                r.group = Some(format!("{LONG_GROUP:.50}-{}", i % 40));
+                r
+            })
+            .collect();
+        for i in 0..model::MAX_ROWS as u64 {
+            a.log.push(LogRow {
+                seq: 1000 + i,
+                time: "23:59:59".into(),
+                kind: EventKind::Drop,
+                app: deep(i as usize),
+                proto: "ICMPv6".into(),
+                remote: "[2001:db8:85a3:1234:5678:8a2e:370:7334]:65535".into(),
+                cause: None,
+            });
+        }
+        a.noticed = Some(ServiceApps {
+            tracking: true,
+            apps: (0..model::MAX_SEEN_APPS)
+                .map(|i| program(&deep(1000 + i)))
+                .collect(),
+            ignored: (0..model::MAX_SEEN_APPS).map(|i| deep(2000 + i)).collect(),
+            evicted: u64::MAX,
+        });
+        a.stats = Some(ServiceStats {
+            since: 1,
+            apps: (0..500)
+                .map(|i| app_stat(Some(&deep(i)), u64::MAX / 2, u64::MAX / 2))
+                .collect(),
+            missed: u64::MAX,
+            evicted: u64::MAX,
+        });
+        a
+    }
+
+    #[test]
+    fn a_very_full_window_still_fits() {
+        for lang in [Lang::En, Lang::Vi] {
+            for (n, size) in [("min", MIN), ("big", BIG)] {
+                for tab in [Tab::Rules, Tab::Log, Tab::Stats] {
+                    let mut a = worst_case(lang);
+                    let name = format!(
+                        "full_{}_{lang:?}_{n}",
+                        match tab {
+                            Tab::Rules => "rules",
+                            Tab::Log => "log",
+                            Tab::Stats => "stats",
+                        }
+                    );
+                    a.tab = tab;
+                    check(&name, a, size);
+                }
+                let mut a = worst_case(lang);
+                a.panic_open = true;
+                check(&format!("full_panic_{lang:?}_{n}"), a, size);
+                let mut a = worst_case(lang);
+                a.confirm_open = true;
+                check(&format!("full_allow_list_{lang:?}_{n}"), a, size);
+            }
+        }
     }
 }

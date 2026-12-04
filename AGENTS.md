@@ -35,6 +35,10 @@ See `docs/BRIEF.md` (goal, milestones), `docs/DESIGN.md`, `docs/DECISIONS.md` (l
   a backslash-x starts an escape, `$name` is eaten by bash). Write edit scripts to a file with the Write tool (or use the
   Edit tool) instead of an inline heredoc, use raw strings for Windows paths in Rust tests (`r"C:\x.exe"`), and check
   generated text for control characters.
+- A UI change is not done until its screens were rendered and someone opened the pictures
+  (`NETGATE_UI_SNAPSHOTS=<dir> cargo test -p netgate-ui render_tests -- --test-threads=1`). A new screen,
+  dialog or state goes into `scenes` in `render_tests`. A UI review report names the scenes, sizes and modes
+  it did not check.
 
 ## Git
 Branch + PR per group, no stacked PRs.
