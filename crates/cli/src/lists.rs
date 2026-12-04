@@ -29,9 +29,7 @@ pub struct Update {
 
 /// A list name as the user types it: the group name without its prefix.
 fn list_name(v: &str) -> Result<String, String> {
-    if v.get(..GROUP_PREFIX.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(GROUP_PREFIX))
-    {
+    if is_blocklist_group(v) {
         return Err(format!(
             "give the name of the list without {GROUP_PREFIX} in front"
         ));

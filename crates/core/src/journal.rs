@@ -88,7 +88,8 @@ struct Lost {
     lines: u64,
 }
 
-/// A short name for a request that changes something; `None` for one that only reads.
+/// A short name for a request that goes into the log; `None` for reads and for changes to the
+/// statistics and the program list.
 pub(crate) fn describe(req: &Request) -> Option<String> {
     let rule = |r: &crate::rule::Rule| {
         let action = match r.action {

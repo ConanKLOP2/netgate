@@ -1,25 +1,5 @@
 //! `netgate` command line client. Talks to the elevated service over the local named pipe.
-//!
-//! netgate status | list | panic | events [after-seq]
-//! netgate stats [clear]        (connections counted per program; no bytes are measured)
-//! netgate log on | off | status (log file; off by default, records the other end of connections)
-//! netgate add (--exe <path> | --service <name> | --package <family>) [--allow] [--out|--in|--both] [--minutes N]
-//!             [--proto tcp|udp|icmp] [--port N|A-B] [--addr A]... [--local-port N|A-B] [--local-addr A]...
-//!             [--group NAME] [--days mon-fri,sun] [--hours 08:00-17:00] [--utc-offset +07:00]
-//! netgate group list | on <name> | off <name>   (switch the rules of a group on or off)
-//! netgate group remove <name> --yes             (deletes every rule of the group)
-//! netgate remove <id>
-//! netgate pin <id> [sha256]    (trust what the rule's file contains now)
-//! netgate mode block_list | allow_list --yes   (allow_list can cut the network off, see README)
-//! netgate confirm                              (keep allow-list mode within 60 s)
-//! netgate export [file] [--force]    (rules as JSON, to stdout when no file)
-//! netgate import <file>              (all or nothing, duplicates skipped)
-//! netgate apps [--ignored]           (programs without a rule that were noticed; not a complete list)
-//! netgate apps on | off | clear      (noticing is off by default and never creates a rule)
-//! netgate apps ignore <path> | unignore <path>
-//! netgate blocklist update <name> <https-url | file> [--sha256 HEX] [--yes]
-//!                                              (shows the change; --yes with --sha256 applies it)
-//! netgate blocklist list | on <name> | off <name> | remove <name> --yes
+//! The commands and their options are listed in `USAGE`.
 
 mod fetch;
 mod lists;
@@ -554,9 +534,7 @@ fn log_status_text(on: bool) -> String {
 }
 
 fn parse(args: &[String]) -> Result<Request, String> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = now_secs();
     // Words after a complete command are an error, not silently ignored (`netgate remove 3 4`).
     let most = match args.first().map(String::as_str) {
         Some("status" | "list" | "panic" | "confirm") => 1,
@@ -1041,14 +1019,8 @@ fn main() {
                 apps_text(tracking, &apps, &ignored, evicted, mode, show_ignored)
             );
         }
-        Ok(Response::Error { message }) => {
-            eprintln!("error: {message}");
-            std::process::exit(1);
-        }
-        Err(m) => {
-            eprintln!("error: {m}");
-            std::process::exit(1);
-        }
+        Ok(Response::Error { message }) => die(message),
+        Err(m) => die(m),
     }
 }
 

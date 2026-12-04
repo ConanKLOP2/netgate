@@ -1,3 +1,4 @@
+use crate::secure_dir::OwnedSd;
 use netgate_core::proto::{
     read_line_max, Controller, Enforcer, Request, Response, MAX_REPLY, MAX_REQUEST, PIPE_NAME,
 };
@@ -15,11 +16,8 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL};
-use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::Foundation::{ERROR_PIPE_CONNECTED, HANDLE};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
@@ -114,6 +112,22 @@ impl WfpEnforcer {
         }
         (failed, err)
     }
+
+    /// Delete the fixed permits and the allow-rule filters, best effort: whatever fails to delete
+    /// stays recorded for a retry. Never call this while block-all filters are installed.
+    fn remove_permits(&mut self) {
+        let set = std::mem::take(&mut self.set_ids);
+        let (failed, _) = self.remove_ids(set);
+        self.set_ids = failed;
+        for rule in std::mem::take(&mut self.allow_rule_ids) {
+            let ids = self.ids.remove(&rule).unwrap_or_default();
+            let (failed, _) = self.remove_ids(ids);
+            if !failed.is_empty() {
+                self.ids.insert(rule, failed);
+                self.allow_rule_ids.push(rule);
+            }
+        }
+    }
 }
 
 impl Enforcer for WfpEnforcer {
@@ -154,17 +168,7 @@ impl Enforcer for WfpEnforcer {
             return Err("allow-list filters are already installed".into());
         }
         // Leftovers of an earlier leave (permits that failed to delete) are retried first.
-        let stale = std::mem::take(&mut self.set_ids);
-        let (stale_failed, _) = self.remove_ids(stale);
-        self.set_ids = stale_failed;
-        for rule in std::mem::take(&mut self.allow_rule_ids) {
-            let ids = self.ids.remove(&rule).unwrap_or_default();
-            let (failed, _) = self.remove_ids(ids);
-            if !failed.is_empty() {
-                self.ids.insert(rule, failed);
-                self.allow_rule_ids.push(rule);
-            }
-        }
+        self.remove_permits();
         // Never install block-all underneath a permit that should be gone: a leftover permit
         // (weight above block-all) would keep deciding traffic, e.g. for an expired allow rule.
         // Refuse; the ids stay recorded and the next attempt retries the delete.
@@ -210,17 +214,7 @@ impl Enforcer for WfpEnforcer {
             self.block_all_ids = failed;
             return Err(err.unwrap_or_else(|| "could not remove block-all".into()));
         }
-        let set = std::mem::take(&mut self.set_ids);
-        let (failed, _) = self.remove_ids(set);
-        self.set_ids = failed;
-        for rule in std::mem::take(&mut self.allow_rule_ids) {
-            let ids = self.ids.remove(&rule).unwrap_or_default();
-            let (failed, _) = self.remove_ids(ids);
-            if !failed.is_empty() {
-                self.ids.insert(rule, failed);
-                self.allow_rule_ids.push(rule);
-            }
-        }
+        self.remove_permits();
         Ok(())
     }
 
@@ -296,21 +290,21 @@ pub fn data_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Moves a file we will not use aside as `<name>.json.bad.<time>`; returns the end of the warning,
+/// which says where it went.
+fn move_aside(path: &std::path::Path) -> String {
+    let bad = path.with_extension(format!("json.bad.{}", wall_clock()));
+    if std::fs::rename(path, &bad).is_ok() {
+        format!(", the old file was kept as {}", bad.display())
+    } else {
+        " (the old file could not be moved aside)".to_string()
+    }
+}
+
 /// Moves a config file we will not use aside under a name that never overwrites an older one.
 fn quarantine(path: &std::path::Path, why: &str) {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let bad = path.with_extension(format!("json.bad.{stamp}"));
-    let kept = std::fs::rename(path, &bad).is_ok();
-    say!(
-        "WARNING: config not used ({why}); starting with the default config{}",
-        if kept {
-            format!(", the old file was kept as {}", bad.display())
-        } else {
-            " (the old file could not be moved aside)".to_string()
-        }
-    );
+    let outcome = move_aside(path);
+    say!("WARNING: config not used ({why}); starting with the default config{outcome}");
 }
 
 /// Loads the config, never keeping the service down: running unprotected is worse than losing the
@@ -364,10 +358,7 @@ fn load_config(path: &std::path::Path) -> Config {
             }
         }
     }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let copy = path.with_extension(format!("json.unreadable.{stamp}"));
+    let copy = path.with_extension(format!("json.unreadable.{}", wall_clock()));
     let _ = std::fs::copy(path, &copy);
     say!(
         "WARNING: config could not be read ({}); starting with the default config, the file was left in place (copy: {})",
@@ -391,19 +382,10 @@ fn load_apps(path: &std::path::Path) -> AppBook {
         Err(e) => Err(format!("could not check who owns it: {e}")),
     };
     loaded.unwrap_or_else(|why| {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let bad = path.with_extension(format!("json.bad.{stamp}"));
-        let kept = std::fs::rename(path, &bad).is_ok();
+        let outcome = move_aside(path);
         say!(
-            "WARNING: {} not used ({why}); tracking of programs without a rule is off and its list empty{}",
-            path.display(),
-            if kept {
-                format!(", the old file was kept as {}", bad.display())
-            } else {
-                " (the old file could not be moved aside)".to_string()
-            }
+            "WARNING: {} not used ({why}); tracking of programs without a rule is off and its list empty{outcome}",
+            path.display()
         );
         AppBook::default()
     })
@@ -682,21 +664,10 @@ fn serve(
     wake: &Sender<()>,
     listening: impl FnOnce(),
 ) -> Result<(), String> {
-    let sddl: Vec<u16> = PIPE_SDDL.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: `sddl` is NUL terminated and outlives the call; `sd` is a valid out pointer.
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            PCWSTR(sddl.as_ptr()),
-            SDDL_REVISION_1,
-            &mut sd,
-            None,
-        )
-    }
-    .map_err(|e| format!("security descriptor: {e}"))?;
+    let sd = OwnedSd::from_sddl(PIPE_SDDL)?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.0,
+        lpSecurityDescriptor: sd.get().0,
         bInheritHandle: false.into(),
     };
     let name: Vec<u16> = PIPE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
@@ -714,8 +685,8 @@ fn serve(
             Some(&sa),
         )
     };
-    // SAFETY: `sd.0` was allocated by the API above and is freed once; the pipe keeps its own copy.
-    let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
+    // Freed now, not when serving ends: the pipe keeps its own copy.
+    drop(sd);
     if pipe.is_invalid() {
         return Err(format!(
             "cannot create the pipe (already running?): {}",

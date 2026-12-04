@@ -29,31 +29,36 @@ impl Settings {
             .unwrap_or_default()
     }
 
-    /// Writes to a temp file next to the target, flushes, then renames over it.
+    /// Saves atomically (see [`write_atomic`]), creating the folder if needed.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        // A name of its own per save: two windows saving at once must not share (and truncate)
-        // one temp file, nor delete each other's on failure. The last rename wins.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let tmp = path.with_extension(format!("json.{}.{nanos}.tmp", std::process::id()));
-        let write = || -> std::io::Result<()> {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            f.write_all(json.as_bytes())?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, path)
-        };
-        write().inspect_err(|_| {
+        write_atomic(path, json.as_bytes())
+    }
+}
+
+/// Writes to a temp file next to the target, flushes, then renames over it. The folder must exist:
+/// it is never created here, because the password lock must not create the service's data folder.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // A name of its own per write: two windows saving at once must not share (and truncate)
+    // one temp file, nor delete each other's on failure. The last rename wins.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let tmp = path.with_extension(format!("json.{}.{nanos}.tmp", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    written
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
         })
-    }
 }
 
 /// `%APPDATA%\netgate\ui.json`, if `%APPDATA%` is set.
