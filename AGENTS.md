@@ -39,6 +39,18 @@ See `docs/BRIEF.md` (goal, milestones), `docs/DESIGN.md`, `docs/DECISIONS.md` (l
   (`NETGATE_UI_SNAPSHOTS=<dir> cargo test -p netgate-ui render_tests -- --test-threads=1`). A new screen,
   dialog or state goes into `scenes` in `render_tests`. A UI review report names the scenes, sizes and modes
   it did not check.
+- UI layout tests (`render_tests`, D54):
+  - Every display mode has a scene in `scenes` (screen, tab, dialog, lock state, theme, scale).
+    Today: themes dark and light, scales 1 and 1.5; light and 1.5 only at 820x480 and 1100x700,
+    not combined. Tray icon, notifications and the real window are not covered.
+  - Check several widths. Today: 820x480, 960x600, 1100x700, 1920x1080 (dark, scale 1).
+  - Check geometry, not presence: a control found in the tree is not proof it can be seen.
+    `layout_faults` checks buttons, text fields, check boxes, radio buttons and combo boxes against
+    the window, their clip area and the scroll bars, and dialog controls vertically too.
+    Labels and column texts that are truncated pass; look at the pictures for those.
+  - Test with bad data (long paths, look-alike characters, full lists, huge numbers) in every UI
+    language. Today: the scenes run in English and Vietnamese; the very full window
+    (`worst_case`) only at 820x480 and 1100x700, dark, scale 1.
 
 ## Git
 Branch + PR per group, no stacked PRs.
