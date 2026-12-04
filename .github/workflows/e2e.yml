@@ -8,11 +8,38 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  # A newer push to a pull request makes the older run pointless; runs on master are all kept.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
 jobs:
+  changes:
+    # Documentation-only changes skip the jobs below (they show as skipped, not as failed).
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.diff.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=''
+          # A pull request run checks out the merge commit: its first parent is the base branch.
+          if [ "$EVENT" = pull_request ]; then base=HEAD^1
+          elif [ "$EVENT" = push ] && git fetch --quiet --depth=1 origin "$BEFORE"; then base="$BEFORE"
+          fi
+          bash .github/needs-build.sh "$base" | tee -a "$GITHUB_OUTPUT"
   e2e:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
     runs-on: windows-latest
     timeout-minutes: 25
     defaults:
@@ -22,6 +49,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (the exact version comes from rust-toolchain.toml)
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Build the service and the command line client
         run: cargo build --release --locked -p netgate -p netgate-service
       - name: Build the test helper

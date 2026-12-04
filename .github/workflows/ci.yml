@@ -6,11 +6,40 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  # A newer push to a pull request makes the older run pointless; runs on master are all kept.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # No debugger is attached in CI; without debug info the build and its cache are much smaller.
+  CARGO_PROFILE_DEV_DEBUG: 0
 jobs:
+  changes:
+    # Documentation-only changes skip the jobs below (they show as skipped, not as failed).
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.diff.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=''
+          # A pull request run checks out the merge commit: its first parent is the base branch.
+          if [ "$EVENT" = pull_request ]; then base=HEAD^1
+          elif [ "$EVENT" = push ] && git fetch --quiet --depth=1 origin "$BEFORE"; then base="$BEFORE"
+          fi
+          bash .github/needs-build.sh "$base" | tee -a "$GITHUB_OUTPUT"
   check:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
     runs-on: windows-latest
     timeout-minutes: 20
     defaults:
@@ -22,6 +51,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
@@ -34,6 +65,8 @@ jobs:
       - name: Third-party licence list builds
         run: python scripts/third_party_licenses.py > /dev/null
   msi:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
     # Builds the installer, then installs, runs, upgrades and removes it on this throwaway runner.
     runs-on: windows-latest
     timeout-minutes: 30
@@ -44,6 +77,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (the exact version comes from rust-toolchain.toml)
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo build --release --workspace --locked
       - name: Test install.ps1 and uninstall.ps1 (private folders, Windows PowerShell)
         shell: powershell
@@ -76,10 +111,19 @@ jobs:
         run: ./scripts/msi-test.ps1 -Msi netgate-1.msi -UpgradeMsi netgate-2.msi
   audit:
     # Known vulnerabilities in the dependencies of Cargo.lock (unmaintained-crate warnings do not fail).
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Only the installed program is worth keeping: compiling it takes about three minutes.
+          shared-key: cargo-audit-0.23.0
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       # Run directly: the last release of rustsec/audit-check still targets the retired Node.js 20.
+      # With the program restored from the cache this only reports that it is installed.
       - run: cargo install cargo-audit --version 0.23.0 --locked
       - run: cargo audit
