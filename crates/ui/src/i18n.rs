@@ -1,8 +1,9 @@
 //! Translations and language choice. No egui types. English is the fallback for everything unknown.
 //!
 //! Adding a language: add a `Lang` variant (plus its entries in `Lang::ALL`, `native_name`,
-//! `lang_from_langid`) and one column to the `strings!` table below; the "every key has text in every
-//! language" test then guards the table.
+//! `lang_from_langid`), the matching `LangSetting` variant (plus `LangSetting::ALL`, `resolve` and its
+//! label in `language_menu` in `main.rs`) and one column to the `strings!` table below; the "every key
+//! has text in every language" test then guards the table.
 
 use serde::{Deserialize, Serialize};
 

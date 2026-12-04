@@ -318,6 +318,14 @@ mod tests {
     use super::*;
     use std::net::IpAddr;
 
+    #[test]
+    fn a_rule_error_says_what_is_wrong() {
+        assert_eq!(
+            RuleError::PortRange.to_string(),
+            "port range is empty or starts at 0"
+        );
+    }
+
     fn rule(app: AppId) -> Rule {
         Rule {
             id: 1,

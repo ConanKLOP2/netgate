@@ -1,9 +1,9 @@
 # Allow-list mode (block by default): design, implemented (see D10)
 
-Status: **implemented; entering, keeping, leaving and the automatic revert were run on a real machine by `scripts/e2e.ps1 -IncludeAllowList` (loopback-only checks); DHCP, DNS and IPv6 permits in real use are still unverified** (decision D10 in DECISIONS.md, `MANUAL_TEST_ALLOWLIST.md`).
+Status: **implemented** (D10 in DECISIONS.md). `scripts/e2e.ps1 -IncludeAllowList` ran on a real machine (D26) and runs on the CI runner, where it also checks a denial towards another host, an allow rule reaching the internet, the DNS and DHCPv4-request permits over IPv4 and ICMPv6 (D46, D48). **Unverified:** inbound DHCP, DNS and DHCPv6 over IPv6, a Windows client edition (`MANUAL_TEST_ALLOWLIST.md`).
 The user approved the proposals below (DNS port 53 for every app in v1, 60 second window, never on at boot by default).
 This is the one feature that can cut the machine off the network, so the safety
-mechanisms below are part of the feature, not extras. Nothing here has been run on a real machine.
+mechanisms below are part of the feature, not extras.
 
 ## What it does
 Block-list mode (today): everything is allowed except apps with a block rule.
@@ -20,7 +20,7 @@ the app retries and works. WFP never lets us hold a connection while asking, so 
    - DNS: UDP and TCP remote port 53, outbound, any app (a `Dnscache`-service-SID-only permit is stricter but unverified;
      decision to take at implementation time, see open questions);
    - ICMPv6 (neighbour discovery and router advertisements; without it IPv6 breaks even for allowed apps);
-3. **User allow rules** (exe, optional scope as in D9) above the block-all. Block rules stay and sit above allow rules for the
+3. **User allow rules** (exe, service or package, with the scopes of D9 and D37) above the block-all. Block rules stay and sit above allow rules for the
    same app, so an explicit block wins.
 
 Weights are explicit, never "empty": block-all 1, user allow 2, user block 3, fixed permits 4 (documented in code next to the
@@ -48,7 +48,7 @@ Firewall block can still override our permits (already a documented limitation).
   (enable -> confirm, enable -> timeout, enable -> panic, enable twice, confirm without pending, stop while pending).
 - `Enforcer` gains `enter_allow_list()` and `leave_allow_list()`; the WFP implementation adds/removes the block-all and
   fixed-permit filters in one transaction and keeps their ids.
-- `unsupported()` accepts allow rules (still exe only), but an allow rule in block-list mode is stored and has no effect
+- `unsupported()` accepts allow rules, but an allow rule in block-list mode is stored and has no effect
   (documented in `list` output).
 - CLI `netgate mode allow_list --yes`, `netgate confirm`; the UI shows a Keep button with a countdown (D12).
 

@@ -6,11 +6,20 @@ param([string]$Repo = '')
 if (-not $Repo) { $Repo = (Resolve-Path (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) '..')).Path }
 $ErrorActionPreference = 'Continue'
 $root = Join-Path $env:TEMP 'netgate-insttest'
-$out = Join-Path $root 'report.txt'
 Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $root | Out-Null
+# Hosted runners give TEMP in 8.3 form (RUNNER~1) while install.ps1 expands InstallDir: use the long
+# name, or processes started here would not be recognised as running from the install folder.
+if ($root -match '~') {
+    $sig = '[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern uint GetLongPathNameW(string s, System.Text.StringBuilder b, uint n);'
+    $type = Add-Type -MemberDefinition $sig -Name 'LongPath' -Namespace 'NetgateInstallTest' -PassThru
+    $buf = New-Object System.Text.StringBuilder 1024
+    $n = $type::GetLongPathNameW($root, $buf, 1024)
+    if ($n -gt 0 -and $n -lt 1024) { $root = $buf.ToString() }
+}
+$out = Join-Path $root 'report.txt'
 $pass = 0; $fail = 0
-function Rep([string]$m) { Add-Content -LiteralPath $out -Value $m -Encoding ascii }
+function Rep([string]$m) { Add-Content -LiteralPath $out -Value $m -Encoding ascii; Write-Host $m }
 function Check([string]$n, [bool]$ok, [string]$d = '') { if ($ok) { $script:pass++; Rep "PASS  $n" } else { $script:fail++; Rep "FAIL  $n  [$d]" } }
 function Try-Run([scriptblock]$b) { try { & $b; return $null } catch { return $_.Exception.Message } }
 $install = Join-Path $Repo 'scripts\install.ps1'
@@ -60,6 +69,15 @@ try {
     Start-Sleep 1
     Check 'upgrade stopped the running service and replaced the binaries' ($svc.HasExited -and (Test-Path "$inst\netgate-service.exe") -and $o -match 'Installed to') $o
 
+    # 4b. the install folder under another name as SourceDir must never cost the installed binaries
+    $e = Try-Run { & $install -SourceDir "Microsoft.PowerShell.Core\FileSystem::$inst" -InstallDir $inst }
+    Check 'install refuses its own folder given with a provider prefix' ($e -match 'must be different folders') $e
+    $alias = Join-Path $root 'alias'
+    cmd /c mklink /J "$alias" "$inst" | Out-Null
+    $e = Try-Run { & $install -SourceDir $alias -InstallDir $inst *>&1 | Out-Null }
+    Check 'install from a junction to its own folder keeps the binaries' (($null -eq $e) -and (Test-Path "$inst\netgate.exe") -and (Test-Path "$inst\netgate-service.exe")) $e
+    cmd /c rmdir "$alias" | Out-Null
+
     # 5. a link as data folder is refused
     [void](Try-Run { Remove-Item -LiteralPath $data -Recurse -Force })
     $target = Join-Path $root 'elsewhere'; New-Item -ItemType Directory -Force -Path $target | Out-Null
@@ -67,6 +85,8 @@ try {
     $e = Try-Run { & $install -SourceDir $src -InstallDir $inst }
     Check 'install refuses a junction as config folder' ($e -match 'is a link') $e
     cmd /c rmdir "$data" | Out-Null
+    New-Item -ItemType Directory -Force -Path $data | Out-Null
+    Set-Content -LiteralPath (Join-Path $data 'config.json') -Value '{}' -Encoding ascii
 
     # 6. uninstall
     $e = Try-Run { New-Item -ItemType Directory -Force -Path (Join-Path $root 'apps2\netgate') | Out-Null; & $uninstall -InstallDir (Join-Path $root 'apps2\netgate') }
@@ -75,6 +95,7 @@ try {
     Check 'uninstall -WhatIf deletes nothing and says so' ((Test-Path "$inst\netgate.exe") -and $o -match 'nothing was changed') $o
     $o = (& $uninstall -InstallDir $inst *>&1 | Out-String)
     Check 'uninstall removes the install folder and shortcut' ((-not (Test-Path $inst)) -and (-not (Test-Path "$pd\Microsoft\Windows\Start Menu\Programs\netgate.lnk"))) $o
+    Check 'uninstall keeps the config without -RemoveConfig' (Test-Path -LiteralPath (Join-Path $data 'config.json')) $o
     $e = Try-Run { & $uninstall -InstallDir $inst -RemoveConfig *>&1 | Out-Null }
     Check 'uninstall twice is harmless' ($null -eq $e) $e
     Check 'uninstall -RemoveConfig removes the config folder' (-not (Test-Path $data)) ''

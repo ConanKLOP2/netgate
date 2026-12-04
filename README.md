@@ -6,7 +6,7 @@ bằng Windows Filtering Platform (WFP).
 > **Trạng thái: thử nghiệm (alpha).** Chặn theo exe, luật tạm thời, xuất/nhập, panic, allow-list và giao diện đã được
 > chạy thử trên máy thật (D11, D21). Mỗi pull request chạy `scripts/e2e.ps1` với filter WFP thật trên máy ảo Windows
 > Server của GitHub: TCP và UDP trên loopback IPv4/IPv6, dải cổng, luật chiều vào, nhóm luật, ghim nội dung, một kết nối
-> ra internet, từ chối trong allow-list (D46). **Chưa kiểm chứng:** xem mục **Kiểm thử**. Công cụ cần quyền quản trị và có
+> ra internet, từ chối trong allow-list (D46), quyền cố định DNS và DHCPv4 qua IPv4 cùng ICMPv6 (D48). **Chưa kiểm chứng:** xem mục **Kiểm thử**. Công cụ cần quyền quản trị và có
 > thể ảnh hưởng đến kết nối mạng; đọc [docs/MANUAL_TEST_M3.md](docs/MANUAL_TEST_M3.md) và
 > [docs/MANUAL_TEST_ALLOWLIST.md](docs/MANUAL_TEST_ALLOWLIST.md) trước khi thử.
 
@@ -20,7 +20,7 @@ bằng Windows Filtering Platform (WFP).
 
 ## Chưa làm / giới hạn thật
 
-- Chế độ **allow-list** (chặn mặc định): chưa kiểm chứng riêng các quyền cố định cho DHCP, DNS, ICMPv6 (xem mục bên dưới).
+- Chế độ **allow-list** (chặn mặc định): trên máy ảo CI đã kiểm quyền cố định DNS và yêu cầu DHCPv4 qua IPv4, ICMPv6 echo (D48); chưa kiểm DHCP chiều vào, DNS và DHCPv6 qua IPv6 (xem mục bên dưới).
 - Hộp hỏi "ứng dụng mới muốn ra mạng" chưa chặn trước được kết nối (WFP chỉ báo sự kiện sau khi đã quyết định).
 - Luật theo **service** (`--service`) và **gói UWP** (`--package`) đã được lập trình và kiểm tra phần tạo điều kiện lọc (SID dịch vụ khớp `sc.exe showsid`), nhưng **chưa chạy thử với WFP thật** (cần máy thật có quyền admin).
 - Luật theo **đường dẫn exe có thể bị vượt qua** bằng cách đổi tên, chuyển chỗ hoặc thay file exe. Ghim nội dung file (mục **Ghim nội dung file**) chặn được việc *thay* file đối với luật cho phép; không giữ được luật chặn khi chương trình bị đổi tên.
@@ -211,7 +211,7 @@ Tùy chọn, **mặc định tắt**. Đặt, đổi hoặc gỡ mật khẩu (4
 ```powershell
 cargo test --workspace                          # logic, giao thức và test giao diện không cần cửa sổ
 .\scripts\e2e.ps1                               # E2E trên máy thật (PowerShell quản trị, sau cargo build --release)
-.\scripts\e2e.ps1 -IncludeAllowList             # thêm phần allow-list: có thể cắt mạng vài giây
+.\scripts\e2e.ps1 -IncludeAllowList             # thêm phần allow-list: có thể cắt mạng tới khoảng một phút
 $env:NETGATE_UI_SNAPSHOTS = "$PWD\snaps"; cargo test -p netgate-ui render_tests -- --test-threads=1   # ảnh PNG các màn hình
 ```
 
@@ -219,10 +219,10 @@ $env:NETGATE_UI_SNAPSHOTS = "$PWD\snaps"; cargo test -p netgate-ui render_tests 
 `cargo build --release -p netgate --example netprobe`), dùng thư mục cấu hình riêng và phiên WFP dynamic. Máy chủ thử nằm
 trên loopback; thêm `-Internet` mới gọi ra `https://github.com`. Báo cáo ở `target\e2e\report.txt`. Sự kiện kết nối
 (`netgate events`) được WFP giao theo lô nên có thể đến trễ (D26). Test giao diện (`render_tests`) vẽ mọi màn hình với dữ
-liệu giả (D22).
+liệu giả (D22). Nếu đóng cửa sổ `e2e.ps1` giữa chừng, hãy tự kết thúc `netgate-service.exe` còn sót lại.
 
 **Chưa kiểm chứng với WFP thật:** việc thu hồi luật cho phép khi file ghim đổi;
-quyền cố định DHCP, DNS, ICMPv6; IPv6 và chiều vào với máy khác; ICMP, CIDR, dải địa chỉ, `--local-addr`; luật service và
+DHCP chiều vào, DNS và DHCPv6 qua IPv6; IPv6 và chiều vào với máy khác; ICMP, CIDR, dải địa chỉ, `--local-addr`; luật service và
 package; blocklist; lịch; kết nối đang mở có bị cắt hay không. Trên giao diện thật quyền admin: thông báo bị chặn, icon
 khay, khóa mật khẩu, đồng hồ đếm ngược allow-list. Bộ cài: chứng chỉ ký thật, hộp UAC của shortcut, khởi động lại máy.
 

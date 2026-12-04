@@ -499,3 +499,10 @@ Reverse: revert the PR.
 - `client::call` is now `call_on(PIPE_NAME, request, server_is_trusted)`, so that tests can talk to a private pipe and inject the verdict; no behaviour change. The real check is tested against a pipe of the test process: refused from an ordinary shell, accepted on the elevated CI runner, so CI never sees it refuse a real server.
 - The e2e checks the fixed DNS, DHCP-request and ICMPv6 permits while the confirmation is pending. A blocked UDP datagram looks like an unanswered one to `netprobe`, so the proof is in `netgate events`: the same copy towards a port without a permit is dropped `(no rule)`, nothing to the permitted port is. DNS and DHCPv4 pass this way, ICMPv6 by `ping ff02::1` while ICMPv4 cannot be sent; DNS and DHCPv6 over IPv6 are reported as NOT TESTABLE because the runner has no IPv6 route. Inbound DHCP stays unverified.
 Reverse: revert the PR.
+
+## D49 - Review of rounds D47 and D48; install scripts run in CI
+
+- `install.ps1` copies each binary to a new file and then replaces the old one, so a `SourceDir` that is the install folder under another name (junction, UNC, `subst`) cannot delete it. `SourceDir` is also normalised, and the ACL call works under PowerShell 7.
+- `scripts/install-test.ps1` (elevated, private folders, no autostart) now runs in the `msi` job under both PowerShell editions. Its `-RemoveConfig` check could not fail before.
+- Documents that still called verified things unverified were corrected; two tests cover the error messages of paths and rules.
+Reverse: revert the PR.

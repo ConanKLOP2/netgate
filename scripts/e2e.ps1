@@ -563,7 +563,7 @@ try {
     $m = Invoke-Ng @('mode', 'allow_list')
     Check 'allow_list without --yes is refused locally (exit 2)' ($m.Code -eq 2) $m.Out
 
-    # --- allow-list (opt-in: can cut the network for a few seconds) ---
+    # --- allow-list (opt-in: can cut the network for up to about a minute) ---
     if ($IncludeAllowList) {
         # Loopback is a fixed permit in allow-list mode, so "no rule" can only be seen towards another
         # machine. 192.0.2.1 never answers: what tells a block apart is "denied at once" (exit 3).
@@ -578,7 +578,7 @@ try {
         foreach ($exe in $allowed) {
             $allowIds += Add-NgRule "allow for $(Split-Path -Leaf $exe)" @('--exe', $exe, '--out', '--allow')
         }
-        Info 'ALLOW-LIST PHASE: the network may drop for a few seconds'
+        Info 'ALLOW-LIST PHASE: the network may drop for up to about a minute'
         $a = Invoke-Ng @('mode', 'allow_list', '--yes')
         Check 'enter allow-list mode' ($a.Code -eq 0) $a.Out
         Start-Sleep -Milliseconds 800
