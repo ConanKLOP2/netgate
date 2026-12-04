@@ -544,3 +544,14 @@ Reverse: revert the PR.
 - Segoe UI is read once per process (`install_fonts` read the file for every test context).
 - Not covered: labels and column texts that are truncated pass (seen in the pictures at the smallest window: application paths cut to a few letters, large counts in the statistics cut off; both need a design choice), scale factors other than 1 and 1.5, the real window with system fonts, the tray icon and notifications.
 Reverse: revert the PR.
+
+## D55 - Faster CI
+
+Measured on the run of PR 62: `check` 204 s (71 s of it restoring a 1.6 GB cache), `msi` 212 s, `audit` 194 s (187 s compiling `cargo-audit`, a cost added by D51), `e2e` 578 s (335 s of it the end-to-end test). The Actions cache held 13 GB against GitHub's 10 GB limit, because every pull request saved its own copy.
+- A change of documentation only (`*.md`, `docs/`, issue templates; not `docs/INSTALL.md`, which the installer packs) skips `check`, `msi`, `audit` and `e2e`. `.github/needs-build.sh` decides; when it cannot tell, everything runs. Skipped jobs count as not failed.
+- Caches are saved from `master` only; pull requests restore them.
+- `cargo-audit` is kept in the cache instead of being compiled in every run.
+- CI builds without dev debug info.
+- A new push to a pull request cancels its older run.
+- Not changed: what the end-to-end test and the installer tests cover.
+Reverse: revert the PR.
