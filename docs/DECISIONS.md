@@ -535,3 +535,12 @@ Reverse: delete the script and its README line.
 - `docs/UI_UX_REVIEW.md` now carries a status table.
 - Checked by headless UI tests only, not on a real window.
 Reverse: revert the PR.
+
+## D54 - UI layout checks against the visible area
+
+- The layout check of `render_tests` compares every button, text field, check box, radio button and combo box with the clip area of its panel or scroll area and with the scroll bars, not only with the window width; controls of dialogs must also be wholly visible vertically.
+- `scenes` lists the screens and dialogs; they are checked in both languages at 820x480, 960x600, 1100x700 and 1920x1080, and at the smallest and default size also in the light theme and at scale 1.5. A very full window (2000 log rows, 500 programs, 400 rules, huge counts) has its own test.
+- Found and fixed: with ids of six digits the Remove button of the rules table reached under the scroll bar. The id column now grows with the longest id.
+- Segoe UI is read once per process (`install_fonts` read the file for every test context).
+- Not covered: labels and column texts that are truncated pass (seen in the pictures at the smallest window: application paths cut to a few letters, large counts in the statistics cut off; both need a design choice), scale factors other than 1 and 1.5, the real window with system fonts, the tray icon and notifications.
+Reverse: revert the PR.
