@@ -195,6 +195,8 @@ struct App {
     blocked_dialog: Option<Option<Blocked>>,
     filter: String,
     exe: String,
+    /// The program field takes the focus on the next frame (set after a successful add).
+    focus_exe: bool,
     direction: Direction,
     minutes: String,
     /// Action of the rule being added.
@@ -326,6 +328,7 @@ impl App {
             blocked_dialog: None,
             filter: String::new(),
             exe: String::new(),
+            focus_exe: false,
             direction: Direction::Outbound,
             minutes: String::new(),
             action: RuleAction::Block,
@@ -980,6 +983,7 @@ impl App {
                     }
                     if std::mem::take(&mut self.adding) && r.is_ok() {
                         self.exe.clear();
+                        self.focus_exe = true;
                         self.minutes.clear();
                         self.pin = false;
                         self.group.clear();
@@ -1111,6 +1115,9 @@ impl App {
                     .hint_text(tr(lang, Key::ExeHint)),
             )
             .labelled_by(exe_label.id);
+        if std::mem::take(&mut self.focus_exe) {
+            exe_resp.request_focus();
+        }
         ui.add_space(6.0);
         ui.label(egui::RichText::new(self.t(Key::DirectionLabel)).strong());
         ui.horizontal(|ui| {
@@ -1263,7 +1270,12 @@ impl App {
 
     fn mode_panel(&mut self, ui: &mut egui::Ui) {
         let Some(mode) = self.mode else {
-            ui.weak(self.t(Key::StatusConnecting));
+            let key = if matches!(self.link, Link::Down(_)) {
+                Key::NotConnectedEmpty
+            } else {
+                Key::StatusConnecting
+            };
+            ui.weak(self.t(key));
             return;
         };
         let idle = self.can_act();
@@ -1844,12 +1856,13 @@ impl App {
             });
             self.tray_checks(ui);
             ui.horizontal(|ui| {
-                ui.label(tr(lang, Key::FilterLabel));
+                let filter_label = ui.label(tr(lang, Key::FilterLabel));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
                         .desired_width(260.0)
                         .hint_text(tr(lang, Key::FilterHint)),
-                );
+                )
+                .labelled_by(filter_label.id);
                 let mut paused = self.log.paused;
                 if ui.checkbox(&mut paused, tr(lang, Key::Pause)).changed() {
                     self.log.set_paused(paused);
@@ -1858,7 +1871,12 @@ impl App {
             });
             ui.add_space(6.0);
             if self.log.len() == 0 {
-                ui.label(tr(lang, Key::LogEmpty));
+                let key = if self.link_up() {
+                    Key::LogEmpty
+                } else {
+                    Key::NotConnectedEmpty
+                };
+                ui.label(tr(lang, key));
                 return;
             }
             ui.weak(tr(lang, Key::LogRowHint));
@@ -1966,7 +1984,7 @@ impl App {
                                     resp.widget_info(|| {
                                         egui::WidgetInfo::labeled(
                                             egui::Role::Button,
-                                            true,
+                                            idle,
                                             format!("{} {}", tr(lang, Key::BlockShort), r.app),
                                         )
                                     });
@@ -2256,6 +2274,10 @@ impl App {
                 .weak(),
         );
         ui.add_space(6.0);
+        if !self.link_up() {
+            ui.label(tr(lang, Key::NotConnectedEmpty));
+            return;
+        }
         let apps = self.seen.without_rule(&self.rules);
         if apps.is_empty() {
             ui.label(tr(lang, Key::NewAppsEmpty));
@@ -2273,7 +2295,7 @@ impl App {
                 resp.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         egui::Role::Button,
-                        true,
+                        idle,
                         format!("{} {}", tr(lang, Key::BlockShort), a.path),
                     )
                 });
@@ -2804,6 +2826,58 @@ mod render_tests {
             });
         }
         a
+    }
+
+    #[test]
+    fn a_dropped_link_is_not_shown_as_empty_lists() {
+        for tab in [Tab::Rules, Tab::Log] {
+            let mut a = app(Lang::En);
+            a.link = Link::Down("service is not running".into());
+            a.tab = tab;
+            let mut h = harness(BIG, a);
+            h.run_steps(3);
+            for stale in ["No apps.", "No events yet.", "Connecting to the service..."] {
+                assert!(h.query_by_label(stale).is_none(), "{stale}");
+            }
+            assert!(h.query_all_by_label("Not connected.").count() >= 2);
+        }
+    }
+
+    #[test]
+    fn the_log_filter_has_a_name_and_busy_block_buttons_say_disabled() {
+        let mut a = connected(Lang::En);
+        a.tab = Tab::Log;
+        a.in_flight.set(1);
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        assert!(h
+            .query_all_by_role(egui::accesskit::Role::TextInput)
+            .any(|n| n
+                .accesskit_node()
+                .label()
+                .is_some_and(|l| l.contains("Filter"))));
+        let blocks: Vec<_> = h
+            .query_all_by_role(egui::accesskit::Role::Button)
+            .filter(|n| {
+                n.accesskit_node()
+                    .label()
+                    .is_some_and(|l| l.starts_with("Block C:"))
+            })
+            .collect();
+        assert!(!blocks.is_empty());
+        assert!(blocks.iter().all(|n| n.accesskit_node().is_disabled()));
+    }
+
+    #[test]
+    fn the_program_field_takes_the_focus_when_asked() {
+        let mut a = connected(Lang::En);
+        a.focus_exe = true;
+        let mut h = harness(BIG, a);
+        h.run_steps(3);
+        assert!(!h.state().focus_exe);
+        assert!(h
+            .query_all_by_role(egui::accesskit::Role::TextInput)
+            .any(|n| n.accesskit_node().is_focused()));
     }
 
     /// A harness around `app`; fonts and style are set before its very first frame.

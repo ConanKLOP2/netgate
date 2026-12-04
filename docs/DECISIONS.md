@@ -527,3 +527,11 @@ Reverse: revert the PR.
 - `scripts/check.ps1` runs what CI's `check` and `audit` jobs run (fmt, clippy, tests, script checks, licence list, `cargo audit` when installed); it builds and tests only, installs nothing itself and runs no e2e or install script. CI keeps its own steps, so a step added there must be added here too.
 - No skill or subagent was added: `AGENTS.md` already holds the rules and nothing else repeats enough to need one. Merged branches are better handled by GitHub's "delete head branches" setting (off; the owner's choice) than by a script.
 Reverse: delete the script and its README line.
+
+## D53 - Small UI review leftovers
+
+- While the service link is down, the mode panel, the new-apps list and an empty log say "Not connected" instead of "Connecting", "No apps" or "No events". Log rows already received stay visible.
+- The program field takes the focus again after a successful add; the log filter has an accessible name; disabled Block buttons are reported as disabled to accessibility.
+- `docs/UI_UX_REVIEW.md` now carries a status table.
+- Checked by headless UI tests only, not on a real window.
+Reverse: revert the PR.
