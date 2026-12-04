@@ -2,6 +2,46 @@
 
 Source: multi-agent read-only review (5 dimensions, each finding checked by a skeptical verifier). Based on reading the code, not on running the UI. Line numbers may be off by a few.
 
+## Status (2026-12-04)
+
+The findings below are the original review and are kept as written. This table was checked against the code after D50
+by reading it (nothing was clicked on a real window); numbers are the position of a finding inside its section.
+
+Fixed:
+- High: 1 (D53), 2, 3, 4, 5, 7, 11, 12.
+- Medium: 9, 10, 15, 16, 18.
+- Low: 7.
+
+Partly fixed (what is left):
+- High 6: the filtered log list is rebuilt every frame.
+- High 8: Escape does not clear the log filter.
+- High 9: the allow-list dialog takes no focus and is not modal.
+- High 10: validation errors, several service errors and the persistent warning are still raw English.
+- High 13: one worker thread without command priority; repeated PANIC clicks queue up.
+- Medium 2: no Browse, drag-and-drop or existence check; no form for service or package rules (owner decision).
+- Medium 3: protocol, port and address scope of a rule is not shown; no editing (owner decision).
+- Medium 4: validation errors are not next to their field; no dismiss.
+- Medium 5: a failed Keep shows only in the top bar.
+- Medium 6: Block in the log and the program lists is one click (owner decision).
+- Medium 7: no mark in the rules table for allow rules that have no effect.
+- Medium 8: no prominent notice for a failed PANIC beyond the error line and the warning.
+- Medium 11: the Direction and Action groups have no group name; the status dot is exposed as text.
+- Medium 12: "PANIC" is not translated (owner decision).
+- Medium 13: no live region, prefix for success messages or dismiss.
+- Medium 17: a validation error stays after the form is corrected.
+- Low 3: a reopened window does not say that allow-list mode reverted.
+- Low 5: the left panel has no collapsing beyond the groups section (owner decision).
+- Low 8: the countdown is stamped when the window reads the reply, not when it was asked.
+- Low 9: no marker for events that were lost.
+
+Open:
+- Medium 1: no first-run guidance in empty states.
+- Medium 14: Vietnamese terminology is inconsistent (owner decision: glossary).
+- Low 1: adding a rule shows no change on another tab; Direction and Minutes have no explanation (owner decision).
+- Low 2: the mode and the countdown are easy to miss (owner decision).
+- Low 4: the notice line shifts the layout.
+- Low 6: plurals, rounded minutes and number formats.
+
 ## High (13)
 
 ### [flows] Service not running: the whole UI stays fully interactive and the only explanation is a truncated line in the top bar

@@ -514,3 +514,11 @@ A second scan of the whole repository after D47-D49. No intended behaviour chang
 - Merged copied code: rule removal in the controller, permit removal, security descriptors and moving a bad file aside in the service, the two delete loops of `remove_all`, the atomic file write of the UI settings and the password file, and smaller repeats in the CLI and UI.
 - Corrected stale comments. One edge case differs: when the settings' temp file cannot be created, a file that already has that name is no longer deleted.
 Reverse: revert the PR.
+
+## D53 - Small UI review leftovers
+
+- While the service link is down, the mode panel, the new-apps list and an empty log say "Not connected" instead of "Connecting", "No apps" or "No events". Log rows already received stay visible.
+- The program field takes the focus again after a successful add; the log filter has an accessible name; disabled Block buttons are reported as disabled to accessibility.
+- `docs/UI_UX_REVIEW.md` now carries a status table.
+- Checked by headless UI tests only, not on a real window.
+Reverse: revert the PR.
