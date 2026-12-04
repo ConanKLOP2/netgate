@@ -76,7 +76,7 @@ struct WfpEnforcer {
     prepared: Option<(String, Result<String, String>)>,
 }
 
-fn app_args(rule: &Rule) -> Result<(Target, Dir), String> {
+fn app_args(rule: &Rule) -> (Target, Dir) {
     let target = match &rule.app {
         netgate_core::AppId::Exe(p) => Target::Exe(p.clone()),
         netgate_core::AppId::Service(n) => Target::Service(n.clone()),
@@ -89,7 +89,7 @@ fn app_args(rule: &Rule) -> Result<(Target, Dir), String> {
         Direction::Inbound => Dir::Inbound,
         Direction::Both => Dir::Both,
     };
-    Ok((target, dir))
+    (target, dir)
 }
 
 impl WfpEnforcer {
@@ -118,7 +118,7 @@ impl WfpEnforcer {
 
 impl Enforcer for WfpEnforcer {
     fn block(&mut self, rule: &Rule) -> Result<(), String> {
-        let (target, dir) = app_args(rule)?;
+        let (target, dir) = app_args(rule);
         let ids = self
             .engine
             .block(&target, dir, &rule.scope)
@@ -128,7 +128,7 @@ impl Enforcer for WfpEnforcer {
     }
 
     fn allow(&mut self, rule: &Rule) -> Result<(), String> {
-        let (target, dir) = app_args(rule)?;
+        let (target, dir) = app_args(rule);
         let ids = self
             .engine
             .allow(&target, dir, &rule.scope)
@@ -177,7 +177,7 @@ impl Enforcer for WfpEnforcer {
         let mut specs = Vec::new();
         let mut rules = Vec::new();
         for r in allow_rules {
-            let (target, dir) = app_args(r)?;
+            let (target, dir) = app_args(r);
             specs.push((target, dir, r.scope.clone()));
             rules.push(r.id);
         }
@@ -235,7 +235,7 @@ impl Enforcer for WfpEnforcer {
     }
 
     fn check(&mut self, rule: &Rule) -> Result<(), String> {
-        let (target, _) = app_args(rule)?;
+        let (target, _) = app_args(rule);
         netgate_wfp::check_target(&target).map_err(|e| e.to_string())
     }
 
@@ -872,7 +872,7 @@ mod tests {
     fn a_blocklist_rule_targets_every_application() {
         let entries = ["1.2.3.4".parse().unwrap()];
         let rule = netgate_core::blocklist::rules_for("bl.x", &entries).remove(0);
-        assert_eq!(app_args(&rule), Ok((Target::Any, Dir::Both)));
+        assert_eq!(app_args(&rule), (Target::Any, Dir::Both));
     }
 
     #[test]

@@ -27,8 +27,9 @@ pub struct Polls {
 }
 
 /// Poll intervals: every request costs the single-instance service a connection, so while the window
-/// is minimised (nobody sees the data) the worker asks rarely. The service keeps the last 2000
-/// events, so a slower pace loses nothing; the table is refreshed at once when the window returns.
+/// is minimised (nobody sees the data) the worker asks rarely. The service keeps only the last 2000
+/// events, so more than that between two polls would be lost; full pages are therefore fetched back
+/// to back (D30). The table is refreshed at once when the window returns.
 /// A connection kept open between requests is NOT an option: the service has one pipe instance and
 /// would lock out `netgate panic` (and drops idle clients after 2 s).
 pub fn polls(idle: bool) -> Polls {

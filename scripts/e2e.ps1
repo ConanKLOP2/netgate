@@ -6,8 +6,9 @@
     * it makes rules only for private COPIES of curl.exe and of the netprobe test helper (paths under
       %TEMP%\netgate-e2e), never for another app;
     * requests go to tiny echo/HTTP servers on 127.0.0.1 and ::1, so no internet is needed. Two
-      exceptions: -Internet adds one outbound check of the curl copy against https://github.com, and
-      -IncludeAllowList tries one connection to 192.0.2.1 (a documentation address nobody has);
+      exceptions: -Internet adds outbound checks against https://github.com (curl copy, with the
+      system curl as control), and -IncludeAllowList tries connections to 192.0.2.1 (a documentation
+      address nobody has);
     * the service runs in a dynamic WFP session: stopping it (done in 'finally') removes every filter;
     * the allow-list phase can cut the machine's network for up to about a minute, so it only runs with
       -IncludeAllowList. -KeepAllowed names programs that get an allow rule (in this test's private
@@ -263,7 +264,7 @@ try {
     Check 'data folder grants nothing to Users/Everyone/Authenticated Users' (-not ($acl -match 'Users|Everyone|Authenticated')) $acl
 
     # --- export / import ---
-    $r = Invoke-Ng @('add', '--exe', $copy, '--out')
+    [void](Invoke-Ng @('add', '--exe', $copy, '--out'))
     $exp = Join-Path $work 'rules.json'
     Remove-Item -LiteralPath $exp -ErrorAction SilentlyContinue
     $e = Invoke-Ng @('export', $exp)
@@ -281,7 +282,6 @@ try {
 
     # --- temporary rule: started right after the panic tests (panic deletes every rule), checked
     # at the very end, so its 60 s run while all the other tests execute ---
-    $tmpAdded = $false
     $r = Invoke-Ng @('add', '--exe', $copy2, '--out', '--minutes', '1')
     Check 'add 1-minute temporary rule' ($r.Code -eq 0) $r.Out
     $tmpAdded = ($r.Code -eq 0)
@@ -345,7 +345,6 @@ try {
         for ($n = 0; $n -lt 5 -and -not $ready; $n++) {
             Stop-Echo
             $script:base = Get-Random -Minimum 41000 -Maximum 47000
-            $base = $script:base
             $inA = $base + 10
             $inB = $base + 11
             $in6 = $base + 12

@@ -2569,7 +2569,7 @@ impl App {
         self.set_idle(ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false)));
         self.drain();
         // Keep the remaining-minutes text fresh even without worker messages; tick every second
-        // while the allow-list confirmation countdown is shown.
+        // while the allow-list countdown runs, a button is armed or a new state is awaited.
         let every = if self.pending.is_some()
             || self.pending_remove.is_some()
             || self.pending_group_remove.is_some()
@@ -2595,7 +2595,6 @@ impl App {
         egui::Panel::top("top")
             .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(margin))
             .show(ui, |ui| self.top_bar(ui));
-        // Never let the left panel squeeze the central area below ~360 px.
         // The tables need ~480 px, so the left panel gives way in a small window.
         let left_max = (ui.available_width() - 480.0).clamp(260.0, 560.0);
         egui::Panel::left("left")

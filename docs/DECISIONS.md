@@ -486,3 +486,9 @@ Proposal 11.
 - Limits: Windows Server, not a client edition; loopback apart from one outbound connection. Not verified: the fixed DHCP, DNS and ICMPv6 permits, another machine as peer, ICMP, ranges and CIDR, service and package rules, blocklists, schedules, whether open connections are cut, and everything that needs a person at an elevated window or a real reboot.
 - In the allow-list phase the runner's own agent gets an allow rule in the test's private config (`-KeepAllowed`): without it a run was cancelled during the minute of silence of the automatic revert. The same phase checks that an allow rule lets the curl copy reach github.com while the system curl cannot.
 Reverse: delete the workflow and the example; revert `scripts/e2e.ps1`.
+
+## D47 - Dead code and comment clean-up
+
+- Removed, because nothing called them: `Engine::open_standard`, `Engine::allow_exe`, `Engine::remove_filter`, `EventLog::clear`, six unused re-exports of `netgate-core`, and `proto::read_line_limited` with `MAX_LINE` (only a test used them; earlier entries that mention these names are history). No behaviour change.
+- Kept although unreachable or test-only: the `unsupported()` hook in `proto` (refuses a future rule kind that is modelled before it is enforced), the translations of service messages no current service sends (`ErrAllowRules`, `ErrOnlyExe`, `ErrScopes`, `ErrAllowListMode`), `AddrSpec::contains`, and the defensive checks in `netgate-wfp`.
+Reverse: revert the PR.

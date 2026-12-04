@@ -124,7 +124,7 @@ impl AddrSpec {
         })
     }
 
-    /// True when `ip` is matched (used by tests and by the UI preview; WFP does the real matching).
+    /// True when `ip` is matched (used by tests only; WFP does the real matching).
     pub fn contains(&self, ip: IpAddr) -> bool {
         let ip = unmap(ip);
         match (self, ip) {

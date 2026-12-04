@@ -578,7 +578,7 @@ mod tests {
         assert_eq!(r.validate(), Err(RuleError::PortWithoutProtocol));
         r.scope.local_port = None;
         r.scope.remote_addr = vec![spec("1.2.3.4"); MAX_ADDRS + 1];
-        // Repeats collapse first, but the cap is on what was sent.
+        // The cap is on what was sent, before repeats collapse.
         assert_eq!(r.validate(), Err(RuleError::TooManyAddrs));
         r.scope.remote_addr = vec![spec("1.2.3.4"), spec("1.2.3.4"), spec("5.6.7.8")];
         r.validate().unwrap();

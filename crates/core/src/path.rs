@@ -96,10 +96,6 @@ pub fn validate_exe_path(input: &str) -> Result<String, PathError> {
     Ok(out)
 }
 
-/// True for an 8.3 short name such as `PROGRA~1` or `PROGRA~1.EXE`: 1 to 6 base characters, `~`,
-/// digits, then an optional extension of at most 3 characters. A folder that merely contains a
-/// `~` (`App~Name`) is a legitimate long name. Real short names that sneak past this shape are
-/// still caught by the canonical-path comparison done where the path is resolved.
 /// `NUL.exe`, `COM1.exe`, ...: Win32 resolves these names to devices, whatever the extension.
 fn is_dos_device(c: &str) -> bool {
     let stem = c.split('.').next().unwrap_or("").to_ascii_uppercase();
@@ -111,6 +107,10 @@ fn is_dos_device(c: &str) -> bool {
         && matches!(stem.as_bytes()[3], b'1'..=b'9'))
 }
 
+/// True for an 8.3 short name such as `PROGRA~1` or `PROGRA~1.EXE`: 1 to 6 base characters, `~`,
+/// digits, then an optional extension of at most 3 characters. A folder that merely contains a
+/// `~` (`App~Name`) is a legitimate long name. Real short names that sneak past this shape are
+/// still caught by the canonical-path comparison done where the path is resolved.
 fn is_short_name(c: &str) -> bool {
     let Some(i) = c.find('~') else {
         return false;
