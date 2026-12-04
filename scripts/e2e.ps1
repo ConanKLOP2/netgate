@@ -117,17 +117,25 @@ function Assert-Unreached([string]$name, $listener, [string]$kind, [string]$ip, 
 }
 
 # --- fixed permits of allow-list mode, towards addresses nobody has ---
-# A permit is proven only where the control (a port without a permit) is denied locally. The IPv4
-# control must be; over IPv6 a machine without a route fails before WFP sees the attempt.
-function Assert-Permitted([string]$name, [string]$exe, [string]$kind, [string]$ip, [int]$toPort, [bool]$needsControl) {
+# A blocked UDP datagram looks like an unanswered one to netprobe, so the proof is in the events:
+# the control (the same copy, a port without a permit) is dropped for want of a rule, the permitted
+# port is not. Over IPv6 a machine without a route fails before WFP sees the attempt (exit 5).
+function Assert-Permitted([string]$name, [string]$exe, [string]$kind, [string]$ip, [int]$toPort, [bool]$mustWork) {
+    $proto = if ($kind -eq 'udp') { 17 } else { 6 }
+    $mark = Start-Watch
+    $r = Invoke-Probe $exe $kind $ip $toPort
+    # Tried second: once its drop has arrived, a drop of the first attempt would have too.
     $c = Invoke-Probe $exe $kind $ip 9
-    if ($c.Code -ne 3 -and -not $needsControl) {
-        Info ("NOT TESTABLE here: $name (the control $kind $ip 9 is not denied: exit {0}: {1})" -f $c.Code, $c.Out)
+    if (-not $mustWork -and $c.Code -ne 3 -and $c.Code -ne 4) {
+        Info ("NOT TESTABLE here: $name (the control $kind $ip 9 never gets out: exit {0}: {1})" -f $c.Code, $c.Out)
         return
     }
-    Check "$name - control: $kind $ip port 9 is denied" ($c.Code -eq 3) ("exit {0}: {1}" -f $c.Code, $c.Out)
-    $r = Invoke-Probe $exe $kind $ip $toPort
+    Assert-Attributed "$name - control ($kind to $ip port 9)" $mark $exe $proto $ip 9 'no rule'
     Check $name ($r.Code -eq 4 -or $r.Code -eq 5) ("$kind $ip $toPort exit {0}: {1}" -f $r.Code, $r.Out)
+    $file = [regex]::Escape('netgate-e2e\' + (Split-Path -Leaf $exe))
+    $re = "\sDrop\s.*-> $([regex]::Escape($ip)):$toPort\s.*$file\s*$"
+    $drops = @(Get-EventLines $mark | Where-Object { $_ -match $re })
+    Check "events: $name - nothing to port $toPort was dropped" (-not $drops.Count) ($drops -join ' | ')
 }
 # One echo request. Sent = it left this machine (answered or not); a blocked or unroutable one did not.
 function Invoke-Ping([string]$ip) {

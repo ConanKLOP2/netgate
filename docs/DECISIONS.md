@@ -497,5 +497,5 @@ Reverse: revert the PR.
 
 - Unit tests for what `cargo mutants` left alive in `netgate-core` (mainly `gate`).
 - `client::call` is now `call_on(PIPE_NAME, request, server_is_trusted)`, so that tests can talk to a private pipe and inject the verdict; no behaviour change. The real check is tested against a pipe of the test process: refused from an ordinary shell, accepted on the elevated CI runner, so CI never sees it refuse a real server.
-- The e2e checks the fixed DNS, DHCP-request and ICMPv6 permits while the confirmation is pending, each against a control that is denied. What the runner cannot show (no IPv6 route) is reported as NOT TESTABLE, not as a pass. Inbound DHCP stays unverified.
+- The e2e checks the fixed DNS, DHCP-request and ICMPv6 permits while the confirmation is pending. A blocked UDP datagram looks like an unanswered one to `netprobe`, so the proof is in `netgate events`: the same copy towards a port without a permit is dropped `(no rule)`, nothing to the permitted port is. DNS and DHCPv4 pass this way, ICMPv6 by `ping ff02::1` while ICMPv4 cannot be sent; DNS and DHCPv6 over IPv6 are reported as NOT TESTABLE because the runner has no IPv6 route. Inbound DHCP stays unverified.
 Reverse: revert the PR.
