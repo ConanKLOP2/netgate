@@ -23,7 +23,7 @@ bằng Windows Filtering Platform (WFP).
 
 - Chế độ **allow-list** (chặn mặc định): trên máy ảo CI đã kiểm quyền cố định DNS và yêu cầu DHCPv4 qua IPv4, ICMPv6 echo (D48); chưa kiểm DHCP chiều vào, DNS và DHCPv6 qua IPv6 (xem mục bên dưới).
 - Hộp hỏi "ứng dụng mới muốn ra mạng" chưa chặn trước được kết nối (WFP chỉ báo sự kiện sau khi đã quyết định).
-- Luật theo **service** (`--service`) chỉ có tác dụng khi service có **SID riêng** (`sc.exe qsidtype <tên>` ra `UNRESTRICTED` hoặc `RESTRICTED`). Với service loại `NONE` (mặc định khi tạo mới), netgate vẫn nhận luật nhưng **không chặn gì** (D56).
+- Luật theo **service** (`--service`) chỉ có tác dụng khi service có **SID riêng** (`sc.exe qsidtype <tên>` ra `UNRESTRICTED` hoặc `RESTRICTED`). Với service loại `NONE` (mặc định khi tạo mới), tên service không tồn tại, hoặc **per-user service** (`CDPUserSvc`, `WpnUserService`…, chạy bằng tài khoản người dùng, không bao giờ có SID service), netgate **từ chối `add`** vì luật sẽ không chặn được gì; cách bật SID: `sc.exe sidtype <tên> unrestricted` rồi khởi động lại service. `import` vẫn nhập các luật đó (để file backup khôi phục được) và cảnh báo. Luật đã lưu từ bản cũ vẫn giữ nguyên và không được kiểm lại (D57).
 - Luật theo exe **không thấy được lưu lượng của `ping.exe`**: trong lần thử trên máy ảo CI, luật ICMP cho bản sao `ping.exe` không ghi nhận gói nào bị chặn (Windows gửi gói ICMP thay cho chương trình).
 - Luật theo **đường dẫn exe có thể bị vượt qua** bằng cách đổi tên, chuyển chỗ hoặc thay file exe. Ghim nội dung file (mục **Ghim nội dung file**) chặn được việc *thay* file đối với luật cho phép; không giữ được luật chặn khi chương trình bị đổi tên.
 - Bản build chưa ký số: Windows SmartScreen sẽ cảnh báo.
@@ -56,8 +56,8 @@ netgate add --package Microsoft.WindowsStore_8wekyb3d8bbwe       # một gói UW
 ```
 
 `--port` và `--local-port` cần `--proto tcp|udp` (ICMP không có cổng); các mục `--addr` là *hoặc* với nhau, các điều kiện khác là *và*; tối đa 64 mục mỗi danh sách; cổng 0 và dải ngược (A lớn hơn B) bị từ chối. Địa chỉ IPv4 chỉ áp dụng cho đường IPv4,
-địa chỉ IPv6 chỉ cho đường IPv6. `netgate list` hiển thị phạm vi của từng luật. Đã chạy thử với WFP thật (`scripts/e2e.ps1`): TCP,
-UDP, IPv4/IPv6 loopback, địa chỉ đơn, dải cổng đích, cổng cục bộ chiều vào; chưa thử: CIDR, dải địa chỉ, ICMP, `--local-addr`. Với luật chiều **vào**, `--port` là cổng của phía đối
+địa chỉ IPv6 chỉ cho đường IPv6; `--addr` toàn IPv4 đi với `--local-addr` toàn IPv6 (hoặc ngược lại) bị từ chối vì không khớp được gì (D57). `netgate list` hiển thị phạm vi của từng luật. Đã chạy thử với WFP thật (`scripts/e2e.ps1`): TCP,
+UDP, IPv4/IPv6 loopback, địa chỉ đơn, dải cổng đích, cổng cục bộ chiều vào, CIDR, dải và danh sách địa chỉ, ICMP, `--local-addr` (D56). Với luật chiều **vào**, `--port` là cổng của phía đối
 diện, không phải cổng đang nghe của máy. Xem quyết định D9 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Ghim nội dung file (SHA-256)

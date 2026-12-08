@@ -1194,7 +1194,9 @@ try {
                 @{ Args = '--proto', 'icmp', '--port', '80'; Why = 'icmp has no ports' },
                 @{ Args = '--addr', '10.0.0.9-10.0.0.1'; Why = 'starts after it ends' },
                 @{ Args = '--addr', '10.0.0.1-::1'; Why = 'same family' },
-                @{ Args = '--local-addr', '1.2.3.4/33'; Why = 'prefix length is too large' })) {
+                @{ Args = '--local-addr', '1.2.3.4/33'; Why = 'prefix length is too large' },
+                @{ Args = '--addr', '192.0.2.1', '--local-addr', '::1'; Why = 'different IP versions' },
+                @{ Args = '--addr', '2001:db8::1', '--local-addr', '127.0.0.1'; Why = 'different IP versions' })) {
             $r = Invoke-Ng (@('add', '--exe', $probe, '--out') + $bad.Args)
             Check "add refuses $($bad.Args -join ' ')" ($r.Code -ne 0 -and $r.Out -match $bad.Why) "code $($r.Code): $($r.Out)"
         }
@@ -1301,13 +1303,26 @@ try {
                     $r = Invoke-Ng @('add', '--service', 'ngtest-e2e-a', '--out', '--pin')
                     Check 'a pin on a service rule is refused' ($r.Code -ne 0) $r.Out
 
-                    # A service without a SID: the rule is accepted. Recorded, not judged.
+                    # A service without a SID: no rule could match it, so none is accepted.
                     Assert-Codes 'baseline: service C (no service SID) reaches the server' @(Invoke-InService 'ngtest-e2e-c' "tcp 127.0.0.1 $base") 'ok'
-                    $id = Add-NgRule 'block of a service without a SID' @('--service', 'ngtest-e2e-c', '--out')
-                    $code = @(Invoke-InService 'ngtest-e2e-c' "tcp 127.0.0.1 $base")
                     $type = Get-ServiceSidType 'ngtest-e2e-c'
                     Check 'service C has no service SID' ($type -eq 'NONE') "SID type '$type'"
-                    Info "OBSERVED --service rule $id for a service whose SID type is none: probe exit $code (0 = NOT blocked)"
+                    $before = (Invoke-Ng @('list')).Out
+                    foreach ($bad in @(
+                            @{ Name = 'ngtest-e2e-c'; Why = 'has no service SID' },
+                            @{ Name = 'ngtest-e2e-none'; Why = 'there is no service named' })) {
+                        foreach ($more in @(@(), @('--allow'))) {
+                            $r = Invoke-Ng (@('add', '--service', $bad.Name, '--out') + $more)
+                            Check "add refuses --service $($bad.Name) $more" ($r.Code -ne 0 -and $r.Out -match $bad.Why) "code $($r.Code): $($r.Out)"
+                        }
+                    }
+                    $after = (Invoke-Ng @('list')).Out
+                    Check 'refused service rules left the rules as they were' ($after -notmatch 'ngtest-e2e-') "before: $before | after: $after"
+                    # The advice in the refusal works: with a SID the same rule is accepted and blocks.
+                    $o = & "$env:SystemRoot\System32\sc.exe" sidtype ngtest-e2e-c unrestricted | Out-String
+                    Check 'service ngtest-e2e-c gets SID type unrestricted' ($LASTEXITCODE -eq 0) $o
+                    $id = Add-NgRule 'block of service C once it has a SID' @('--service', 'ngtest-e2e-c', '--out')
+                    Assert-Codes 'the rule for service C blocks it' @(Invoke-InService 'ngtest-e2e-c' "tcp 127.0.0.1 $base") 'denied'
                     Remove-NgRule $id
                 }
             }

@@ -220,6 +220,90 @@ fn open(scm: &Sc) -> Result<Option<Sc>, String> {
     }
 }
 
+/// The service type bit of per-user services: of the template and of each session's copy.
+const PER_USER_SERVICE: u32 = 0x40;
+
+/// Why a `--service` rule for `name` could never match, when that is certain. Such a rule selects
+/// the service SID in a process token. Windows adds it only for a service with a service SID type
+/// (or one that logs on as its virtual account), and never to the processes of a per-user service,
+/// whatever its template says. When the service manager cannot be asked, the rule is accepted.
+pub fn check_rule_target(name: &str) -> Result<(), String> {
+    let Ok(scm) = manager(SC_MANAGER_CONNECT) else {
+        return Ok(());
+    };
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `scm` is open; `wide` is NUL terminated and outlives the call.
+    let service = match unsafe { OpenServiceW(scm.0, PCWSTR(wide.as_ptr()), SERVICE_QUERY_CONFIG) }
+    {
+        Ok(h) => Sc(h),
+        Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => {
+            return Err(format!(
+                "there is no service named {name} (the name sc.exe uses, not the display name), so the rule would match nothing"
+            ));
+        }
+        Err(_) => return Ok(()),
+    };
+    let (service_type, account) = config_of(&service).unzip();
+    if service_type.is_some_and(|t| t & PER_USER_SERVICE != 0) {
+        return Err(format!(
+            "{name} is a per-user service: it runs as the signed-in user without a service SID, so the rule would match nothing"
+        ));
+    }
+    match sid_type(&service) {
+        Some(kind) if !has_service_sid(kind, account.flatten().as_deref(), name) => Err(format!(
+            "service {name} has no service SID, so the rule would match nothing; run `sc.exe sidtype {name} unrestricted`, restart the service, then add the rule"
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn has_service_sid(sid_type: u32, account: Option<&str>, name: &str) -> bool {
+    sid_type != SERVICE_SID_TYPE_NONE
+        || account.is_some_and(|a| a.eq_ignore_ascii_case(&format!("NT SERVICE\\{name}")))
+}
+
+fn sid_type(service: &Sc) -> Option<u32> {
+    let mut buf = [0u8; size_of::<SERVICE_SID_INFO>()];
+    let mut needed = 0;
+    // SAFETY: `service` is open with query access; `buf` has the size of the structure asked for.
+    unsafe {
+        QueryServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_SERVICE_SID_INFO,
+            Some(&mut buf),
+            &mut needed,
+        )
+    }
+    .ok()?;
+    // SERVICE_SID_INFO is that one number.
+    Some(u32::from_ne_bytes(buf))
+}
+
+/// The service type, and the account the service logs on as.
+fn config_of(service: &Sc) -> Option<(u32, Option<String>)> {
+    let mut needed = 0;
+    // SAFETY: a call without a buffer only reports the size needed.
+    let _ = unsafe { QueryServiceConfigW(service.0, None, 0, &mut needed) };
+    // u64 elements give the alignment of the structure's pointers.
+    let mut buf = vec![0u64; usize::try_from(needed).ok()?.div_ceil(8)];
+    let config = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+    if buf.len() * 8 < size_of::<QUERY_SERVICE_CONFIGW>() {
+        return None;
+    }
+    // SAFETY: `buf` is at least `needed` bytes, aligned, and outlives the use of the strings.
+    unsafe { QueryServiceConfigW(service.0, Some(config), needed, &mut needed) }.ok()?;
+    // SAFETY: the call filled the structure.
+    let (service_type, account) =
+        unsafe { ((*config).dwServiceType.0, (*config).lpServiceStartName) };
+    let account = if account.is_null() {
+        None
+    } else {
+        // SAFETY: a NUL terminated string inside `buf`.
+        unsafe { account.to_string() }.ok()
+    };
+    Some((service_type, account))
+}
+
 /// True when `exe` lies inside `base` (compared without regard to ASCII case).
 fn is_inside(exe: &Path, base: &Path) -> bool {
     let exe = exe.to_string_lossy().to_ascii_lowercase();
@@ -518,6 +602,27 @@ mod tests {
         assert!(!inside(r"C:\Users\a\netgate-service.exe"));
         assert!(!inside(r"C:\Program Files\..\Users\a\netgate-service.exe"));
         assert!(!is_inside(Path::new(r"C:\a.exe"), Path::new("")));
+    }
+
+    #[test]
+    fn a_service_rule_needs_a_service_sid() {
+        assert!(has_service_sid(1, Some("LocalSystem"), "svc"));
+        assert!(has_service_sid(3, None, "svc"));
+        assert!(!has_service_sid(0, Some("LocalSystem"), "svc"));
+        assert!(!has_service_sid(0, None, "svc"));
+        assert!(has_service_sid(0, Some(r"NT Service\SVC"), "svc"));
+        assert!(!has_service_sid(0, Some(r"NT SERVICE\other"), "svc"));
+    }
+
+    /// Reads the service manager of this machine; changes nothing.
+    #[test]
+    fn rule_targets_are_checked_against_the_installed_services() {
+        assert_eq!(check_rule_target("Dhcp"), Ok(()));
+        let e = check_rule_target("netgate-no-such-service").unwrap_err();
+        assert!(e.contains("there is no service named"), "{e}");
+        // A per-user template that Windows 10 and later ship, with a SID type of its own.
+        let e = check_rule_target("CDPUserSvc").unwrap_err();
+        assert!(e.contains("per-user"), "{e}");
     }
 
     #[test]

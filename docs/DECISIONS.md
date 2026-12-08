@@ -565,3 +565,12 @@ Reverse: revert the PR.
 - No product behaviour changes here.
 - `serde_json` updated to 1.0.157 (RUSTSEC-2026-0649, 0650, 0659).
 Reverse: revert the PR.
+
+## D57 - Rules that could never match are refused by `add`
+
+- A `--service` rule is refused when there is no service of that name, when it is a per-user service (template or session copy), or when the service has SID type `NONE` and does not log on as `NT SERVICE\<name>`: its token never holds the SID the filter selects. When the service manager cannot be asked, the rule is accepted.
+- Per-user services were checked by reading the tokens of the 11 session copies running on a Windows 11 machine: all ran as the user with no service SID, although most templates have SID type `UNRESTRICTED` or `RESTRICTED`. Not tried with real filters.
+- A rule whose remote addresses are all of one IP version and whose local addresses are all of the other is refused.
+- `add` refuses both, for block and allow rules. `import` keeps such rules and warns: an export of an older config must stay restorable, and a service may be installed after the restore. They are not part of `Rule::validate`, and stored rules are not judged again: a config written by an older version loads unchanged, and removing or changing the service later does not remove its rule.
+- Not an option: such a rule had no effect at all, while the program reported it as added.
+Reverse: revert the PR.
