@@ -6,7 +6,8 @@ bằng Windows Filtering Platform (WFP).
 > **Trạng thái: thử nghiệm (alpha).** Chặn theo exe, luật tạm thời, xuất/nhập, panic, allow-list và giao diện đã được
 > chạy thử trên máy thật (D11, D21). Mỗi pull request chạy `scripts/e2e.ps1` với filter WFP thật trên máy ảo Windows
 > Server của GitHub: TCP và UDP trên loopback IPv4/IPv6, dải cổng, luật chiều vào, nhóm luật, ghim nội dung, một kết nối
-> ra internet, từ chối trong allow-list (D46), quyền cố định DNS và DHCPv4 qua IPv4 cùng ICMPv6 (D48). **Chưa kiểm chứng:** xem mục **Kiểm thử**. Công cụ cần quyền quản trị và có
+> ra internet, từ chối trong allow-list (D46), quyền cố định DNS và DHCPv4 qua IPv4 cùng ICMPv6 (D48), phạm vi địa chỉ, ICMP, luật service và gói UWP, blocklist, lịch,
+> thu hồi luật cho phép có ghim (D56). **Chưa kiểm chứng:** xem mục **Kiểm thử**. Công cụ cần quyền quản trị và có
 > thể ảnh hưởng đến kết nối mạng; đọc [docs/MANUAL_TEST_M3.md](docs/MANUAL_TEST_M3.md) và
 > [docs/MANUAL_TEST_ALLOWLIST.md](docs/MANUAL_TEST_ALLOWLIST.md) trước khi thử.
 
@@ -22,7 +23,8 @@ bằng Windows Filtering Platform (WFP).
 
 - Chế độ **allow-list** (chặn mặc định): trên máy ảo CI đã kiểm quyền cố định DNS và yêu cầu DHCPv4 qua IPv4, ICMPv6 echo (D48); chưa kiểm DHCP chiều vào, DNS và DHCPv6 qua IPv6 (xem mục bên dưới).
 - Hộp hỏi "ứng dụng mới muốn ra mạng" chưa chặn trước được kết nối (WFP chỉ báo sự kiện sau khi đã quyết định).
-- Luật theo **service** (`--service`) và **gói UWP** (`--package`) đã được lập trình và kiểm tra phần tạo điều kiện lọc (SID dịch vụ khớp `sc.exe showsid`), nhưng **chưa chạy thử với WFP thật** (cần máy thật có quyền admin).
+- Luật theo **service** (`--service`) chỉ có tác dụng khi service có **SID riêng** (`sc.exe qsidtype <tên>` ra `UNRESTRICTED` hoặc `RESTRICTED`). Với service loại `NONE` (mặc định khi tạo mới), netgate vẫn nhận luật nhưng **không chặn gì** (D56).
+- Luật theo exe **không thấy được lưu lượng của `ping.exe`**: trong lần thử trên máy ảo CI, luật ICMP cho bản sao `ping.exe` không ghi nhận gói nào bị chặn (Windows gửi gói ICMP thay cho chương trình).
 - Luật theo **đường dẫn exe có thể bị vượt qua** bằng cách đổi tên, chuyển chỗ hoặc thay file exe. Ghim nội dung file (mục **Ghim nội dung file**) chặn được việc *thay* file đối với luật cho phép; không giữ được luật chặn khi chương trình bị đổi tên.
 - Bản build chưa ký số: Windows SmartScreen sẽ cảnh báo.
 
@@ -76,7 +78,7 @@ netgate pin 3 <sha256>                                # chỉ nhận nếu file 
 - Người có quyền ghi vào thư mục chứa chương trình và canh đúng lúc kiểm tra để tráo file qua lại vẫn có thể giữ quyền. Nên để chương trình được ghim trong thư mục chỉ quản trị viên ghi được.
 - Một luật cho phép **không ghim** của cùng chương trình vẫn cho phép nó.
 - Tối đa 256 luật ghim, file tối đa 512 MiB. Đây là so khớp nội dung, **không** kiểm tra chữ ký số.
-- Với WFP thật mới kiểm luật **chặn** có ghim khi file bị đổi (D46). Luật **cho phép** có ghim và việc thu hồi quyền mới có test; **chưa biết** kết nối đang mở có bị cắt khi thu hồi hay không. Chi tiết: D38 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+- Với WFP thật mới kiểm luật **chặn** có ghim khi file bị đổi (D46). Luật **cho phép** có ghim và việc thu hồi quyền cũng đã kiểm với kết nối mới (D56); **chưa biết** kết nối đang mở có bị cắt khi thu hồi hay không. Chi tiết: D38 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Nhóm luật và lịch theo tuần
 
@@ -93,7 +95,7 @@ netgate group remove games --yes # xóa mọi luật trong nhóm
 - Luật chỉ có hiệu lực trong khung giờ. Luật chặn ngoài giờ không chặn; luật cho phép (ở chế độ allow-list) ngoài giờ không cấp quyền. `--days` không kèm `--hours` là cả ngày; khung qua nửa đêm (`22:00-06:00`) tính theo ngày bắt đầu.
 - Lịch ghi sẵn độ lệch so với UTC lúc tạo (mặc định của máy, hoặc `--utc-offset +07:00`), vì người dùng thường đổi được múi giờ Windows. Đổi lại, lịch **không theo giờ mùa hè**. Giờ được xét theo đồng hồ hệ thống (đổi đồng hồ cần quyền).
 - Service xét lại mỗi giây. Thêm hoặc gỡ bộ lọc thất bại thì được báo trong `netgate status` và thử lại.
-- Với WFP thật đã kiểm bật/tắt và gỡ nhóm luật (D46). **Lịch** mới kiểm bằng test; chưa biết kết nối đang mở có bị cắt khi khung giờ bắt đầu hay không. Chi tiết: D40 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+- Với WFP thật đã kiểm bật/tắt và gỡ nhóm luật (D46). **Lịch** cũng đã kiểm, kể cả việc tự bật và tự tắt theo giờ (D56); chưa biết kết nối đang mở có bị cắt khi khung giờ bắt đầu hay không. Chi tiết: D40 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Blocklist địa chỉ
 
@@ -112,7 +114,7 @@ netgate blocklist remove ads --yes
 - Để danh sách không cắt mạng: địa chỉ nội bộ, loopback, link-local, multicast bị bỏ qua; mục rộng hơn /8 (IPv4) hoặc /16 (IPv6) bị bỏ qua; danh sách phủ quá một phần tư IPv4 (hoặc một phần tám vùng IPv6 công cộng `2000::/3`) bị từ chối. Blocklist **không chặn kết nối đi ra tới cổng 53**, nên phân giải tên thường vẫn chạy kể cả khi danh sách chứa máy chủ DNS đang dùng (DNS mã hóa DoH/DoT tới máy chủ nằm trong danh sách thì vẫn bị chặn; chiều vào bị chặn ở mọi cổng); loopback và địa chỉ nội bộ không chặn được. DHCP unicast tới máy chủ có địa chỉ công cộng nằm trong danh sách vẫn bị chặn.
 - Tối đa 2 MiB và 10000 mục mỗi danh sách; mọi luật cộng lại tối đa 20000 địa chỉ. `netgate export` không xuất blocklist (tải lại từ nguồn). Danh sách tên miền (kể cả dạng file hosts) không dùng được: WFP lọc theo địa chỉ.
 - Thay danh sách: luật mới có hiệu lực trước khi gỡ luật cũ; nếu một luật mới lỗi thì giữ nguyên danh sách cũ.
-- Mới kiểm bằng test; **chưa chạy với WFP thật và chưa tải thử từ máy chủ HTTPS thật**. Chi tiết: D41 trong [docs/DECISIONS.md](docs/DECISIONS.md).
+- Đã chạy với WFP thật trên máy ảo CI, gồm tải một danh sách qua HTTPS ở bước xem trước (D56); chiều vào và IPv6 của blocklist chưa kiểm. Chi tiết: D41 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Ứng dụng chưa có luật
 
@@ -216,15 +218,19 @@ cargo test --workspace                          # logic, giao thức và test gi
 $env:NETGATE_UI_SNAPSHOTS = "$PWD\snaps"; cargo test -p netgate-ui render_tests -- --test-threads=1   # ảnh PNG các màn hình
 ```
 
+Các tùy chọn `-IncludeBlocklist` (chặn địa chỉ thử cho mọi ứng dụng), `-IncludeServiceAndPackage` (tạo service và
+profile AppContainer thử) và `-IncludeConfirmedAllowList` mặc định tắt, dành cho máy bỏ đi như máy ảo CI; đọc phần đầu
+script trước khi dùng.
+
 `e2e.ps1` chỉ chặn các bản sao riêng (curl và chương trình thử `netprobe`, build bằng
 `cargo build --release -p netgate --example netprobe`), dùng thư mục cấu hình riêng và phiên WFP dynamic. Máy chủ thử nằm
 trên loopback; thêm `-Internet` mới gọi ra `https://github.com`. Báo cáo ở `target\e2e\report.txt`. Sự kiện kết nối
 (`netgate events`) được WFP giao theo lô nên có thể đến trễ (D26). Test giao diện (`render_tests`) vẽ mọi màn hình với dữ
 liệu giả (D22). Nếu đóng cửa sổ `e2e.ps1` giữa chừng, hãy tự kết thúc `netgate-service.exe` còn sót lại.
 
-**Chưa kiểm chứng với WFP thật:** việc thu hồi luật cho phép khi file ghim đổi;
-DHCP chiều vào, DNS và DHCPv6 qua IPv6; IPv6 và chiều vào với máy khác; ICMP, CIDR, dải địa chỉ, `--local-addr`; luật service và
-package; blocklist; lịch; kết nối đang mở có bị cắt hay không. Trên giao diện thật quyền admin: thông báo bị chặn, icon
+**Chưa kiểm chứng với WFP thật:** DHCP chiều vào, DNS và DHCPv6 qua IPv6; IPv6 và chiều vào với máy khác; blocklist chiều
+vào và IPv6; kết nối đang mở có bị cắt khi thu hồi ghim, bật blocklist hay đến giờ của lịch (thêm luật chặn thì kết nối
+loopback đang mở bị cắt, D56). Trên giao diện thật quyền admin: thông báo bị chặn, icon
 khay, khóa mật khẩu, đồng hồ đếm ngược allow-list. Bộ cài: chứng chỉ ký thật, hộp UAC của shortcut, khởi động lại máy.
 
 ## Dùng thử

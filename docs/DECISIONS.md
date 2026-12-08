@@ -555,3 +555,13 @@ Measured on the run of PR 62: `check` 204 s (71 s of it restoring a 1.6 GB cache
 - A new push to a pull request cancels its older run.
 - Not changed: what the end-to-end test and the installer tests cover.
 Reverse: revert the PR.
+
+## D56 - End-to-end checks for the features that only had unit tests
+
+- `e2e.ps1` now checks with real WFP filters: address CIDRs, ranges and lists, `--local-addr`, ICMP, `--service` and `--package` rules, blocklists, schedules and the withdrawal of a pinned allow rule.
+- Parts that affect every program or create system objects are off by default and passed only by CI: `-IncludeBlocklist`, `-IncludeServiceAndPackage`, `-IncludeConfirmedAllowList`.
+- Observed and recorded, not judged: adding a block rule cut open loopback TCP and UDP connections; an ICMP rule on a copy of `ping.exe` produced no drop; a `--service` rule for a service with SID type `NONE` is accepted and blocks nothing.
+- Open, found by reading the code and not exercised: a rule with an IPv4 `--addr` and an IPv6 `--local-addr` (or the reverse) is accepted and creates no filter.
+- No product behaviour changes here.
+- `serde_json` updated to 1.0.157 (RUSTSEC-2026-0649, 0650, 0659).
+Reverse: revert the PR.

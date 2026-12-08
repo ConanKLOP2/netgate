@@ -376,10 +376,10 @@ function New-TestService([string]$name, [string]$sidType) {
         Check "service $name gets SID type $sidType" ($LASTEXITCODE -eq 0) $o
     }
 }
-# The script of one run: the groups of the token, then each probe's exit code on its own line.
+# The script of one run: each probe's exit code on its own line.
 # The redirection comes first on a line: 'echo 3> file' would redirect handle 3.
 function Get-ServiceScript([string]$name, [string]$exe, [string[]]$probes) {
-    $lines = @('@echo off', "`"$env:SystemRoot\System32\whoami.exe`" /groups > `"$svcDir\$name.groups`"", "type nul > `"$svcDir\$name.tmp`"")
+    $lines = @('@echo off', "type nul > `"$svcDir\$name.tmp`"")
     foreach ($p in $probes) {
         $lines += "`"$exe`" $p"
         $lines += ">>`"$svcDir\$name.tmp`" echo %errorlevel%"
@@ -387,14 +387,15 @@ function Get-ServiceScript([string]$name, [string]$exe, [string[]]$probes) {
     $lines += "move /y `"$svcDir\$name.tmp`" `"$svcDir\$name.code`" >nul"
     return $lines
 }
-function Get-ServiceSid([string]$name) {
-    if ((& "$env:SystemRoot\System32\sc.exe" showsid $name | Out-String) -match 'S-1-5-80-[\d-]+') { return $Matches[0] }
+# What the service manager has configured; whether the SID takes effect shows in what a rule blocks.
+function Get-ServiceSidType([string]$name) {
+    if ((& "$env:SystemRoot\System32\sc.exe" qsidtype $name | Out-String) -match 'SERVICE_SID_TYPE\s*:\s*(\w+)') { return $Matches[1] }
     return ''
 }
 # Each probe is "kind ip port". Returns the exit codes, nothing when the service never finished.
 function Invoke-InService([string]$name, [string[]]$probes) {
     $result = Join-Path $svcDir "$name.code"
-    Remove-Item -LiteralPath $result, (Join-Path $svcDir "$name.groups") -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $result -ErrorAction SilentlyContinue
     Set-Content -LiteralPath (Join-Path $svcDir "$name.cmd") -Value (Get-ServiceScript $name $svcProbe $probes) -Encoding ascii
     $start = Start-Process -FilePath "$env:SystemRoot\System32\sc.exe" -ArgumentList 'start', $name -WindowStyle Hidden -PassThru
     $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -1293,9 +1294,8 @@ try {
                     # The default: no service SID in its token.
                     New-TestService 'ngtest-e2e-c' ''
                     Assert-Codes 'baseline: a test service runs the probe' @(Invoke-InService 'ngtest-e2e-a' "tcp 127.0.0.1 $base") 'ok'
-                    $sid = Get-ServiceSid 'ngtest-e2e-a'
-                    $groups = Get-Content -LiteralPath (Join-Path $svcDir 'ngtest-e2e-a.groups') -Raw -ErrorAction SilentlyContinue
-                    Check 'the token of service A holds its service SID' ($sid -and $groups -and $groups.Contains($sid)) "sid $sid"
+                    $type = Get-ServiceSidType 'ngtest-e2e-a'
+                    Check 'service A has an unrestricted service SID' ($type -eq 'UNRESTRICTED') "SID type '$type'"
                     $svcReady = $true
                     Assert-TargetRule 'service' 'ngtest-e2e-a' 'ngtest-e2e-b' $svcProbe { param($n, $p) Invoke-InService $n $p }
                     $r = Invoke-Ng @('add', '--service', 'ngtest-e2e-a', '--out', '--pin')
@@ -1305,9 +1305,8 @@ try {
                     Assert-Codes 'baseline: service C (no service SID) reaches the server' @(Invoke-InService 'ngtest-e2e-c' "tcp 127.0.0.1 $base") 'ok'
                     $id = Add-NgRule 'block of a service without a SID' @('--service', 'ngtest-e2e-c', '--out')
                     $code = @(Invoke-InService 'ngtest-e2e-c' "tcp 127.0.0.1 $base")
-                    $sidC = Get-ServiceSid 'ngtest-e2e-c'
-                    $groups = Get-Content -LiteralPath (Join-Path $svcDir 'ngtest-e2e-c.groups') -Raw -ErrorAction SilentlyContinue
-                    Check 'the token of service C holds no service SID' ($sidC -and $groups -and -not $groups.Contains($sidC)) "sid $sidC"
+                    $type = Get-ServiceSidType 'ngtest-e2e-c'
+                    Check 'service C has no service SID' ($type -eq 'NONE') "SID type '$type'"
                     Info "OBSERVED --service rule $id for a service whose SID type is none: probe exit $code (0 = NOT blocked)"
                     Remove-NgRule $id
                 }
