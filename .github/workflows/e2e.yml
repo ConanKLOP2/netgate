@@ -41,7 +41,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
@@ -57,8 +57,8 @@ jobs:
         run: cargo build --release --locked -p netgate --example netprobe
       - name: Test the test helper
         run: cargo test --release --locked -p netgate --example netprobe
-      - name: End-to-end test (real WFP filters; the allow-list phase cuts the network for up to about a minute)
-        timeout-minutes: 15
+      - name: End-to-end test (real WFP filters; the allow-list phases limit the network for a few minutes)
+        timeout-minutes: 20
         run: |
           # The runner's agent must keep its connection while allow-list mode is on: a minute of
           # silence can get the job cancelled.
@@ -66,7 +66,10 @@ jobs:
               ForEach-Object { $_.Path } | Where-Object { $_ } | Sort-Object -Unique)
           if (-not $agent) { throw 'the runner agent processes were not found' }
           $agent | ForEach-Object { Write-Host "kept allowed: $_" }
-          ./scripts/e2e.ps1 -IncludeAllowList -Internet -KeepAllowed $agent
+          # Blocklists block for every application, the service/package checks create services and
+          # AppContainer profiles and the confirmed allow-list does not revert by itself: all are
+          # off unless asked for, as here.
+          ./scripts/e2e.ps1 -IncludeAllowList -IncludeConfirmedAllowList -Internet -IncludeBlocklist -IncludeServiceAndPackage -KeepAllowed $agent
       - name: Report
         if: always()
         run: |
