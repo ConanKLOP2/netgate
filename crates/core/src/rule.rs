@@ -138,6 +138,17 @@ pub fn scope_conditions(scope: &Scope, family: Family) -> Option<Vec<ScopeCondit
     Some(out)
 }
 
+impl Scope {
+    /// Whether any layer can match: false when one address list is IPv4 only and the other IPv6
+    /// only. Not part of [`Rule::validate`]: a stored rule like that must not make the whole
+    /// config unreadable.
+    pub fn can_match(&self) -> bool {
+        [Family::V4, Family::V6]
+            .into_iter()
+            .any(|f| scope_conditions(self, f).is_some())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 // Same reason as `Scope`: a misspelt `scope` or `expires_at` must not turn into a wider rule.
 #[serde(deny_unknown_fields)]
@@ -195,6 +206,8 @@ pub enum RuleError {
     /// ... and only given addresses.
     AnyWithoutAddress,
     AnyAddress(AddrSpec, Refused),
+    /// One address list is IPv4 only and the other IPv6 only (see [`Scope::can_match`]).
+    AddrFamilies,
 }
 
 impl fmt::Display for RuleError {
@@ -217,6 +230,10 @@ impl fmt::Display for RuleError {
                 write!(f, "{a} cannot be blocked for every application: it {why}")
             }
             Self::TooManyAddrs => write!(f, "at most {MAX_ADDRS} addresses per list"),
+            Self::AddrFamilies => write!(
+                f,
+                "the remote and local addresses are of different IP versions, so the rule could never match"
+            ),
         }
     }
 }
@@ -539,6 +556,25 @@ mod tests {
             scope_conditions(&s, Family::V6),
             Some(vec![ScopeCondition::RemoteAddr(spec("2001:db8::/32"))])
         );
+    }
+
+    #[test]
+    fn address_lists_need_a_common_family() {
+        let scope = |remote: &[&str], local: &[&str]| Scope {
+            remote_addr: remote.iter().map(|a| spec(a)).collect(),
+            local_addr: local.iter().map(|a| spec(a)).collect(),
+            ..Scope::default()
+        };
+        assert!(scope(&[], &[]).can_match());
+        assert!(scope(&["1.2.3.4"], &[]).can_match());
+        assert!(scope(&[], &["2001:db8::1"]).can_match());
+        assert!(scope(&["1.2.3.4", "2001:db8::1"], &["::1"]).can_match());
+        assert!(!scope(&["1.2.3.4"], &["::1"]).can_match());
+        assert!(!scope(&["2001:db8::/32"], &["10.0.0.0/8"]).can_match());
+        // Such a rule stays valid: a config that holds one must still load.
+        let mut r = rule(AppId::Service("x".into()));
+        r.scope = scope(&["1.2.3.4"], &["::1"]);
+        assert_eq!(r.validate(), Ok(()));
     }
 
     #[test]

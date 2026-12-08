@@ -233,6 +233,13 @@ impl Enforcer for WfpEnforcer {
         netgate_wfp::check_target(&target).map_err(|e| e.to_string())
     }
 
+    fn admit(&mut self, rule: &Rule) -> Result<(), String> {
+        match &rule.app {
+            netgate_core::AppId::Service(n) => crate::winservice::check_rule_target(n),
+            _ => Ok(()),
+        }
+    }
+
     fn digest(&mut self, path: &str) -> Result<String, String> {
         match self.prepared.take() {
             Some((p, read)) if p == path => read,

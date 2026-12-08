@@ -899,6 +899,9 @@ mod tests {
         fn check(&mut self, _: &netgate_core::Rule) -> Result<(), String> {
             Ok(())
         }
+        fn admit(&mut self, _: &netgate_core::Rule) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::events::{Cause, EventLog, LoggedEvent};
 use crate::gate::{managed, Filters, Installed};
 use crate::journal::{self, Journal};
 use crate::pin::{PinProblem, Pins};
-use crate::rule::{AppId, Rule, RuleAction};
+use crate::rule::{AppId, Rule, RuleAction, RuleError};
 use crate::stats::{AppStat, Stats};
 use crate::transfer::{rule_key, MAX_RULES as MAX_IMPORT_RULES};
 use serde::{Deserialize, Serialize};
@@ -227,6 +227,9 @@ pub trait Enforcer {
     /// Whether the rule's application can be resolved, without adding a filter: for a rule that
     /// is stored while it is switched off.
     fn check(&mut self, rule: &Rule) -> Result<(), String>;
+    /// Why a new rule's application is certain never to be matched, as an error. Asked when a
+    /// rule is added or imported: stored rules are not judged again.
+    fn admit(&mut self, rule: &Rule) -> Result<(), String>;
     /// Which of our filters has this run-time id, if any.
     fn origin(&self, _filter_id: u64) -> Cause {
         Cause::Other
@@ -499,6 +502,21 @@ impl<E: Enforcer> Controller<E> {
         }
     }
 
+    /// Why `rule` could never match anything, as an error. `Add` refuses such a rule; an import
+    /// keeps it and says so, or one stale rule would make a whole backup impossible to restore.
+    fn can_ever_match(&mut self, rule: &Rule) -> Result<(), String> {
+        let mut r = rule.clone();
+        r.pin = None;
+        // An invalid rule is reported by whoever adds it.
+        if r.validate().is_err() {
+            return Ok(());
+        }
+        if !r.scope.can_match() {
+            return Err(RuleError::AddrFamilies.to_string());
+        }
+        self.enforcer.admit(&r)
+    }
+
     /// The one path for adding a rule: refuse unsupported, validate and store, enforce, roll back on failure.
     /// An allow rule is only applied while allow-list mode is active; otherwise it is just stored.
     ///
@@ -645,6 +663,8 @@ impl<E: Enforcer> Controller<E> {
         }
         let mut added: Vec<u64> = Vec::new();
         let mut skipped = 0usize;
+        let mut inert = 0usize;
+        let mut first_inert = None;
         for (i, mut rule) in rules.into_iter().enumerate() {
             // Add refuses a rule that is already over; an import must not slip one in (it would
             // hold a live filter, even a permit, until the next tick).
@@ -672,13 +692,20 @@ impl<E: Enforcer> Controller<E> {
                 continue;
             }
             // Checked after duplicates and expired rules were skipped: they add nothing.
+            let useless = self.can_ever_match(&rule).err();
             let done = if self.addresses_over(std::slice::from_ref(&rule)) {
                 Err(too_many_addresses())
             } else {
                 self.add_rule(rule, false, now)
             };
             match done {
-                Ok(id) => added.push(id),
+                Ok(id) => {
+                    added.push(id);
+                    if let Some(why) = useless {
+                        inert += 1;
+                        first_inert.get_or_insert_with(|| format!("rule {id}: {why}"));
+                    }
+                }
                 Err(e) => {
                     let mut stuck = 0usize;
                     for id in added.iter().rev() {
@@ -712,13 +739,16 @@ impl<E: Enforcer> Controller<E> {
                 }
             }
         }
-        Ok((
-            format!(
-                "imported {}, skipped {skipped} (duplicates), refused 0",
-                added.len()
-            ),
-            !added.is_empty(),
-        ))
+        let mut summary = format!(
+            "imported {}, skipped {skipped} (duplicates), refused 0",
+            added.len()
+        );
+        if let Some(first) = first_inert {
+            summary.push_str(&format!(
+                "; WARNING: {inert} of them match nothing at the moment ({first})"
+            ));
+        }
+        Ok((summary, !added.is_empty()))
     }
 
     /// `SetMode{allow_list}`: refuse without `confirm`, install, then wait for `ConfirmMode`.
@@ -982,7 +1012,10 @@ impl<E: Enforcer> Controller<E> {
             {
                 Response::err(too_many_addresses())
             }
-            Request::Add { rule } => match self.add_rule(rule, false, now) {
+            Request::Add { rule } => match self
+                .can_ever_match(&rule)
+                .and_then(|()| self.add_rule(rule, false, now))
+            {
                 Ok(id) => {
                     changed = true;
                     self.apps.forget_ruled(&self.cfg.rules, now);
@@ -990,7 +1023,10 @@ impl<E: Enforcer> Controller<E> {
                 }
                 Err(e) => Response::err(e),
             },
-            Request::AddPinned { rule } => match self.add_pinned(rule, now) {
+            Request::AddPinned { rule } => match self
+                .can_ever_match(&rule)
+                .and_then(|()| self.add_pinned(rule, now))
+            {
                 Ok(id) => {
                     changed = true;
                     self.apps.forget_ruled(&self.cfg.rules, now);
@@ -1141,6 +1177,76 @@ pub(crate) mod tests {
     use std::collections::BTreeSet;
     use std::io::Cursor;
 
+    #[test]
+    fn a_rule_that_could_never_match_is_refused_when_added() {
+        let mut c = ctl();
+        let mut inert = exe_rule(r"C:\a.exe");
+        inert.scope.remote_addr = vec!["1.2.3.4".parse().unwrap()];
+        inert.scope.local_addr = vec!["::1".parse().unwrap()];
+        let mut service = exe_rule(r"C:\a.exe");
+        service.app = AppId::Service("unmatchable".into());
+        for (rule, why) in [
+            (inert.clone(), "different IP versions"),
+            (service.clone(), "it would match nothing"),
+        ] {
+            // Allow rules too, although nothing is installed for them in block-list mode.
+            for action in [RuleAction::Block, RuleAction::Allow] {
+                let mut r = rule.clone();
+                r.action = action;
+                let (resp, changed) = c.handle(Request::Add { rule: r }, 0);
+                assert!(
+                    matches!(&resp, Response::Error { message } if message.contains(why)),
+                    "{resp:?}"
+                );
+                assert!(!changed);
+            }
+        }
+        assert!(c.cfg.rules.is_empty());
+        assert!(c.enforcer.live.is_empty());
+    }
+
+    #[test]
+    fn an_import_keeps_a_rule_that_matches_nothing_and_says_so() {
+        let mut c = ctl();
+        let mut service = exe_rule(r"C:\a.exe");
+        service.app = AppId::Service("unmatchable".into());
+        let (resp, changed) = c.handle(
+            Request::Import {
+                rules: vec![exe_rule(r"C:\b.exe"), service],
+            },
+            0,
+        );
+        assert_eq!(
+            resp,
+            Response::Ok {
+                message: "imported 2, skipped 0 (duplicates), refused 0; WARNING: 1 of them match nothing at the moment (rule 2: it would match nothing)".into()
+            }
+        );
+        assert!(changed);
+        assert_eq!(c.cfg.rules.len(), 2);
+    }
+
+    #[test]
+    fn a_stored_rule_that_could_never_match_is_left_alone() {
+        let mut inert = exe_rule(r"C:\a.exe");
+        inert.id = 1;
+        inert.scope.remote_addr = vec!["1.2.3.4".parse().unwrap()];
+        inert.scope.local_addr = vec!["::1".parse().unwrap()];
+        let mut service = exe_rule(r"C:\a.exe");
+        service.id = 2;
+        service.app = AppId::Service("unmatchable".into());
+        let mut cfg = Config {
+            next_id: 3,
+            rules: vec![inert, service],
+            ..Config::default()
+        };
+        cfg.validate().unwrap();
+        let mut c = Controller::new(cfg, Fake::default());
+        assert!(c.startup(0).is_empty());
+        assert_eq!(c.cfg.rules.len(), 2);
+        assert_eq!(c.enforcer.live, BTreeSet::from([1, 2]));
+    }
+
     #[derive(Default)]
     pub(crate) struct Fake {
         /// File contents' digest per path; a missing path cannot be read.
@@ -1225,6 +1331,12 @@ pub(crate) mod tests {
         }
         fn origin(&self, id: u64) -> Cause {
             self.origins.get(&id).copied().unwrap_or(Cause::Other)
+        }
+        fn admit(&mut self, rule: &Rule) -> Result<(), String> {
+            match &rule.app {
+                AppId::Service(n) if n == "unmatchable" => Err("it would match nothing".into()),
+                _ => Ok(()),
+            }
         }
         fn check(&mut self, _: &Rule) -> Result<(), String> {
             if self.fail_check {
@@ -2003,6 +2115,9 @@ pub(crate) mod tests {
                 Err("unused".into())
             }
             fn check(&mut self, _: &Rule) -> Result<(), String> {
+                Ok(())
+            }
+            fn admit(&mut self, _: &Rule) -> Result<(), String> {
                 Ok(())
             }
         }
