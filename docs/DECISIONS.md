@@ -1,14 +1,14 @@
 # Decisions (newest last)
 
-## D1 (2026-11-28): WFP over Windows Firewall COM
+## D1 - WFP over Windows Firewall COM (2026-11-28)
 What: enforce with WFP, own provider + sublayer. Why: clean ownership, non-persistent filters, net events.
 Reverse: swap the `wfp` crate for a COM-backed implementation behind the same trait; `core` is unaffected.
 Status: approved by the user on 2026-11-28.
 
-## D2 (2026-11-28): Toolchain pinned by `rust-toolchain.toml` (stable + rustfmt + clippy)
+## D2 - Toolchain pinned by `rust-toolchain.toml` (stable + rustfmt + clippy) (2026-11-28)
 Why: this machine has no rustup default, and CI uses the same file.
 
-## D3 (2026-11-28): M3 service, pipe and CLI scope
+## D3 - M3 service, pipe and CLI scope (2026-11-28)
 What: `netgate-service run` (elevated console process, not yet an SCM service) owns one WFP *dynamic* session; the CLI talks
 to it over `\.\pipe\netgate` (one JSON line per request, 64 KiB cap, `FILE_FLAG_FIRST_PIPE_INSTANCE`, remote clients
 rejected, DACL `D:P(A;;GA;;;SY)(A;;GA;;;BA)` = SYSTEM and Administrators only). Config lives in
@@ -20,7 +20,7 @@ persistent filters); the `%ProgramData%\netgate` folder uses inherited ACLs, M5'
 SYSTEM/Administrators; the expiry timer checks every 5 s.
 Reverse: delete `crates/service`, `crates/cli` and `core::proto`; `core` model and `wfp` stay valid.
 
-## D4 (2026-11-28): M4 desktop UI with egui/eframe, no tray yet
+## D4 - M4 desktop UI with egui/eframe, no tray yet (2026-11-28)
 What: `crates/ui` (`netgate-ui`) is an egui/eframe app. Pure logic (seen-app aggregation, log filter, bounded log buffer,
 remaining-time and row formatting, rule building) lives in `model.rs` without egui types and is unit tested; drawing is thin.
 All pipe calls run on one worker thread (std::thread + mpsc): `Events{after}` about every second, `List` every 3 s; the
@@ -33,7 +33,7 @@ gate connections; the log holds at most 2000 rows; the UI needs the same elevati
 built and unit tested but never run against the real service in this session.
 Reverse: delete `crates/ui`; `core::client` stays useful for the CLI.
 
-## D5 (2026-11-28): M5 install and autostart
+## D5 - M5 install and autostart (2026-11-28)
 What: PowerShell `scripts/install.ps1` and `uninstall.ps1` (both `-WhatIf`-capable, refuse without elevation). Autostart is a
 scheduled task running `netgate-service.exe run` at boot as SYSTEM, opt-in (`-Autostart`), not a Windows service.
 Why: the service is an ordinary console-style process; a scheduled task needs no SCM entry point code, is easy to remove
@@ -42,7 +42,7 @@ stops only processes running from it, and keeps the rules unless `-RemoveConfig`
 Fixes D3's open point: the config folder is now SYSTEM/Administrators only.
 Not done: signed installer, PATH entry, SCM service. Reverse: delete `scripts/`, run uninstall first.
 
-## D6 (2026-11-28): UI shows local time; tray icon still skipped
+## D6 - UI shows local time; tray icon still skipped (2026-11-28)
 What: the connection log shows local `HH:MM:SS`. `model::format_time(unix, utc_offset_secs)` and
 `model::offset_from_bias` are pure and unit tested; the offset comes from `GetTimeZoneInformation` (Bias plus the
 standard or daylight bias that currently applies), 0 if the call fails or on non-Windows. It is read when a batch of events
@@ -53,7 +53,7 @@ never return is worse than no tray. It could not be run or seen here (build/test
 Revisit with a tray hosted in its own thread/message loop or an eframe version that keeps updating hidden windows.
 Reverse: revert the PR; D4 behaviour (UTC log) returns.
 
-## D7 (2026-11-29): UI languages (en, vi), settings file, layout polish
+## D7 - UI languages (en, vi), settings file, layout polish (2026-11-29)
 What: `crates/ui/src/i18n.rs` holds one string table (`strings!` macro: key, English, Vietnamese) with `Lang`, `Key`, `tr`,
 `tr_fmt`; no egui types. Language setting is Auto / English / Tiếng Việt from a menu in the top bar. Auto reads the Windows
 display language with `GetUserDefaultUILanguage` (not the regional format); LANGID primary 0x2A gives Vietnamese, anything
@@ -68,7 +68,7 @@ status dot plus one line in the top bar, direction defaults to Out. Worker, poll
 Adding a language: one `Lang` variant plus one column in the table.
 Limits: layout was built and tested but not seen on screen in this session. Reverse: revert the PR.
 
-## D8 (2026-11-29): Import and export of the rule list
+## D8 - Import and export of the rule list (2026-11-29)
 What: `netgate_core::transfer` (std + serde_json, pure). `export_rules(&Config)` writes pretty JSON
 `{ "format": "netgate-rules", "version": 1, "rules": [...] }` with no ids, mode or `next_id`; expiry timestamps are exported
 as is. `import_rules(text, now)` accepts at most 1 MiB and 5000 rules, rejects unknown format/version, runs `Rule::validate` on
@@ -85,7 +85,7 @@ must be split. Imported rules are only as enforceable as `Add` ones (block + exe
 refused as a whole. Case-insensitive duplicate matching may skip a rule that differs only by case. No UI yet.
 Reverse: revert the PR; `core` model and config are untouched.
 
-## D9 (2026-11-29): Enforce rule scopes for exe block rules
+## D9 - Enforce rule scopes for exe block rules (2026-11-29)
 What: `core::rule::scope_conditions(&Scope, Family) -> Option<Vec<ScopeCondition>>` is the pure decision (no Windows): protocol
 tcp/udp gives IP protocol 6/17, `remote_port` gives one port (lo == hi) or an inclusive range, `remote_addr` gives an address
 condition. A remote address of the other IP family returns `None`, so that layer gets no filter at all (an IPv4 address adds
@@ -101,7 +101,7 @@ Limits: the WFP conditions were built and linted but NOT verified against a real
 in `docs/MANUAL_TEST_M3.md` before relying on them. A scoped rule whose family never matches (impossible today) adds no filter.
 Reverse: revert the PR; stored rules with a scope would then be refused again by `unsupported`.
 
-## D10 (2026-11-29): Allow-list mode (block by default) with a dead-man switch
+## D10 - Allow-list mode (block by default) with a dead-man switch (2026-11-29)
 What: implements `docs/ALLOWLIST_DESIGN.md` as approved (DNS port 53 for every app in v1, 60 second window, never on at boot
 by default). **The WFP part has never run on a real machine; only build, clippy and the pure unit tests ran.**
 - `core::Config.allow_list_at_start` (serde default false, `CONFIG_VERSION` stays 1, old files load). `Controller::startup`
@@ -165,25 +165,25 @@ Reverse: revert the PR.
 - Known and accepted: fixed permits (weight 4) sit above user block rules (weight 3), so a block rule cannot stop that app's loopback, DNS (port 53) or ICMPv6 while allow-list is on; the ICMPv6 permit has no ICMP-type condition (broader than neighbour discovery alone). Narrowing it needs a real-machine test of which ICMPv6 types the ALE layers see.
 - Round 2 of the review (all fixed): `allow_rules(now)` never grants an expired rule that is only kept because its filter delete failed; import duplicate detection ignores such dying rules; `status` and a repeated enable say "reverting" instead of pointing at `netgate confirm` once the deadline has passed; the service appends (never overwrites) filter ids of an allow rule and retries leftover allow-rule filters on the next enter.
 
-### D12: UI for allow-list mode
+## D12 - UI for allow-list mode
 - `Response::State` gained `pending_secs: Option<u64>` (`#[serde(default)]`, so old clients still parse it); the UI counts down locally between 3 s polls, the service stays the authority.
 - UI: Mode panel (enter via warning dialog with an "I understand" checkbox, then a Keep button with countdown; leave button), rule form can add Allow rules, service messages for enter/confirm are translated.
 - Not verified: the UI against a real service in allow-list mode (needs the E2E/manual run), visual layout.
 
-### D11: E2E script and two bugs it found
+## D11 - E2E script and two bugs it found
 - `scripts/e2e.ps1` (elevated, local-only: blocks a private copy of curl.exe against a 127.0.0.1 server, dynamic WFP session; allow-list phase only with `-IncludeAllowList`). Report: `target/e2e/report.txt`.
 - Fix: the service pipe server now uses `sync_all` (FlushFileBuffers) before `DisconnectNamedPipe`; `File::flush` is a no-op and the client lost the reply.
 - Fix: `list_filters` enumerates without a template (provider key without layer key is rejected) and filters by our provider key in code, so other providers' filters are never listed or removed.
 - Not verified: the E2E run itself needs the user to start it from an elevated shell.
 Reverse: revert the PR.
 
-### D13: IPC limits (Codex review findings 2 and 6)
+## D13 - IPC limits (Codex review findings 2 and 6)
 - Reply size: the client accepts a reply line up to `MAX_REPLY` (4 MiB) while requests stay at 64 KiB (`MAX_LINE`); 500 events could pass 64 KiB. The worst case List (5000 rules) and Events (500) fit; the service still replaces anything above the limit by a short error.
 - Stuck client: each connection has a 5 s deadline. A watchdog thread calls `CancelIoEx` on the pipe repeatedly after it, so a client that never sends a newline, never reads the reply or never closes cannot block `panic` for others. `FlushFileBuffers` (not cancellable in a known way) was replaced by "write the reply, then read until the client closes its end", which keeps the reply from being discarded by `DisconnectNamedPipe`.
 - Not verified on a real service: the E2E has a new stuck-client check; needs an elevated run.
 Reverse: revert the PR.
 
-### D14: removal order fixes (Codex review findings 1, 3, 4, 5)
+## D14 - removal order fixes (Codex review findings 1, 3, 4, 5)
 - `panic` (`Engine::remove_all`): block filters (block-all, block rules) are deleted first and all attempted; permits and allow rules are deleted only if every block filter is gone, so a failed delete can no longer leave block-all standing without its DNS/DHCP/loopback permits. Filters report their explicit weight (`FilterInfo::weight`) for this.
 - `Remove`: the filter is deleted FIRST; on failure the rule stays listed and the error says "NOT removed" (retry works). Previously the rule left the config and the live filter became untracked.
 - `Import` rollback: a rule whose filter cannot be deleted stays listed and the config is saved; the error says the rollback is incomplete. Ids are reused only when every rollback succeeded.
@@ -191,7 +191,7 @@ Reverse: revert the PR.
 - Not verified on real WFP (delete failures cannot be provoked in the E2E).
 Reverse: revert the PR.
 
-### D15: fixes from the second review round (subagent, Claude)
+## D15 - fixes from the second review round (subagent, Claude)
 - Pipe server: a failed `ConnectNamedPipe` now disconnects and sleeps 50 ms (an ERROR_NO_DATA pipe no longer makes the service spin and never serve `panic` again).
 - Deadlines are per phase: 2 s to receive the request line, 5 s to take the reply; handling a request is never cancelled (a slow `import` still gets its reply). One mutex guards the phase and the `CancelIoEx` call, so a cancel can never reach the next client.
 - Client retries a busy pipe for ~10 s (was ~5 s), longer than a stuck client can hold it, so `panic` does not fail with "service is busy".
@@ -200,13 +200,13 @@ Reverse: revert the PR.
 - Not verified on a real service.
 Reverse: revert the PR.
 
-### D16: private data folder and strict rule parsing
+## D16 - private data folder and strict rule parsing
 - `%ProgramData%\netgate` is created with a protected DACL (SYSTEM and Administrators full control, inherited by `config.json`). An existing folder is adopted only when SYSTEM or Administrators own it (otherwise the service refuses to start and tells the user to delete it), then the same DACL is applied. Reason: whoever can edit `config.json` can enable allow-list at start or change rules, and a standard user could pre-create the folder or a temp file.
 - `Rule` and `Scope` use `deny_unknown_fields`: a typo such as `scop` or `remote_prt` is now an error instead of a silently wider rule (applies to the pipe, import files and `config.json`). `Config` itself stays lenient: a misspelt `allow_list_at_start` falls back to the safe default, and failing to start would leave the machine unprotected.
 - E2E checks the folder ACL with `icacls`. Not verified: an attacker-pre-created folder (refusal path) and a non-elevated run.
 Reverse: revert the PR.
 
-### D17: leftovers of the second review
+## D17 - leftovers of the second review
 - Requests may be up to `MAX_REQUEST` (4 MiB, the service reads with it) so an import of the maximum 5000 rules passes the pipe; `MAX_LINE` (64 KiB) remains only for `read_line_limited`. The CLI import check uses `MAX_REQUEST`.
 - `events` without a cursor (`after == 0`) returns the NEWEST 500 events, later calls page forward.
 - A config that cannot be loaded is renamed to `config.json.bad` and the service starts with the default config and a warning (running unprotected is worse than losing the rules). Rules that were stored but not enforced at start are reported by `status` ("WARNING: N stored rule(s) were NOT enforced").
@@ -214,7 +214,7 @@ Reverse: revert the PR.
 - Not done here: UI restart/busy handling (combined with the UI/UX review).
 Reverse: revert the PR.
 
-### D18: UI safety and connection handling (from docs/UI_UX_REVIEW.md)
+## D18 - UI safety and connection handling (from docs/UI_UX_REVIEW.md)
 - `Response::State` carries `instance` (service start time, `#[serde(default)]`); the worker resets its event cursor and the log when it changes, so a restart between two polls no longer hides the new service's events.
 - A busy service ("service is busy", "closed the connection") is transient: no Disconnected flash, no log wipe. A real disconnect clears mode, rules and the countdown (stale values are never shown as live), shows a wrapped banner with the start instructions, and disables the mode panel, the add form and PANIC.
 - PANIC asks for confirmation (it deletes every rule; the dialog states how many; Enter confirms, Esc cancels). Remove needs a second click within 4 s. Buttons wait while a command is in flight (no duplicate commands) and a "Working..." line shows. Esc closes the allow-list dialog. Enter submits the add form; the form is cleared only when the service accepted the rule. Notices fade after 10 s. Adding an Allow rule in block-list mode warns that it does nothing yet.
@@ -222,33 +222,33 @@ Reverse: revert the PR.
 - Verified only by unit tests and a 6 s smoke start; not looked at on screen.
 Reverse: revert the PR.
 
-### D19: log rows become rules (UI)
+## D19 - log rows become rules (UI)
 - Each log row has an Action cell: a Block button (outbound, permanent, same as the new-apps list) or "has a rule" when the exe already has one; rows without a known app have neither. Right-click on the app cell: use in the add-rule form, copy path, allow (outbound). Allow only takes effect in allow-list mode (the add form warns about it; the menu item does not).
 - Not verified on screen; only unit test for `ruled_exes` and a 6 s smoke start.
 Reverse: revert the PR.
 
-### D20: UI tables and colours
+## D20 - UI tables and colours
 - Rules and Log tables are virtualised (`ScrollArea::show_rows`, fixed row height) with fixed-width columns; the app and remote columns truncate (full text on hover), so Expires, Action and Remove stay on screen with long paths and thousands of rows. No new dependency (no `egui_extras`).
 - The log app cell uses `Sense::click`, otherwise the right-click menu added in D19 would not react to clicks.
 - Colours: text colours depend on the theme (`red(ui)`, `green(ui)`), filled buttons use darker fills with white text.
 - Not verified on screen (needs a running service for filled tables); unit tests and a 6 s smoke start only.
 Reverse: revert the PR.
 
-### D21: fixes found by running the real UI against a real service
+## D21 - fixes found by running the real UI against a real service
 - A release build of `netgate-ui` opened a console window next to the UI (missing `windows_subsystem = "windows"`); it is now a GUI program in release builds (debug builds keep the console for logs).
 - Table cells are left-aligned with fixed widths (`sized`) and narrower columns: with the 380 px left panel the log table was wider than the central panel and the Action column ("has a rule") was cut off.
 - Observed in the real run (elevated service, private config, one private curl copy, dynamic WFP session): connected state, rules table with truncated long paths, log rows with real drop events (also other apps' drops, shown as `?`), the right-click menu, the PANIC dialog ("DELETES all 3 rule(s)"), the disconnected banner with locked controls. Net events are NOT reported for loopback (127.0.0.1) traffic but are for the machine's LAN address, which explains the empty `events` in the first E2E.
 - Not verified on screen: the log table after the layout fix, the allow-list dialog and countdown. UI automation limit: posted window messages (PostMessage) are accepted by a non-elevated egui window but were ignored by the elevated one, and real input would take over the user's mouse, so the clicking part of the run was not repeated.
 Reverse: revert the PR.
 
-### D22: headless UI tests and snapshots
+## D22 - headless UI tests and snapshots
 - `crates/ui` has `egui_kittest` (dev-dependency, `wgpu` feature) tests in `render_tests` (main.rs): they draw every screen (rules, log, PANIC and allow-list dialogs, pending allow-list, disconnected; English and Vietnamese; 1100x700 and the minimum 820x480) with fake state and a detached worker, and assert that no button or text field sticks out sideways. No window, service, mouse, focus or admin rights; they run in `cargo test` on CI (CPU only).
 - PNG snapshots: `NETGATE_UI_SNAPSHOTS=<dir> cargo test -p netgate-ui render_tests -- --test-threads=1` writes one PNG per screen (needs a GPU adapter; several wgpu devices in parallel crash, hence one thread). The harness has no system fallback font, so glyphs such as the language arrow draw as boxes there (`allow_missing_glyphs`); the real app is not affected.
 - Bugs found with it and fixed: the log table's Action button stuck out at 820 px (columns now share the remaining width and the left panel gives way in a small window); table headers did not line up with their rows (each cell now reserves its full width); Vietnamese "Hành động" and "Hết hạn" columns pushed their neighbours (wider columns, truncating labels).
 - Trade-off: at the minimum window width the app column of the rules table is short (full path on hover).
 Reverse: revert the PR.
 
-### D23: third review round (Codex + subagents): installer, pipe client, config trust, docs
+## D23 - third review round (Codex + subagents): installer, pipe client, config trust, docs
 - Installer: re-running upgrades in place (stops the task and netgate processes from the install folder first); the ACL of the program and data folders is REPLACED (not just added to) and children are reset to inherit; an existing folder must be owned by SYSTEM/Administrators and not be a link; `InstallDir` must end in `netgate`; the autostart task runs on battery and is not stopped when unplugged (otherwise unplugging a laptop silently removed every filter), logs to `%ProgramData%\netgate\service.log`, and a Start menu shortcut starts the UI elevated. `-WhatIf` no longer prints success messages.
 - Uninstaller: deletes only a folder with the `.netgate-install` marker, compares paths literally (no wildcard `-like`), waits for the processes, removes the shortcut.
 - Pipe client: opens with identification-level impersonation and, before sending, checks that the process serving the pipe is SYSTEM or elevated (fail-open when it cannot be determined, so `panic` always gets through). A local user could otherwise pre-create `\.\pipe\netgate` while the service is down and spoof replies or capture an administrator token.
@@ -259,7 +259,7 @@ Reverse: revert the PR.
 - Docs brought up to date: README (status, UI section, tests section, import limit), INSTALL (release zip, upgrade, elevation, log), DESIGN, BRIEF, ALLOWLIST_DESIGN, MANUAL_TEST_M2/M3.
 Reverse: revert the PR.
 
-### D24: UI and import leftovers of the third review
+## D24 - UI and import leftovers of the third review
 - `Response::State` carries `warning` (`#[serde(default)]`): stored rules not enforced at start, an allow-list revert in progress or failing. The UI shows it as a persistent line under the top bar (before, a service that failed to enforce rules still looked "Connected" with "Active rules").
 - A failed result (PANIC, refused change) stays on screen until the next result replaces it; only success messages fade after 10 s.
 - The allow-list countdown is counted with the monotonic clock from the seconds the service reported, so a wall-clock step cannot make it rise or jump.
@@ -269,17 +269,17 @@ Reverse: revert the PR.
 - Not done: names for the Remove/Block buttons per row, a warning when the window is closed during the countdown, the layout shift of the notice line, a stale allow rule making `enter_allow_list` fail (fails safe and says so), partly failed `panic` leaving rules listed.
 Reverse: revert the PR.
 
-### D25: install-test.ps1 helper name
+## D25 - install-test.ps1 helper name
 - The first real run of `scripts/install-test.ps1` failed because its report helper was called `R`, an alias of `Invoke-History` in PowerShell (aliases win over functions). Renamed to `Rep`. Lesson: never name script helpers with 1-2 letters (`R`, `L`, `Lp` hit aliases or look like them).
 Reverse: revert the PR.
 
-### D26: first real runs of the third-round fixes (reports read from the machine)
+## D26 - first real runs of the third-round fixes (reports read from the machine)
 - `scripts/install-test.ps1`: 18 of 19 checks passed (WhatIf changes nothing, refusals, binaries and marker, ACL replaced including a stray Users:Modify entry, inherited ACL on the binary, run-as-admin shortcut, upgrade over a running service, junction as config folder refused, uninstall refuses an unmarked folder, WhatIf and real uninstall). The one failure was a test bug: the assertion "no Users in the data folder ACL" also matched the path `C:\Users\...` printed by `icacls`; the path is now removed from the text first. Not run: the scheduled task (`-Autostart`) and its log.
 - `scripts/e2e.ps1 -IncludeAllowList`: 34 of 35 passed, including the new pipe-client server check (the CLI works against the service), a stuck client not blocking others, the whole allow-list phase and the expiry test run in parallel with the other tests. The one failure was the same `C:\Users\...` regex mistake.
 - Correction to D21: net events WERE reported for loopback traffic (drops for 127.0.0.1 appeared in this run). The empty `events` of the first run was a timing effect (events are delivered in batches); the README and MANUAL_TEST_M3 no longer claim that Windows skips loopback.
 Reverse: revert the PR.
 
-### D27: slower polling while the UI is minimised (request from the diskwatch session)
+## D27 - slower polling while the UI is minimised (request from the diskwatch session)
 - Asked: one persistent pipe connection in the worker. NOT done, on purpose: the service has ONE pipe instance (`CreateNamedPipeW` with 1 instance) and drops a client that sends nothing for 2 s (D15). A kept-open UI connection would be cut after 2 s, or, if it kept talking, would hold the only instance so `netgate panic` from the CLI gets "service is busy". Serving several clients at once needs a multi-instance server with a thread per client, a new security-critical design that must not be a side effect of a polling tweak.
 - Cost of the current design: about 1.3 local connections per second, each a few hundred microseconds plus the server check (`GetNamedPipeServerProcessId`, token query). It is a deliberate trade for the emergency path; the check still runs on every connection, so a fake server is detected at every request, not just at connect time.
 - Done instead: while the window is minimised the worker polls the list every 15 s and events every 5 s (3 s and 1 s otherwise); the pace is read once per second, so restoring the window pulls the next poll in at once (`worker::polls`, `clamp_next`, `App::set_idle`). Events lose nothing: the service keeps the last 2000.
@@ -287,7 +287,7 @@ Reverse: revert the PR.
 - Not verified on a real minimised window (needs the egui `minimized` viewport flag to be reported on minimise; the unit tests cover the logic only). Server push of events was not attempted for the same single-instance reason.
 Reverse: revert the PR.
 
-### D28: fourth review round, part 1 (installer, pipe client, CI and release, public files)
+## D28 - fourth review round, part 1 (installer, pipe client, CI and release, public files)
 - `install.ps1`: an upgrade restarts the autostart task if it was running, with or without `-Autostart` (before, upgrading without the flag left the machine unprotected until the next boot); `icacls /reset` no longer follows links (`/L`).
 - Pipe client: a pipe whose creating process no longer exists (`OpenProcess` fails with "invalid parameter") is now refused; access-denied and other unknowns still fail open so `panic` always gets through. A fake server can hand its pipe to another process and exit.
 - Config folder moved aside as `netgate.untrusted.<secs>.<nanos>.<pid>` (not guessable).
@@ -298,14 +298,14 @@ Reverse: revert the PR.
 - Not verified: the new release workflow has never run (needs a tag); the audit job and the licence step run for the first time in CI.
 Reverse: revert the PR.
 
-### D29: fourth review round, part 2 (core and CLI)
+## D29 - fourth review round, part 2 (core and CLI)
 - `Add` of a rule whose end time is already past is refused ("rule has already expired") instead of answering "added" and removing it at the next tick.
 - `State.warning` also reports: the last PANIC did not finish (some listed rules may have lost their filters; cleared by a PANIC that succeeds) and an allow-list mode that was asked for at start but could not be entered (a stale allow rule whose exe is gone makes `enter_allow_list` fail safely; before, only the service console said so).
 - CLI: arguments are read lossily (`args_os`), so a non-Unicode argument no longer panics; words after a complete command (`netgate remove 3 4`, `netgate status x`) are an error.
 - Reviewed and left: the controller mutex under a slow import (the single pipe instance is the real bottleneck; the canonicalize stall is now bounded, D28).
 Reverse: revert the PR.
 
-### D30: fourth review round, part 3 (UI)
+## D30 - fourth review round, part 3 (UI)
 - Events are fetched in up to four pages per poll while a page is full (500): a burst or the slow pace of a minimised window no longer pushes events out of the service's 2000-event log. This corrects D27, which claimed that slower polling "loses nothing" (it could, for more than 2000 events between two polls).
 - The per-row buttons have accessible names that include the row ("Remove 3 C:\...", "Block C:\..."), so a screen reader can tell them apart.
 - Closing the window while allow-list mode waits for confirmation asks first ("Keep the window open" / "Close anyway"): the service still reverts by itself and the user would lose the Keep button; the text names `netgate confirm` as the way to keep it without the UI.
@@ -573,4 +573,11 @@ Reverse: revert the PR.
 - A rule whose remote addresses are all of one IP version and whose local addresses are all of the other is refused.
 - `add` refuses both, for block and allow rules. `import` keeps such rules and warns: an export of an older config must stay restorable, and a service may be installed after the restore. They are not part of `Rule::validate`, and stored rules are not judged again: a config written by an older version loads unchanged, and removing or changing the service later does not remove its rule.
 - Not an option: such a rule had no effect at all, while the program reported it as added.
+Reverse: revert the PR.
+
+## D58 - Agent rules brought up to date
+- `AGENTS.md` now also covers: the whole layout (`crates/ui`, `packaging/`, `scripts/`), `scripts/check.ps1` and `--locked` in the build commands, test isolation, secrets, commits, the Vietnamese PR body with **Đã kiểm chứng** / **Chưa kiểm chứng**, worktrees, cleaning up after a merge, the CI jobs and the decision log format. It follows a draft of common agent rules, adjusted to what this repository really does (for example: no check is required by branch protection).
+- The long description of what the UI layout tests cover moved to `docs/UI_TESTING.md`; `AGENTS.md` keeps the rules.
+- One heading format in this log: `## D<number> - title` (the date of D1 to D10 moved to the end of the title); `###` only for an addendum.
+- `.github/pull_request_template.md` has the same Vietnamese sections as the rule.
 Reverse: revert the PR.
