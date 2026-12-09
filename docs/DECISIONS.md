@@ -17,7 +17,7 @@ Refused on purpose until safe: allow rules, allow-list mode (needs fixed DHCP/DN
 first), package/service rules, protocol/port/address scopes. Panic also clears the stored rules.
 Known gaps: a dynamic session means filters vanish when the service stops (safe, but protection ends with it; M5 decides on
 persistent filters); the `%ProgramData%\netgate` folder uses inherited ACLs, M5's installer must tighten it to
-SYSTEM/Administrators; the expiry timer checks every 5 s.
+SYSTEM/Administrators; the expiry timer checks every 5 s (every 1 s since D10).
 Reverse: delete `crates/service`, `crates/cli` and `core::proto`; `core` model and `wfp` stay valid.
 
 ## D4 - M4 desktop UI with egui/eframe, no tray yet (2026-11-28)
@@ -26,7 +26,7 @@ remaining-time and row formatting, rule building) lives in `model.rs` without eg
 All pipe calls run on one worker thread (std::thread + mpsc): `Events{after}` about every second, `List` every 3 s; the
 UI thread never touches the pipe. The pipe client moved to `netgate_core::client::call` (std only), shared with the CLI.
 Why egui: one pure-Rust dependency tree, no WebView or extra toolchain, immediate mode fits polled state.
-Skipped on purpose: tray icon (`tray-icon` needs its own menu-event pump next to winit and a hide-to-tray window policy;
+Skipped on purpose (the tray icon came later as an optional setting, D43): tray icon (`tray-icon` needs its own menu-event pump next to winit and a hide-to-tray window policy;
 fragile on Windows and not worth the risk now), local time (log shows UTC), persisting UI settings.
 Limits: only block rules exist in the service, so "Ứng dụng mới" lists apps seen in events that have no rule, it does not
 gate connections; the log holds at most 2000 rows; the UI needs the same elevation as the CLI to open the pipe; it was
@@ -47,7 +47,7 @@ What: the connection log shows local `HH:MM:SS`. `model::format_time(unix, utc_o
 `model::offset_from_bias` are pure and unit tested; the offset comes from `GetTimeZoneInformation` (Bias plus the
 standard or daylight bias that currently applies), 0 if the call fails or on non-Windows. It is read when a batch of events
 arrives and applied to that batch (only matters for a DST switch while the UI is open).
-Tray: not added. `tray-icon` menu events would need handlers waking eframe, and eframe/winit does not reliably run `update`
+Tray: not added (superseded by D43: the icon exists as an optional setting, off by default). `tray-icon` menu events would need handlers waking eframe, and eframe/winit does not reliably run `update`
 for a hidden window, so "Hiện cửa sổ" could not be guaranteed to bring the window back; hide-to-tray with a window that may
 never return is worse than no tray. It could not be run or seen here (build/test only), so no half-working code was added.
 Revisit with a tray hosted in its own thread/message loop or an eframe version that keeps updating hidden windows.
@@ -59,7 +59,7 @@ What: `crates/ui/src/i18n.rs` holds one string table (`strings!` macro: key, Eng
 display language with `GetUserDefaultUILanguage` (not the regional format); LANGID primary 0x2A gives Vietnamese, anything
 else or any failure gives English (`lang_from_langid` is pure and tested). Known service messages (`rule N added`, `no rule with
 id N`, the refusal texts) are translated by `i18n::localize_service`; unknown ones are shown raw. The left panel's maximum width
-is capped so the central area keeps about 360 px, and the top bar lays PANIC out first so the status text can never cover it. The choice is stored in `%APPDATA%\netgate\ui.json` (`settings.rs`, temp file + rename
+is capped so the central area keeps about 480 px (360 px at first, changed in D22), and the top bar lays PANIC out first so the status text can never cover it. The choice is stored in `%APPDATA%\netgate\ui.json` (`settings.rs`, temp file + rename
 like `core::config`); a missing or corrupt file means Auto, a failed save is ignored (D4's "persisting UI settings" skip is lifted
 for this one setting). Known English errors from `netgate_core::client` are matched by `i18n::known_error` and shown translated;
 unknown ones show the raw text behind a localized "Error" prefix. Core and service strings are unchanged.
@@ -165,17 +165,17 @@ Reverse: revert the PR.
 - Known and accepted: fixed permits (weight 4) sit above user block rules (weight 3), so a block rule cannot stop that app's loopback, DNS (port 53) or ICMPv6 while allow-list is on; the ICMPv6 permit has no ICMP-type condition (broader than neighbour discovery alone). Narrowing it needs a real-machine test of which ICMPv6 types the ALE layers see.
 - Round 2 of the review (all fixed): `allow_rules(now)` never grants an expired rule that is only kept because its filter delete failed; import duplicate detection ignores such dying rules; `status` and a repeated enable say "reverting" instead of pointing at `netgate confirm` once the deadline has passed; the service appends (never overwrites) filter ids of an allow rule and retries leftover allow-rule filters on the next enter.
 
-## D12 - UI for allow-list mode
-- `Response::State` gained `pending_secs: Option<u64>` (`#[serde(default)]`, so old clients still parse it); the UI counts down locally between 3 s polls, the service stays the authority.
-- UI: Mode panel (enter via warning dialog with an "I understand" checkbox, then a Keep button with countdown; leave button), rule form can add Allow rules, service messages for enter/confirm are translated.
-- Not verified: the UI against a real service in allow-list mode (needs the E2E/manual run), visual layout.
-
 ## D11 - E2E script and two bugs it found
 - `scripts/e2e.ps1` (elevated, local-only: blocks a private copy of curl.exe against a 127.0.0.1 server, dynamic WFP session; allow-list phase only with `-IncludeAllowList`). Report: `target/e2e/report.txt`.
 - Fix: the service pipe server now uses `sync_all` (FlushFileBuffers) before `DisconnectNamedPipe`; `File::flush` is a no-op and the client lost the reply.
 - Fix: `list_filters` enumerates without a template (provider key without layer key is rejected) and filters by our provider key in code, so other providers' filters are never listed or removed.
 - Not verified: the E2E run itself needs the user to start it from an elevated shell.
 Reverse: revert the PR.
+
+## D12 - UI for allow-list mode
+- `Response::State` gained `pending_secs: Option<u64>` (`#[serde(default)]`, so old clients still parse it); the UI counts down locally between 3 s polls, the service stays the authority.
+- UI: Mode panel (enter via warning dialog with an "I understand" checkbox, then a Keep button with countdown; leave button), rule form can add Allow rules, service messages for enter/confirm are translated.
+- Not verified: the UI against a real service in allow-list mode (needs the E2E/manual run), visual layout.
 
 ## D13 - IPC limits (Codex review findings 2 and 6)
 - Reply size: the client accepts a reply line up to `MAX_REPLY` (4 MiB) while requests stay at 64 KiB (`MAX_LINE`); 500 events could pass 64 KiB. The worst case List (5000 rules) and Events (500) fit; the service still replaces anything above the limit by a short error.
@@ -538,7 +538,7 @@ Reverse: revert the PR.
 
 ## D54 - UI layout checks against the visible area
 
-- The layout check of `render_tests` compares every button, text field, check box, radio button and combo box with the clip area of its panel or scroll area and with the scroll bars, not only with the window width; controls of dialogs must also be wholly visible vertically.
+- The layout check of `render_tests` compares every button, text field, check box, radio button, combo box and spin button with the clip area of its panel or scroll area and with the scroll bars, not only with the window width; controls of dialogs must also be wholly visible vertically.
 - `scenes` lists the screens and dialogs; they are checked in both languages at 820x480, 960x600, 1100x700 and 1920x1080, and at the smallest and default size also in the light theme and at scale 1.5. A very full window (2000 log rows, 500 programs, 400 rules, huge counts) has its own test.
 - Found and fixed: with ids of six digits the Remove button of the rules table reached under the scroll bar. The id column now grows with the longest id.
 - Segoe UI is read once per process (`install_fonts` read the file for every test context).

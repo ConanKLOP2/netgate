@@ -13,7 +13,7 @@ bằng Windows Filtering Platform (WFP).
 
 ## Hiện làm được gì
 
-- Chặn **một file exe** theo chiều ra, vào hoặc cả hai (IPv4 và IPv6), vĩnh viễn hoặc tạm thời (N phút).
+- Chặn **một file exe** theo chiều ra (`--out`, mặc định), vào (`--in`) hoặc cả hai (`--both`), IPv4 và IPv6, vĩnh viễn hoặc tạm thời (`--minutes N`).
 - Mọi filter thuộc provider và sublayer riêng của netgate, nên gỡ bỏ không đụng đến luật của Windows Firewall hay phần mềm khác.
 - Nút **panic** xóa toàn bộ filter của netgate. Filter nằm trong phiên WFP *dynamic*: dừng service hoặc khởi động lại máy là filter biến mất.
 - CLI `netgate` (`status`, `list`, `add`, `remove`, `pin`, `apps`, `group`, `blocklist`, `stats`, `log`, `mode`, `confirm`, `panic`, `events`, `export`, `import`) và giao diện egui (xem mục **Giao diện**).
@@ -105,11 +105,12 @@ Chặn **mọi ứng dụng** kết nối tới/từ các địa chỉ trong m�
 netgate blocklist update ads https://example.com/list.txt                       # chỉ xem: SHA-256, số địa chỉ thêm/bớt
 netgate blocklist update ads https://example.com/list.txt --sha256 <hex> --yes  # áp dụng đúng nội dung vừa xem
 netgate blocklist list
-netgate blocklist off ads
+netgate blocklist off ads                                                       # tắt (giữ danh sách)
+netgate blocklist on ads                                                        # bật lại
 netgate blocklist remove ads --yes
 ```
 
-- Tải bằng chính CLI (không phải service), **chỉ HTTPS**, kiểm chứng chỉ của Windows. SHA-256 bảo đảm nội dung áp dụng là nội dung đã xem; **không** kiểm chữ ký số của danh sách.
+- Nguồn là URL HTTPS hoặc một file cục bộ. URL được tải bằng chính CLI (không phải service), **chỉ HTTPS**, kiểm chứng chỉ của Windows. SHA-256 bảo đảm nội dung áp dụng là nội dung đã xem; **không** kiểm chữ ký số của danh sách.
 - Không tự cập nhật: muốn mới thì chạy lại `update`.
 - Để danh sách không cắt mạng: địa chỉ nội bộ, loopback, link-local, multicast bị bỏ qua; mục rộng hơn /8 (IPv4) hoặc /16 (IPv6) bị bỏ qua; danh sách phủ quá một phần tư IPv4 (hoặc một phần tám vùng IPv6 công cộng `2000::/3`) bị từ chối. Blocklist **không chặn kết nối đi ra tới cổng 53**, nên phân giải tên thường vẫn chạy kể cả khi danh sách chứa máy chủ DNS đang dùng (DNS mã hóa DoH/DoT tới máy chủ nằm trong danh sách thì vẫn bị chặn; chiều vào bị chặn ở mọi cổng); loopback và địa chỉ nội bộ không chặn được. DHCP unicast tới máy chủ có địa chỉ công cộng nằm trong danh sách vẫn bị chặn.
 - Tối đa 2 MiB và 10000 mục mỗi danh sách; mọi luật cộng lại tối đa 20000 địa chỉ. `netgate export` không xuất blocklist (tải lại từ nguồn). Danh sách tên miền (kể cả dạng file hosts) không dùng được: WFP lọc theo địa chỉ.

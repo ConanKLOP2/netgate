@@ -17,8 +17,8 @@ the app retries and works. WFP never lets us hold a connection while asking, so 
    - loopback (`FWP_CONDITION_FLAG_IS_LOOPBACK`) at all four layers (our own pipe is local IPC and does not need it, but
      every local service does);
    - DHCPv4 (UDP remote 67 / local 68, outbound; the reply at RECV_ACCEPT local port 68) and DHCPv6 (UDP 546/547);
-   - DNS: UDP and TCP remote port 53, outbound, any app (a `Dnscache`-service-SID-only permit is stricter but unverified;
-     decision to take at implementation time, see open questions);
+   - DNS: UDP and TCP remote port 53, outbound, any app (v1 decision, D10; a `Dnscache`-service-SID-only permit would be
+     stricter but was not built);
    - ICMPv6 (neighbour discovery and router advertisements; without it IPv6 breaks even for allowed apps);
 3. **User allow rules** (exe, service or package, with the scopes of D9 and D37) above the block-all. Block rules stay and sit above allow rules for the
    same app, so an explicit block wins.
@@ -43,7 +43,7 @@ Firewall block can still override our permits (already a documented limitation).
 6. **The wfp layer (`Engine::enter_allow_list`) refuses to enable it when the fixed-permit list is empty** (the controller cannot see the permits; D10 deviation).
 
 ## Protocol and code changes (for the implementation PR)
-- `Request::SetMode { mode, confirm }` and `Request::ConfirmMode`; `Response` unchanged.
+- `Request::SetMode { mode, confirm }` and `Request::ConfirmMode`; `Response::State` gained `pending_secs` (D12).
 - `Controller`: pending-confirmation state with a deadline, `tick` reverts on expiry; transitions are pure and unit-tested
   (enable -> confirm, enable -> timeout, enable -> panic, enable twice, confirm without pending, stop while pending).
 - `Enforcer` gains `enter_allow_list()` and `leave_allow_list()`; the WFP implementation adds/removes the block-all and
@@ -52,12 +52,12 @@ Firewall block can still override our permits (already a documented limitation).
   (documented in `list` output).
 - CLI `netgate mode allow_list --yes`, `netgate confirm`; the UI shows a Keep button with a countdown (D12).
 
-## Open questions for the user
+## Questions put to the user (all three approved, D10)
 1. OK with DNS permitted for every app (port 53) instead of only the DNS client service? (Proposal: yes for v1.)
 2. OK that the first connection of a new app always fails in this mode? (WFP cannot hold it.)
 3. 60 second confirmation window: enough?
 
-## Manual test plan (when implemented; run on a VM or with a second way in, e.g. a phone hotspot)
+## Manual test plan (now in MANUAL_TEST_ALLOWLIST.md; run on a VM or with a second way in, e.g. a phone hotspot)
 1. Enable without confirming: after 60 s the network must return by itself.
 2. Enable and confirm: allowed app works, another app does not, DHCP renew and DNS lookups still work, IPv6 ping to the router works.
 3. Kill the service window: everything returns immediately.

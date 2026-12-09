@@ -89,5 +89,5 @@ See `docs/BRIEF.md` (goal, milestones), `docs/DESIGN.md`, `docs/DECISIONS.md` (l
 - Jobs: `check`, `msi`, `audit` (ci.yml) and `e2e` (e2e.yml), all behind a `changes` job (`.github/needs-build.sh`): a change of documentation only skips
   the heavy jobs at the job level (D55), so the run still reports and a skipped job is not red. There is no workflow-level `paths` filter.
   No check is required by branch protection (that setting is the owner's).
-- A newer push to a PR cancels its older run; runs on `master` are kept and are the only ones that save caches. Actions are pinned by commit sha;
+- A newer push to a PR cancels its older run; runs on `master` are kept and, with tag runs of `release.yml`, are the only ones that save caches. `release.yml` (tag `v*` or manual) builds, tests and publishes the release; it is not part of PR checks. Actions are pinned by commit sha;
   jobs run on GitHub-hosted runners.

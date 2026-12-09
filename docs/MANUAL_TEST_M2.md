@@ -8,7 +8,7 @@ Touches the real Windows Filtering Platform of this machine. Do not run without 
 - Blocks exactly **one** exe, outbound only, at most 300 seconds. Pick a harmless app (e.g. a spare browser), never
   `svchost.exe`, `System`, or the terminal you are running this in.
 - If anything looks wrong: close the console window; the filters are gone at once. (`Engine::remove_all` is the
-  panic button for persistent filters, wired into the CLI in M3.)
+  panic button: it deletes every filter, the sublayer and the provider of netgate; `netgate panic` calls it through the service since M3.)
 
 ## Steps (elevated PowerShell)
 1. `cargo run -p netgate-wfp --example temp_block -- "C:\Path\To\App.exe" 60`

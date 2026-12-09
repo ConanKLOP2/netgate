@@ -19,6 +19,7 @@ Start-Service netgate
 - The Start menu shortcut **netgate** opens the UI and asks for administrator rights.
 - Installing a newer MSI upgrades in place: the service is stopped (its filters go), the start type is kept, and a
   service that starts with Windows is started again. A service you had started by hand stays stopped.
+  Close `netgate-ui.exe` and any `netgate.exe` first: a running one holds its file and Windows Installer asks for a restart (D45).
 - Uninstalling stops and removes the service and the program files. Rules and logs stay in `%ProgramData%\netgate`.
 - Do not mix it with `install.ps1`: run `uninstall.ps1` first if you used the scripts.
 - The MSI is signed only when the release was built with a certificate (see "Signing").

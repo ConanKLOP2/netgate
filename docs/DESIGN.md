@@ -15,8 +15,9 @@ with our own `FWPM_PROVIDER` and `FWPM_SUBLAYER`. Do not use the Windows Firewal
 | Cost | Unsafe FFI, more code, needs admin | Simpler API |
 
 ## Risks and mitigations
-- **Lock-out**: fixed permit filters (higher weight, own sublayer) for loopback, DHCP (UDP 67/68), system DNS, and the
-  recovery path; `netgate panic` deletes every object of our provider; block-by-default needs explicit confirmation.
+- **Lock-out**: in block-list mode nothing is blocked by default. In allow-list mode the fixed permits (weight 4, above block-all and
+  above user rules, own sublayer: loopback, DHCPv4/v6, DNS port 53, ICMPv6) are installed in the same transaction as block-all
+  (see ALLOWLIST_DESIGN.md); `netgate panic` deletes every object of our provider; block-by-default needs explicit confirmation.
 - **Filter arbitration**: a WFP permit does not override another sublayer's block (block wins across sublayers). Our sublayer
   weight is chosen so that our permits are evaluated first, but a Windows Firewall block can still win. Documented limitation.
 - **Path-based identity can be bypassed** by renaming or replacing the exe; document honestly, an exe rule can be pinned to a SHA-256 (D38).
