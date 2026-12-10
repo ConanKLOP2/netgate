@@ -75,3 +75,26 @@ jobs:
         run: |
           if (Test-Path -LiteralPath target/e2e/report.txt) { Get-Content -LiteralPath target/e2e/report.txt }
           else { Write-Host 'no report was written' }
+  e2e-ok:
+    # The check the branch ruleset requires (D59). A job skipped because its run was cancelled
+    # would count as passed, so this one always runs and accepts "skipped" only for
+    # documentation-only changes.
+    needs: [changes, e2e]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          BUILD: ${{ needs.changes.outputs.build }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "changes=$CHANGES build=$BUILD results=$RESULTS"
+          [ "$CHANGES" = success ] || exit 1
+          for result in $RESULTS; do
+            case "$result" in
+              success) ;;
+              skipped) [ "$BUILD" = false ] || exit 1 ;;
+              *) exit 1 ;;
+            esac
+          done

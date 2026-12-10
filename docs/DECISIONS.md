@@ -581,3 +581,9 @@ Reverse: revert the PR.
 - One heading format in this log: `## D<number> - title` (the date of D1 to D10 moved to the end of the title); `###` only for an addendum.
 - `.github/pull_request_template.md` has the same Vietnamese sections as the rule.
 Reverse: revert the PR.
+
+## D59 - Required checks so that auto-merge works
+- GitHub arms auto-merge only when something blocks the merge. The repository ruleset `master-checks` (default branch, no bypass, no required review since there is one owner, branch need not be up to date) requires the checks `ci-ok` and `e2e-ok`.
+- Gate jobs rather than the real jobs: a cancelled run can leave `check`, `msi`, `audit` or `e2e` "skipped", which GitHub counts as passed. The gates run always and accept "skipped" only when `changes` succeeded and said documentation only.
+- Side effect: pushing straight to `master` is rejected, which the rules already forbid.
+Reverse: delete the ruleset in Settings > Rules, then revert the PR.
