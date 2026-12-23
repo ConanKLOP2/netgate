@@ -93,3 +93,9 @@ See `docs/BRIEF.md` (goal, milestones), `docs/DESIGN.md`, `docs/DECISIONS.md` (l
   skipped for a documentation-only change. A new job must be added to the `needs` of its gate. Changing the ruleset is the owner's call.
 - A newer push to a PR cancels its older run; runs on `master` are kept and, with tag runs of `release.yml`, are the only ones that save caches. `release.yml` (tag `v*` or manual) builds, tests and publishes the release; it is not part of PR checks. Actions are pinned by commit sha;
   jobs run on GitHub-hosted runners.
+
+## Clean up every process a test or script starts
+
+- Whatever a test or script starts (headless browser, dev server, helper) is stopped on every path: pass, fail, timeout, Ctrl+C, and a hard kill of the runner (a detached watcher or a job object).
+- Do not trust the spawned PID. Edge and Chrome relaunch themselves and the first process exits at once, so a tree kill of that PID finds nothing. Give each launch a unique `--user-data-dir`, stop every process whose command line holds that name, then delete the profile.
+- After a test run, check that nothing it started is left (search command lines for the run's temp prefix) and report leftovers. Stop only processes you started.
