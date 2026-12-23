@@ -32,7 +32,10 @@ pub struct Polls {
 /// events, so more than that between two polls would be lost; full pages are therefore fetched back
 /// to back (D30). The table is refreshed at once when the window returns.
 /// With the window open, `quiet` event polls in a row without an event make the next ones rarer: a
-/// block then shows up to 3 s late, and the first event brings back the pace of 1 s.
+/// block then shows up to 3 s late, and the first event brings back the pace of 1 s. The cost: of a
+/// burst right after a quiet time, what exceeds those 2000 events within 3 s is lost (oldest first),
+/// not only what exceeds them within 1 s. Before the first event the pace stays 1 s, see
+/// [`Poller::poll_events`].
 /// A connection kept open between requests is NOT an option: the service has one pipe instance and
 /// would lock out `netgate panic` (and drops idle clients after 2 s).
 pub fn polls(idle: bool, quiet: u32) -> Polls {
@@ -385,7 +388,9 @@ impl<W: Fn(), A: FnMut(&Request) -> Result<String, String>> Poller<W, A> {
                     if !events.is_empty() {
                         self.quiet = 0;
                         self.send(Msg::Events(events))?;
-                    } else if page == 0 {
+                    } else if page == 0 && after != 0 {
+                        // Without a cursor the service returns only its newest page and skips
+                        // the rest for good, so that poll must not become rare.
                         self.quiet = self.quiet.saturating_add(1);
                     }
                     if !full {
@@ -901,6 +906,7 @@ mod tests {
     fn event_polls_count_the_quiet_ones_and_go_on_after_a_full_page() {
         let s = service();
         let (mut p, rx, _) = settled(&s);
+        p.last_seq = 1;
         p.poll_events().unwrap();
         p.poll_events().unwrap();
         assert_eq!(p.quiet, 2);
@@ -913,6 +919,24 @@ mod tests {
         assert_eq!(p.quiet, 0);
         assert_eq!(s.borrow().asked.len(), MAX_PAGES_PER_POLL);
         assert_eq!(got(&rx).len(), MAX_PAGES_PER_POLL);
+    }
+
+    #[test]
+    fn the_pace_stays_fast_until_the_first_event() {
+        let s = service();
+        let (mut p, rx, _) = settled(&s);
+        for _ in 0..20 {
+            p.poll_events().unwrap();
+        }
+        assert_eq!((p.last_seq, p.quiet), (0, 0));
+        s.borrow_mut().events = Some(events(1..3));
+        p.poll_events().unwrap();
+        s.borrow_mut().events = Some(events(0..0));
+        for _ in 0..20 {
+            p.poll_events().unwrap();
+        }
+        assert_eq!((p.last_seq, p.quiet), (2, 20));
+        assert_eq!(got(&rx), ["events"]);
     }
 
     #[test]
