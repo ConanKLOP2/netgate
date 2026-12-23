@@ -9,6 +9,7 @@ use netgate_core::blocklist::{self, GROUP_PREFIX, MAX_LIST_BYTES};
 use netgate_core::proto::{Request, Response, MAX_REQUEST};
 use netgate_core::{safe_path, valid_group, AddrSpec, AppId, Rule, RuleError};
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Display;
 use std::io::{Read, Write};
 
 /// Most added and most removed addresses shown by `update`.
@@ -166,20 +167,18 @@ pub fn lists_text(rules: &[Rule], disabled: &[String]) -> String {
 
 /// The addresses of `new` that are not in `old`, and those of `old` that are not in `new`, each
 /// once and in the order given.
-fn changes(old: &[AddrSpec], new: &[AddrSpec]) -> (Vec<String>, Vec<String>) {
-    let text = |list: &[AddrSpec]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
-    let (old, new) = (text(old), text(new));
-    let only = |from: &[String], other: &[String]| {
-        let mut seen: HashSet<&str> = other.iter().map(String::as_str).collect();
+fn changes(old: &[AddrSpec], new: &[AddrSpec]) -> (Vec<AddrSpec>, Vec<AddrSpec>) {
+    let only = |from: &[AddrSpec], other: &[AddrSpec]| {
+        let mut seen: HashSet<AddrSpec> = other.iter().copied().collect();
         from.iter()
-            .filter(|a| seen.insert(a.as_str()))
-            .cloned()
+            .copied()
+            .filter(|a| seen.insert(*a))
             .collect::<Vec<_>>()
     };
-    (only(&new, &old), only(&old, &new))
+    (only(new, old), only(old, new))
 }
 
-fn change_lines(sign: char, what: &str, items: &[String]) -> Vec<String> {
+fn change_lines<T: Display>(sign: char, what: &str, items: &[T]) -> Vec<String> {
     let mut out = vec![format!("{what}: {} address(es)", items.len())];
     out.extend(items.iter().take(EXAMPLES).map(|a| format!("  {sign} {a}")));
     if items.len() > EXAMPLES {
@@ -268,6 +267,8 @@ pub fn run_update(
         }
     }
     let parsed = blocklist::parse(&text).map_err(|e| e.to_string())?;
+    // Up to 2 MiB, not needed while waiting for the service.
+    drop(text);
     say(format!(
         "{} usable address(es); skipped: {} in private, loopback, link-local or multicast space, {} too wide, {} unreadable line(s)",
         parsed.entries.len(),
@@ -495,7 +496,17 @@ mod tests {
         let new = addrs(&["2.2.2.2", "3.3.3.0/24"]);
         assert_eq!(
             changes(&old, &new),
-            (vec!["3.3.3.0/24".to_string()], vec!["1.1.1.1".to_string()])
+            (addrs(&["3.3.3.0/24"]), addrs(&["1.1.1.1"]))
+        );
+        // Once each, in the order given; a /32 is not the same entry as the bare address.
+        let old = addrs(&["9.9.9.9", "1.1.1.1", "9.9.9.9", "5.5.5.5/32"]);
+        let new = addrs(&["7.7.7.7", "5.5.5.5", "6.6.6.6", "7.7.7.7", "1.1.1.1"]);
+        assert_eq!(
+            changes(&old, &new),
+            (
+                addrs(&["7.7.7.7", "5.5.5.5", "6.6.6.6"]),
+                addrs(&["9.9.9.9", "5.5.5.5/32"])
+            )
         );
         let many: Vec<String> = (0..12).map(|i| format!("11.0.0.{i}")).collect();
         let lines = change_lines('+', "added", &many);
@@ -504,7 +515,7 @@ mod tests {
         assert_eq!(lines[10], "  + 11.0.0.9");
         assert_eq!(lines[11], "  ... and 2 more");
         assert_eq!(
-            change_lines('-', "removed", &[]),
+            change_lines::<AddrSpec>('-', "removed", &[]),
             ["removed: 0 address(es)"]
         );
     }
