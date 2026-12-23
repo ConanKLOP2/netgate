@@ -702,11 +702,14 @@ struct Wakes {
     pins: SyncSender<()>,
 }
 
-/// Pause between two rounds over the pinned programs, at least; four times as long as the
-/// reading of the round took when that is more, so hashing never takes more than about a fifth
-/// of one processor. A request that adds rules or enters allow-list mode ends the pause. A
-/// replaced program keeps its permit for at most about a round and a pause.
+/// Pause between two rounds over the pinned programs in allow-list mode, at least; four times as
+/// long as the reading of the round took when that is more, so hashing never takes more than
+/// about a fifth of one processor. A request that adds or pins rules or changes the mode ends
+/// the pause. A replaced program keeps its permit for at most about a round and a pause.
 const PIN_CHECK_EVERY: Duration = Duration::from_secs(5);
+/// The same in block-list mode, where no permit exists and a reading only serves the warning:
+/// at least this, or twenty times the reading (about a twentieth of one processor).
+const PIN_WARN_EVERY: Duration = Duration::from_secs(20);
 /// The pause while no rule is pinned. A request that pins one ends it; it has an end of its own
 /// so that no missed wake could leave a pin unwatched for good.
 const PIN_IDLE: Duration = Duration::from_secs(5 * 60);
@@ -716,6 +719,16 @@ const PIN_READ_LIMIT: Duration = Duration::from_secs(15);
 /// The same while a request waits: shorter than a client retries a busy pipe (about 10 s), so a
 /// held file cannot keep `panic` out.
 const PIN_REQUEST_LIMIT: Duration = Duration::from_secs(8);
+
+/// The pause after a round that spent `reading` on files; `gates`: a permit can depend on them
+/// (`Controller::pins_gate_permits`).
+fn pin_pause(gates: bool, reading: Duration) -> Duration {
+    if gates {
+        PIN_CHECK_EVERY.max(reading.saturating_mul(4))
+    } else {
+        PIN_WARN_EVERY.max(reading.saturating_mul(20))
+    }
+}
 
 fn read_pinned(path: &str, limit: Duration) -> Result<String, String> {
     pinfile::digest_within(path, limit).map_err(|e| e.to_string())
@@ -735,10 +748,11 @@ fn spawn_pin_watch(
         loop {
             // Time spent on files that were read; waiting for a held one costs no processor.
             let mut reading = Duration::ZERO;
-            let targets = ctl
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pin_targets(now());
+            // Together: a change of the mode after this wakes the thread.
+            let (targets, gates) = {
+                let c = ctl.lock().unwrap_or_else(|e| e.into_inner());
+                (c.pin_targets(now()), c.pins_gate_permits())
+            };
             let mut lines = HashSet::new();
             // Several rules of one program: read once per round.
             let mut round: HashMap<&str, Result<String, String>> = HashMap::new();
@@ -771,7 +785,7 @@ fn spawn_pin_watch(
                 }
             }
             said = lines;
-            let pause = PIN_CHECK_EVERY.max(reading.saturating_mul(4));
+            let pause = pin_pause(gates, reading);
             if targets.is_empty() {
                 rest(&woken, PIN_IDLE, pause);
             } else {
@@ -1003,6 +1017,21 @@ mod tests {
             let last = Instant::now();
             await_round(&woken, needed, last, every, LONG);
             assert!(last.elapsed() >= every, "needed: {needed}");
+        }
+    }
+
+    #[test]
+    fn pinned_files_are_read_less_often_while_no_permit_depends_on_them() {
+        let s = Duration::from_secs;
+        for (reading, gating, warning) in [
+            (Duration::ZERO, s(5), s(20)),
+            (s(1), s(5), s(20)),
+            (s(2), s(8), s(40)),
+            (s(60), s(240), s(1200)),
+            (Duration::MAX, Duration::MAX, Duration::MAX),
+        ] {
+            assert_eq!(pin_pause(true, reading), gating, "{reading:?}");
+            assert_eq!(pin_pause(false, reading), warning, "{reading:?}");
         }
     }
 

@@ -11,6 +11,7 @@
 //! the two requests that take a pin from a file, before they are handled
 //! ([`Controller::path_to_read`]).
 
+use crate::config::Mode;
 use crate::gate::{Filters, Installed};
 use crate::proto::{Controller, Enforcer, Request};
 use crate::rule::{AppId, Rule, RuleAction};
@@ -253,6 +254,15 @@ impl<E: Enforcer> Controller<E> {
             .collect()
     }
 
+    /// Whether a permit can depend on the readings: only allow-list mode has permits. In that
+    /// mode every pin counts, also of a rule that is switched off now: its schedule switches it
+    /// on without any request, and it is granted by its last verdict.
+    ///
+    /// Slow readings are safe otherwise because entering allow-list mode forgets every verdict.
+    pub fn pins_gate_permits(&self) -> bool {
+        self.cfg.mode == Mode::AllowList
+    }
+
     /// Takes the result of reading one [`PinTarget`] and withdraws or restores the permit.
     /// Stale results (the rule was removed or re-pinned, or the controller read the files itself
     /// since) are dropped. Returns lines for the service log.
@@ -299,7 +309,6 @@ impl<E: Enforcer> Controller<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Mode;
     use crate::events::{Cause, EventKind, NetEvent};
     use crate::proto::tests::{ctl, exe_rule, Fake};
     use crate::proto::{Request, Response};
@@ -863,6 +872,34 @@ mod tests {
         c.enforcer.files.insert(APP.into(), digest('1'));
         check(&mut c, 1);
         assert!(c.enforcer.live.contains(&1));
+    }
+
+    #[test]
+    fn permits_depend_on_pins_in_allow_list_mode_only() {
+        let mut c = with_file('1');
+        let mut r = allow_rule(APP);
+        r.group = Some("g".into());
+        c.handle(Request::AddPinned { rule: r }, 0);
+        assert!(!c.pins_gate_permits());
+        enter(&mut c);
+        assert!(c.pins_gate_permits());
+        // Switched off: it can come back without a new reading.
+        c.handle(
+            Request::GroupSet {
+                name: "g".into(),
+                enabled: false,
+            },
+            0,
+        );
+        assert!(c.pins_gate_permits());
+        c.handle(
+            Request::SetMode {
+                mode: Mode::BlockList,
+                confirm: false,
+            },
+            0,
+        );
+        assert!(!c.pins_gate_permits());
     }
 
     #[test]
