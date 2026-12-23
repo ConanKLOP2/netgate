@@ -10,7 +10,7 @@ cargo test -p netgate-ui                      # layout assertions only
 $env:NETGATE_UI_SNAPSHOTS = "$PWD\snaps"; cargo test -p netgate-ui render_tests -- --test-threads=1   # also writes PNGs
 ```
 
-Pictures need a GPU adapter and one test thread; the harness has no system fallback font, so some glyphs draw as boxes there.
+Pictures need a GPU adapter and one test thread; the harness has no system fallback font: a character that is neither in egui's fonts nor in Segoe UI fails the test.
 Open the pictures: the layout check does not see truncated text.
 
 ## What is covered
@@ -24,6 +24,9 @@ Open the pictures: the layout check does not see truncated text.
   the scroll bars; controls of dialogs must also be wholly visible vertically. Labels and column texts that are truncated pass.
 - **Data:** the scenes run in English and Vietnamese. The very full window (`worst_case`: 2000 log rows, 500 programs, 400 rules, huge counts)
   runs only at 820x480 and 1100x700, dark, scale 1. Look-alike characters are covered in separate tests.
+
+Not covered either: the graphics setup of the real window (`gpu.rs`). The render tests make their own wgpu device; only the choice of setup and of the
+adapter, and the single retry after an error or a panic, have unit tests.
 
 ## Known gaps (need a design choice)
 

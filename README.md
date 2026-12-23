@@ -187,6 +187,8 @@ có quyền thì giao diện báo "access denied"). Giao diện có:
 - Sau mỗi lệnh, các nút chờ trạng thái mới từ service (tối đa 3 giây) để một cú bấm đúp không thêm luật hai lần.
 - Mất kết nối: banner có hướng dẫn, các nút bị khóa, số liệu cũ bị xóa. Menu **Ngôn ngữ** (Tự động, English, Tiếng Việt).
 - Icon khay hệ thống là tùy chọn (mục bên dưới).
+- Giao diện vẽ bằng DirectX 12 và ưu tiên GPU tiết kiệm điện để tốn ít RAM. Nếu không khởi động được, hoặc GPU không hỗ trợ DirectX 12, nó tự thử lại một lần với cấu hình đầy đủ (DirectX 12, Vulkan, OpenGL). Có thể tự chọn bằng biến môi trường `WGPU_BACKEND` (ví dụ `vulkan`) và `WGPU_POWER_PREF` (`low` hoặc `high`).
+- Khi mạng yên, nhật ký và thông báo chặn có thể trễ tối đa 3 giây; có kết nối mới thì trở lại nhịp 1 giây. Khi cửa sổ thu nhỏ hoặc ẩn, nhịp là 5 giây.
 
 ## Biểu tượng khay và thông báo
 
