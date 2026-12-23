@@ -1268,6 +1268,8 @@ pub(crate) mod tests {
         pub(crate) block_limit: Option<u32>,
         /// What `origin` answers per run-time filter id.
         pub(crate) origins: HashMap<u64, Cause>,
+        /// `unblock` makes `origin` forget every filter, as deleting them does.
+        pub(crate) forget_origins_on_unblock: bool,
         /// True while block-all and the fixed permits are installed.
         in_allow: bool,
         enter_calls: u32,
@@ -1303,6 +1305,9 @@ pub(crate) mod tests {
             }
             self.live.remove(&id);
             self.allowed.remove(&id);
+            if self.forget_origins_on_unblock {
+                self.origins.clear();
+            }
             Ok(())
         }
         fn enter_allow_list(&mut self, rules: &[Rule]) -> Result<(), String> {

@@ -110,6 +110,11 @@ impl AppBook {
         self.tracking
     }
 
+    /// Whether something is not on disk yet (see [`Self::take_save`]).
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     pub fn evicted(&self) -> u64 {
         self.evicted
     }

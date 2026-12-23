@@ -12,7 +12,8 @@ use std::io::{BufReader, Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::windows::io::FromRawHandle;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
@@ -435,16 +436,83 @@ fn spawn_app_sampler(ctl: Arc<Mutex<Controller<WfpEnforcer>>>) {
     });
 }
 
-/// One round of the timer: expiry and revert, then whatever has to go to disk. Only this thread
-/// writes the program list and the log file; their text is taken under the lock and written
-/// without it.
-fn spawn_timer(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, cfg_path: PathBuf, apps_path: PathBuf) {
+/// Pause between two rounds of the timer while something depends on it
+/// (`Controller::needs_timer`), and the shortest pause at any time.
+const TIMER_EVERY: Duration = Duration::from_secs(1);
+/// The same while nothing does and nobody wakes it. Never a time worked out from a deadline: a
+/// suspend would stretch it.
+const TIMER_RESTING: Duration = Duration::from_secs(30);
+/// Network events that wake a resting timer: well before the event log (`LOG_CAPACITY`) is full.
+const EVENTS_WAKE: usize = 500;
+
+/// Wakes a thread that waits on a channel of one place. A full place means that a wake is
+/// already on its way; the thread empties it before it looks at the state.
+fn nudge(wake: &SyncSender<()>) {
+    let _ = wake.try_send(());
+}
+
+/// Counts an event the timer has not looked at. Runs on the thread of WFP: it never waits.
+fn count_event(unseen: &AtomicUsize, wake: &SyncSender<()>) {
+    // The timer sets the count back in every round, so this is reached once per round.
+    if unseen.fetch_add(1, Ordering::Relaxed).wrapping_add(1) == EVENTS_WAKE {
+        nudge(wake);
+    }
+}
+
+/// Waits for a wake, at most `long`. Without a sender no wake can come any more (and the channel
+/// answers at once): then this sleeps for `alone`. Returns whether it was woken.
+fn rest(woken: &Receiver<()>, long: Duration, alone: Duration) -> bool {
+    match woken.recv_timeout(long) {
+        Ok(()) => true,
+        Err(RecvTimeoutError::Timeout) => false,
+        Err(RecvTimeoutError::Disconnected) => {
+            std::thread::sleep(alone);
+            false
+        }
+    }
+}
+
+/// The pause of the timer after the round that began at `last`: `every` while it is `needed`,
+/// whoever calls; otherwise until a wake or `resting`, but never less than `every` after `last`.
+fn await_round(
+    woken: &Receiver<()>,
+    needed: bool,
+    last: Instant,
+    every: Duration,
+    resting: Duration,
+) {
+    if needed {
+        std::thread::sleep(every);
+    } else {
+        rest(woken, resting, every);
+        std::thread::sleep(every.saturating_sub(last.elapsed()));
+    }
+}
+
+/// The timer: expiry and revert, then whatever has to go to disk. Only this thread writes the
+/// program list and the log file; their text is taken under the lock and written without it.
+///
+/// It rests while nothing depends on it. Whoever changes that wakes it, after the change.
+fn spawn_timer(
+    ctl: Arc<Mutex<Controller<WfpEnforcer>>>,
+    cfg_path: PathBuf,
+    apps_path: PathBuf,
+    woken: Receiver<()>,
+    unseen: Arc<AtomicUsize>,
+) {
     let log_dir = cfg_path.with_file_name("logs");
     std::thread::spawn(move || {
         let mut apps_failing = false;
         let mut log = LogFile::new(log_dir);
+        let mut needed = true;
+        let mut last = Instant::now();
         loop {
-            std::thread::sleep(Duration::from_secs(1));
+            await_round(&woken, needed, last, TIMER_EVERY, TIMER_RESTING);
+            last = Instant::now();
+            // In this order, and before the state is looked at: a wake or an event that comes
+            // later is kept for the next round.
+            while woken.try_recv().is_ok() {}
+            unseen.store(0, Ordering::Relaxed);
             let (apps, lines) = {
                 // A poisoned lock still holds a usable controller: keep reverting and expiring.
                 let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
@@ -464,22 +532,26 @@ fn spawn_timer(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, cfg_path: PathBuf, apps
                     }
                 }
             }
-            let Some(text) = apps else {
-                continue;
-            };
-            match AppBook::write(&apps_path, &text) {
-                Ok(()) => apps_failing = false,
-                Err(e) => {
-                    ctl.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .apps
-                        .save_failed();
-                    if !apps_failing {
-                        say!("warning: could not save {}: {e}", apps_path.display());
+            if let Some(text) = apps {
+                match AppBook::write(&apps_path, &text) {
+                    Ok(()) => apps_failing = false,
+                    Err(e) => {
+                        ctl.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .apps
+                            .save_failed();
+                        if !apps_failing {
+                            say!("warning: could not save {}: {e}", apps_path.display());
+                        }
+                        apps_failing = true;
                     }
-                    apps_failing = true;
                 }
             }
+            // Last: a write that failed is retried.
+            needed = ctl
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .needs_timer(now());
         }
     });
 }
@@ -547,10 +619,14 @@ pub fn run(listening: impl FnOnce(Quiesce)) -> Result<(), String> {
     engine.ensure_provider().map_err(|e| e.to_string())?;
     let log = Arc::new(Mutex::new(EventLog::default()));
     let sink_log = Arc::clone(&log);
+    let (wake_timer, timer_woken) = sync_channel(1);
+    let unseen = Arc::new(AtomicUsize::new(0));
+    let (sink_unseen, sink_wake) = (Arc::clone(&unseen), wake_timer.clone());
     let subscription = match engine.subscribe_events(move |e| {
         if let Ok(mut l) = sink_log.lock() {
             l.push(e);
         }
+        count_event(&sink_unseen, &sink_wake);
     }) {
         Ok(s) => Some(s),
         Err(e) => {
@@ -583,13 +659,23 @@ pub fn run(listening: impl FnOnce(Quiesce)) -> Result<(), String> {
     }
     let ctl = Arc::new(Mutex::new(ctl));
 
-    // Expiry and allow-list revert timer. Every second so an unconfirmed allow-list mode is
-    // reverted promptly.
-    spawn_timer(Arc::clone(&ctl), path.clone(), apps_path);
+    // Expiry and allow-list revert timer. Every second while something depends on it, so an
+    // unconfirmed allow-list mode is reverted promptly.
+    spawn_timer(
+        Arc::clone(&ctl),
+        path.clone(),
+        apps_path,
+        timer_woken,
+        unseen,
+    );
     spawn_app_sampler(Arc::clone(&ctl));
 
-    let (wake, woken) = channel();
-    spawn_pin_watch(Arc::clone(&ctl), woken);
+    let (wake_pins, pins_woken) = channel();
+    spawn_pin_watch(Arc::clone(&ctl), pins_woken, wake_timer.clone());
+    let wake = Wakes {
+        timer: wake_timer,
+        pins: wake_pins,
+    };
 
     let held = Arc::clone(&ctl);
     let quiesce: Quiesce = Box::new(move || {
@@ -597,6 +683,12 @@ pub fn run(listening: impl FnOnce(Quiesce)) -> Result<(), String> {
         std::mem::forget(held.lock().unwrap_or_else(|e| e.into_inner()));
     });
     serve(&ctl, &path, &wake, move || listening(quiesce))
+}
+
+/// How a request wakes the threads that rest.
+struct Wakes {
+    timer: SyncSender<()>,
+    pins: Sender<()>,
 }
 
 /// Pause between two rounds over the pinned programs, at least; four times as long as the
@@ -618,7 +710,11 @@ fn read_pinned(path: &str, limit: Duration) -> Result<String, String> {
 /// Watches pinned programs. Every file is read anew each round: nothing a standard user can set
 /// on a file (all its timestamps included) proves that the content is still the same. Files are
 /// read without the controller lock.
-fn spawn_pin_watch(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, wake: Receiver<()>) {
+fn spawn_pin_watch(
+    ctl: Arc<Mutex<Controller<WfpEnforcer>>>,
+    woken: Receiver<()>,
+    wake_timer: SyncSender<()>,
+) {
     std::thread::spawn(move || {
         // Lines printed in the last round: a failure that repeats is reported once.
         let mut said: HashSet<String> = HashSet::new();
@@ -644,10 +740,15 @@ fn spawn_pin_watch(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, wake: Receiver<()>)
                         read
                     })
                     .clone();
-                let log = ctl
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .apply_pin_result(t, read, now());
+                let log = {
+                    let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
+                    let log = c.apply_pin_result(t, read, now());
+                    // A permit that could not be withdrawn is retried by the timer.
+                    if c.needs_timer(now()) {
+                        nudge(&wake_timer);
+                    }
+                    log
+                };
                 for line in log {
                     if !said.contains(&line) {
                         say!("warning: {line}");
@@ -657,10 +758,8 @@ fn spawn_pin_watch(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, wake: Receiver<()>)
             }
             said = lines;
             let pause = PIN_CHECK_EVERY.max(reading.saturating_mul(4));
-            if wake.recv_timeout(pause) == Err(RecvTimeoutError::Disconnected) {
-                std::thread::sleep(pause);
-            }
-            while wake.try_recv().is_ok() {}
+            rest(&woken, pause, pause);
+            while woken.try_recv().is_ok() {}
         }
     });
 }
@@ -668,7 +767,7 @@ fn spawn_pin_watch(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, wake: Receiver<()>)
 fn serve(
     ctl: &Mutex<Controller<WfpEnforcer>>,
     cfg_path: &std::path::Path,
-    wake: &Sender<()>,
+    wake: &Wakes,
     listening: impl FnOnce(),
 ) -> Result<(), String> {
     let sd = OwnedSd::from_sddl(PIPE_SDDL)?;
@@ -735,9 +834,9 @@ fn serve(
                         req,
                         Request::Add { .. } | Request::Import { .. } | Request::SetMode { .. }
                     );
-                    let reply = dispatch(ctl, cfg_path, req);
+                    let reply = dispatch(ctl, cfg_path, wake, req);
                     if unread {
-                        let _ = wake.send(());
+                        let _ = wake.pins.send(());
                     }
                     reply
                 }
@@ -815,6 +914,7 @@ fn spawn_watchdog(pipe: usize, conn: SharedConn) {
 fn dispatch(
     ctl: &Mutex<Controller<WfpEnforcer>>,
     cfg_path: &std::path::Path,
+    wake: &Wakes,
     req: Request,
 ) -> Response {
     // A file the request needs is read first, without the lock: the timer keeps running.
@@ -832,6 +932,10 @@ fn dispatch(
     c.set_wall_clock(wall_clock());
     let (resp, changed) = c.handle(req, now());
     c.enforcer.prepared = None;
+    // Whatever the reply: a `remove` or `panic` that failed changes nothing and is retried.
+    if c.needs_timer(now()) {
+        nudge(&wake.timer);
+    }
     if changed {
         if let Err(e) = c.config_to_save().save(cfg_path) {
             return Response::Error {
@@ -845,6 +949,65 @@ fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Far longer than a test may take: a wait that should end at once must not reach it.
+    const LONG: Duration = Duration::from_secs(600);
+
+    #[test]
+    fn a_wake_sent_before_the_wait_is_not_lost() {
+        let (wake, woken) = sync_channel(1);
+        nudge(&wake);
+        nudge(&wake); // The place is taken: does not wait.
+        assert!(rest(&woken, LONG, LONG));
+        assert!(woken.try_recv().is_err(), "one wake");
+        assert!(!rest(&woken, Duration::from_millis(1), LONG));
+        nudge(&wake);
+        await_round(&woken, false, Instant::now(), Duration::ZERO, LONG);
+        assert!(woken.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_wait_without_a_sender_does_not_spin() {
+        let (wake, woken) = sync_channel(1);
+        drop(wake);
+        let pause = Duration::from_millis(30);
+        let start = Instant::now();
+        assert!(!rest(&woken, LONG, pause));
+        assert!(start.elapsed() >= pause);
+    }
+
+    #[test]
+    fn two_rounds_are_never_closer_than_the_shortest_pause() {
+        let every = Duration::from_millis(30);
+        for needed in [true, false] {
+            let (wake, woken) = sync_channel(1);
+            nudge(&wake);
+            let last = Instant::now();
+            await_round(&woken, needed, last, every, LONG);
+            assert!(last.elapsed() >= every, "needed: {needed}");
+        }
+    }
+
+    #[test]
+    fn many_events_wake_the_timer_once_per_round() {
+        let (wake, woken) = sync_channel(1);
+        let unseen = AtomicUsize::new(0);
+        for _ in 0..2 {
+            for _ in 1..EVENTS_WAKE {
+                count_event(&unseen, &wake);
+            }
+            assert!(woken.try_recv().is_err());
+            count_event(&unseen, &wake);
+            assert!(woken.try_recv().is_ok());
+            for _ in 0..2 * EVENTS_WAKE {
+                count_event(&unseen, &wake);
+            }
+            assert!(woken.try_recv().is_err());
+            // The next round.
+            unseen.store(0, Ordering::Relaxed);
+        }
+        const { assert!(EVENTS_WAKE * 2 <= netgate_core::events::LOG_CAPACITY) };
+    }
 
     #[test]
     fn a_blocklist_rule_targets_every_application() {

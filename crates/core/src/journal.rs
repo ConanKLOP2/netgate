@@ -155,6 +155,11 @@ impl Journal {
         self.change(now, "service started".to_string(), &Response::ok(""));
     }
 
+    /// Whether [`Self::take`] has something to give.
+    pub(crate) fn is_waiting(&self) -> bool {
+        !self.pending.is_empty() || self.lost > 0
+    }
+
     pub(crate) fn lost(&mut self, n: u64) {
         self.lost = self.lost.saturating_add(n);
     }
@@ -232,7 +237,7 @@ impl Journal {
 
     /// The text of the waiting lines, which are forgotten; `None` when there are none.
     pub fn take(&mut self, now: u64) -> Option<String> {
-        if self.pending.is_empty() && self.lost == 0 {
+        if !self.is_waiting() {
             return None;
         }
         let mut out = String::new();

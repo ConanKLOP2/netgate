@@ -243,6 +243,8 @@ impl<E: Enforcer> Controller<E> {
             .set_verdict(target.id, read, &target.pin)
             .into_iter()
             .collect();
+        // Before any filter changes: a drop is attributed to the filters that were in force.
+        self.observe_events(now);
         log.extend(self.reconcile(target.id, now));
         log
     }
@@ -266,6 +268,7 @@ impl<E: Enforcer> Controller<E> {
 mod tests {
     use super::*;
     use crate::config::Mode;
+    use crate::events::{Cause, EventKind, NetEvent};
     use crate::proto::tests::{ctl, exe_rule, Fake};
     use crate::proto::{Request, Response};
 
@@ -573,6 +576,60 @@ mod tests {
         check(&mut c, 2);
         assert!(c.enforcer.live.is_empty());
         assert!(!problems(&mut c)[0].still_allowed);
+    }
+
+    #[test]
+    fn a_bad_pin_needs_the_timer_only_until_its_permit_is_gone() {
+        let mut c = with_file('1');
+        c.handle(
+            Request::AddPinned {
+                rule: allow_rule(APP),
+            },
+            0,
+        );
+        assert!(!c.needs_timer(0), "block-list mode");
+        enter(&mut c);
+        c.handle(Request::ConfirmMode, 0);
+        assert!(!c.needs_timer(0), "granted");
+        c.enforcer.files.insert(APP.into(), digest('2'));
+        c.enforcer.fail_unblock = true;
+        check(&mut c, 1);
+        assert!(c.needs_timer(1), "the permit is still there");
+        c.enforcer.fail_unblock = false;
+        c.tick(2);
+        assert!(c.enforcer.live.is_empty());
+        assert!(!c.needs_timer(2), "withdrawn, the file is still wrong");
+    }
+
+    #[test]
+    fn drops_are_attributed_before_a_pin_result_changes_the_filters() {
+        let mut c = with_file('1');
+        c.handle(
+            Request::AddPinned {
+                rule: allow_rule(APP),
+            },
+            0,
+        );
+        enter(&mut c);
+        c.enforcer.origins.insert(10, Cause::Rule { id: 1 });
+        c.enforcer.forget_origins_on_unblock = true;
+        c.events.lock().unwrap().push(NetEvent {
+            time: 1,
+            kind: EventKind::Drop,
+            app: Some(APP.into()),
+            protocol: 6,
+            remote: None,
+            remote_port: 443,
+            local_port: 1,
+            filter_id: Some(10),
+        });
+        let t = c.pin_targets(1).remove(0);
+        c.apply_pin_result(&t, Ok(digest('2')), 1);
+        assert!(c.enforcer.live.is_empty() && c.enforcer.origins.is_empty());
+        let Response::Events { events } = c.handle(Request::Events { after: 0 }, 2).0 else {
+            panic!()
+        };
+        assert_eq!(events[0].cause, Some(Cause::Rule { id: 1 }));
     }
 
     #[test]
