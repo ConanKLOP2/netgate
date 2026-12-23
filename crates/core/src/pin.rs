@@ -16,7 +16,7 @@ use crate::gate::{Filters, Installed};
 use crate::proto::{Controller, Enforcer, Request};
 use crate::rule::{AppId, Rule, RuleAction};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Most rules named in the warning text; the full list travels in `Response::State`.
 const NAMED_IN_SUMMARY: usize = 8;
@@ -116,7 +116,11 @@ impl Pins {
     }
 
     pub(crate) fn retain(&mut self, rules: &[Rule]) {
-        self.map.retain(|id, _| rules.iter().any(|r| r.id == *id));
+        if self.map.is_empty() {
+            return;
+        }
+        let ids: HashSet<u64> = rules.iter().map(|r| r.id).collect();
+        self.map.retain(|id, _| ids.contains(id));
     }
 
     /// Records what reading the file gave. Returns a line for the log when the verdict changed.
@@ -924,6 +928,22 @@ mod tests {
         assert!(c.enforcer.live.is_empty());
         enter(&mut c);
         assert!(c.enforcer.live.contains(&1));
+    }
+
+    #[test]
+    fn retaining_drops_only_the_verdicts_of_rules_that_are_gone() {
+        let mut p = Pins::default();
+        p.retain(&[]);
+        for id in 1..=3 {
+            p.set_verdict(id, Ok(digest('1')), &digest('1'));
+        }
+        let mut kept = allow_rule(APP);
+        kept.id = 2;
+        p.retain(&[kept]);
+        assert_eq!(p.map.keys().copied().collect::<Vec<_>>(), vec![2]);
+        assert!(p.is_good(2));
+        p.retain(&[]);
+        assert!(p.map.is_empty());
     }
 
     #[test]

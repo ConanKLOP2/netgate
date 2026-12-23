@@ -106,6 +106,9 @@ impl Filters {
     }
 
     pub(crate) fn retain(&mut self, rules: &[Rule]) {
+        if self.state.is_empty() && self.failed.is_empty() && self.wait.is_empty() {
+            return;
+        }
         let ids: HashSet<u64> = rules.iter().map(|r| r.id).collect();
         self.state.retain(|id, _| ids.contains(id));
         self.failed.retain(|id, _| ids.contains(id));
