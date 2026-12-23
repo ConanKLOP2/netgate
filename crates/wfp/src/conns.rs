@@ -185,9 +185,15 @@ pub fn tcp_rows() -> Result<Vec<TcpRow>, WfpError> {
 
 /// The program file of a running process. `None` when it has ended or may not be asked.
 pub fn process_path(pid: u32) -> Option<String> {
+    process_path_in(pid, &mut vec![0u16; MAX_PATH_UNITS])
+}
+
+/// [`process_path`] with a buffer of the caller's, so one reading of the tables needs only one.
+/// What an earlier call left in it is never read.
+fn process_path_in(pid: u32, buf: &mut [u16]) -> Option<String> {
     // SAFETY: plain call; a failure is reported, a success gives a handle closed below.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buf = vec![0u16; MAX_PATH_UNITS];
+    // In: the room in the buffer. Out: the length of this path.
     let mut len = u32::try_from(buf.len()).unwrap_or(0);
     // SAFETY: `process` is open; `buf` holds `len` UTF-16 units and both outlive the call.
     let asked = unsafe {
@@ -239,7 +245,10 @@ fn sightings(
 /// Programs that are connected to another machine, or listening for one, right now; each pair
 /// once.
 pub fn current() -> Result<Vec<(String, Sighting)>, WfpError> {
-    Ok(sightings(&tcp_rows()?, process_path))
+    let mut buf = vec![0u16; MAX_PATH_UNITS];
+    Ok(sightings(&tcp_rows()?, |pid| {
+        process_path_in(pid, &mut buf)
+    }))
 }
 
 #[cfg(test)]
@@ -344,6 +353,19 @@ mod tests {
                 (r"C:\a.exe".to_string(), Sighting::Listening),
             ]
         );
+    }
+
+    #[test]
+    fn a_reused_buffer_does_not_leak_an_earlier_longer_path() {
+        let me = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_string_lossy();
+        // As if a much longer path had been read into it before.
+        let mut buf = vec![u16::from(b'x'); MAX_PATH_UNITS];
+        for _ in 0..2 {
+            let path = process_path_in(me, &mut buf).unwrap();
+            assert!(path.eq_ignore_ascii_case(&exe), "{path} / {exe}");
+        }
     }
 
     #[test]
