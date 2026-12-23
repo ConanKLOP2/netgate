@@ -587,3 +587,34 @@ Reverse: revert the PR.
 - Gate jobs rather than the real jobs: a cancelled run can leave `check`, `msi`, `audit` or `e2e` "skipped", which GitHub counts as passed. The gates run always and accept "skipped" only when `changes` succeeded and said documentation only.
 - Side effect: pushing straight to `master` is rejected, which the rules already forbid.
 Reverse: delete the ruleset in Settings > Rules, then revert the PR.
+
+## D60 - The service rests while nothing depends on time
+
+- The timer ran every second for ever. `Controller::needs_timer` now says whether a round is needed: an unconfirmed allow-list mode or an unfinished panic, the log file on or lines waiting, tracking on or an unsaved program list, a failed change of filters, any rule with an end or a schedule, any rule whose filters are not what they should be. While it is true the pace is 1 s as before; otherwise the timer waits up to 30 s.
+- It is woken after a request (whatever the reply: a `remove` or `panic` that failed reports no change and is still retried, D40), after a pin result, and by the network event sink when 500 events have not been looked at (the event log holds 2000). The sink only adds to an atomic and does a `try_send`: it never waits. Two rounds are at least 1 s apart.
+- The wait is never worked out from a deadline: a suspend would stretch it and a permit would outlive its end. A rule with an end or a schedule keeps the 1 s pace from the start, however far off it is.
+- The channel is emptied and the event counter set back before the state is looked at, so a wake that comes during a round is kept for the next one.
+- A pin result now observes the network events before it changes filters: the timer may not have looked for 30 s, and a drop must be attributed to the filters that were in force (D42).
+- The app sampler blocks while tracking is off. The pin watch pauses 5 minutes while no rule is pinned (not for ever, so that no missed wake leaves a pin unwatched). Which requests wake it is an exhaustive `match` in core (`may_leave_pins_unread`); `add_pinned` and `pin` were missing before.
+- Cost: without a client, and with the log and tracking off, times in the statistics can be up to 30 s late.
+Reverse: revert the commits; or let `needs_timer` return true for the timer alone.
+
+## D61 - Pinned programs are read less often in block-list mode
+
+- No permit exists in block-list mode, so a reading only serves the "program changed" warning. The pause there is max(20 s, 20 x reading time) instead of max(5 s, 4 x): hashing takes at most about 5% of one processor instead of 20%.
+- Allow-list mode keeps the pace of D38 for every pin, also of block rules and of rules switched off by a schedule or group: a schedule switches a rule on from the timer, without a request, and it is granted by its last verdict.
+- Safe because entering allow-list mode forgets every verdict and wakes the watch (D38); both must stay.
+- Cost: the warning can come about 20 s after the change, later for very large files. A cache of fingerprints stays rejected (D38).
+Reverse: revert the commit "Read pinned programs less often in block-list mode".
+
+### Addendum to D39 - how often `apps.json` is written
+
+- A program that came or went is still written within 60 s and what the user asked for at once. While only counts and times change the file is written every 600 s instead of every 60 s (each write is flushed to disk).
+- Any write that fails is tried again after 60 s (after 5 s when it carried something the user asked for), also when it carried only counts.
+- Cost: a stop or crash of the service can lose about the last 10 minutes of counts (longer only while writes keep failing). No flush at stop: it would race with the timer thread on the same temporary file.
+
+### Addendum to D38 - a stuck path lookup is not started twice
+What: `canonicalize_within` remembers, per path, the lookups it gave up on. While one has not returned, the same path is refused at once ("an earlier lookup of this path has not returned"), without a new thread. Lookups that are merely running concurrently are not affected, and the 5 s limit is unchanged. A lookup that ends in a panic counts as returned, so it never leaves its path refused.
+Why: pin reads (every round) and filter install retries each started another thread on a path that never answers, so blocked threads accumulated.
+Trade-off: if a lookup never returns, that path stays refused until the service restarts.
+How to reverse: drop the `OVERDUE` check in `answer_within` (crates/wfp/src/lib.rs).

@@ -11,11 +11,12 @@
 //! the two requests that take a pin from a file, before they are handled
 //! ([`Controller::path_to_read`]).
 
+use crate::config::Mode;
 use crate::gate::{Filters, Installed};
-use crate::proto::{Controller, Enforcer};
+use crate::proto::{Controller, Enforcer, Request};
 use crate::rule::{AppId, Rule, RuleAction};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Most rules named in the warning text; the full list travels in `Response::State`.
 const NAMED_IN_SUMMARY: usize = 8;
@@ -115,7 +116,11 @@ impl Pins {
     }
 
     pub(crate) fn retain(&mut self, rules: &[Rule]) {
-        self.map.retain(|id, _| rules.iter().any(|r| r.id == *id));
+        if self.map.is_empty() {
+            return;
+        }
+        let ids: HashSet<u64> = rules.iter().map(|r| r.id).collect();
+        self.map.retain(|id, _| ids.contains(id));
     }
 
     /// Records what reading the file gave. Returns a line for the log when the verdict changed.
@@ -202,6 +207,38 @@ impl Pins {
     }
 }
 
+/// Whether this request can leave a pinned rule waiting for a reading: the service wakes its
+/// periodic check after it, whatever the reply. That check rests while no rule is pinned, so
+/// every request that can make the first pin belongs here. No catch-all arm on purpose: a new
+/// request has to be judged.
+pub fn may_leave_pins_unread(req: &Request) -> bool {
+    match req {
+        Request::Add { .. }
+        | Request::AddPinned { .. }
+        | Request::Pin { .. }
+        | Request::Import { .. }
+        | Request::SetMode { .. } => true,
+        Request::Status
+        | Request::List
+        | Request::Remove { .. }
+        | Request::ConfirmMode
+        | Request::Panic
+        | Request::Events { .. }
+        | Request::Stats
+        | Request::StatsClear
+        | Request::LogFile { .. }
+        | Request::Apps
+        | Request::AppsTrack { .. }
+        | Request::AppsIgnore { .. }
+        | Request::AppsUnignore { .. }
+        | Request::AppsClear
+        | Request::GroupSet { .. }
+        | Request::GroupRemove { .. }
+        // Only rules for every application, which cannot be pinned.
+        | Request::GroupReplace { .. } => false,
+    }
+}
+
 impl<E: Enforcer> Controller<E> {
     /// The files the periodic check should read (without holding the controller).
     pub fn pin_targets(&self, now: u64) -> Vec<PinTarget> {
@@ -219,6 +256,15 @@ impl<E: Enforcer> Controller<E> {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Whether a permit can depend on the readings: only allow-list mode has permits. In that
+    /// mode every pin counts, also of a rule that is switched off now: its schedule switches it
+    /// on without any request, and it is granted by its last verdict.
+    ///
+    /// Slow readings are safe otherwise because entering allow-list mode forgets every verdict.
+    pub fn pins_gate_permits(&self) -> bool {
+        self.cfg.mode == Mode::AllowList
     }
 
     /// Takes the result of reading one [`PinTarget`] and withdraws or restores the permit.
@@ -243,6 +289,8 @@ impl<E: Enforcer> Controller<E> {
             .set_verdict(target.id, read, &target.pin)
             .into_iter()
             .collect();
+        // Before any filter changes: a drop is attributed to the filters that were in force.
+        self.observe_events(now);
         log.extend(self.reconcile(target.id, now));
         log
     }
@@ -265,7 +313,7 @@ impl<E: Enforcer> Controller<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Mode;
+    use crate::events::{Cause, EventKind, NetEvent};
     use crate::proto::tests::{ctl, exe_rule, Fake};
     use crate::proto::{Request, Response};
 
@@ -321,6 +369,76 @@ mod tests {
             Response::State { pin_problems, .. } => pin_problems,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn only_requests_that_can_make_or_need_a_reading_wake_the_check() {
+        let rule = allow_rule(APP);
+        for req in [
+            Request::Add { rule: rule.clone() },
+            Request::AddPinned { rule: rule.clone() },
+            Request::Pin {
+                id: 1,
+                expect: None,
+            },
+            Request::Import {
+                rules: vec![rule.clone()],
+            },
+            Request::SetMode {
+                mode: Mode::AllowList,
+                confirm: true,
+            },
+            Request::SetMode {
+                mode: Mode::BlockList,
+                confirm: false,
+            },
+        ] {
+            assert!(may_leave_pins_unread(&req), "{req:?}");
+        }
+        let (path, name) = (APP.to_string(), "g".to_string());
+        for req in [
+            Request::Status,
+            Request::List,
+            Request::Remove { id: 1 },
+            Request::ConfirmMode,
+            Request::Panic,
+            Request::Events { after: 0 },
+            Request::Stats,
+            Request::StatsClear,
+            Request::LogFile { on: true },
+            Request::Apps,
+            Request::AppsTrack { on: true },
+            Request::AppsIgnore { path: path.clone() },
+            Request::AppsUnignore { path },
+            Request::AppsClear,
+            Request::GroupSet {
+                name: name.clone(),
+                enabled: true,
+            },
+            Request::GroupRemove { name: name.clone() },
+            Request::GroupReplace {
+                name,
+                rules: Vec::new(),
+            },
+        ] {
+            assert!(!may_leave_pins_unread(&req), "{req:?}");
+        }
+    }
+
+    #[test]
+    fn a_blocklist_cannot_bring_a_pin() {
+        let mut c = ctl();
+        let entries = ["1.2.3.4".parse().unwrap()];
+        let mut rules = crate::blocklist::rules_for("bl.x", &entries);
+        rules[0].pin = Some(digest('1'));
+        c.handle(
+            Request::GroupReplace {
+                name: "bl.x".into(),
+                rules,
+            },
+            0,
+        );
+        assert!(c.pin_targets(0).is_empty());
     }
 
     #[test]
@@ -576,6 +694,60 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_pin_needs_the_timer_only_until_its_permit_is_gone() {
+        let mut c = with_file('1');
+        c.handle(
+            Request::AddPinned {
+                rule: allow_rule(APP),
+            },
+            0,
+        );
+        assert!(!c.needs_timer(0), "block-list mode");
+        enter(&mut c);
+        c.handle(Request::ConfirmMode, 0);
+        assert!(!c.needs_timer(0), "granted");
+        c.enforcer.files.insert(APP.into(), digest('2'));
+        c.enforcer.fail_unblock = true;
+        check(&mut c, 1);
+        assert!(c.needs_timer(1), "the permit is still there");
+        c.enforcer.fail_unblock = false;
+        c.tick(2);
+        assert!(c.enforcer.live.is_empty());
+        assert!(!c.needs_timer(2), "withdrawn, the file is still wrong");
+    }
+
+    #[test]
+    fn drops_are_attributed_before_a_pin_result_changes_the_filters() {
+        let mut c = with_file('1');
+        c.handle(
+            Request::AddPinned {
+                rule: allow_rule(APP),
+            },
+            0,
+        );
+        enter(&mut c);
+        c.enforcer.origins.insert(10, Cause::Rule { id: 1 });
+        c.enforcer.forget_origins_on_unblock = true;
+        c.events.lock().unwrap().push(NetEvent {
+            time: 1,
+            kind: EventKind::Drop,
+            app: Some(APP.into()),
+            protocol: 6,
+            remote: None,
+            remote_port: 443,
+            local_port: 1,
+            filter_id: Some(10),
+        });
+        let t = c.pin_targets(1).remove(0);
+        c.apply_pin_result(&t, Ok(digest('2')), 1);
+        assert!(c.enforcer.live.is_empty() && c.enforcer.origins.is_empty());
+        let Response::Events { events } = c.handle(Request::Events { after: 0 }, 2).0 else {
+            panic!()
+        };
+        assert_eq!(events[0].cause, Some(Cause::Rule { id: 1 }));
+    }
+
+    #[test]
     fn a_block_rule_stays_enforced_whatever_the_file_does() {
         let mut c = with_file('1');
         c.handle(
@@ -707,6 +879,34 @@ mod tests {
     }
 
     #[test]
+    fn permits_depend_on_pins_in_allow_list_mode_only() {
+        let mut c = with_file('1');
+        let mut r = allow_rule(APP);
+        r.group = Some("g".into());
+        c.handle(Request::AddPinned { rule: r }, 0);
+        assert!(!c.pins_gate_permits());
+        enter(&mut c);
+        assert!(c.pins_gate_permits());
+        // Switched off: it can come back without a new reading.
+        c.handle(
+            Request::GroupSet {
+                name: "g".into(),
+                enabled: false,
+            },
+            0,
+        );
+        assert!(c.pins_gate_permits());
+        c.handle(
+            Request::SetMode {
+                mode: Mode::BlockList,
+                confirm: false,
+            },
+            0,
+        );
+        assert!(!c.pins_gate_permits());
+    }
+
+    #[test]
     fn leaving_allow_list_forgets_the_permits() {
         let mut c = with_file('1');
         c.handle(
@@ -728,6 +928,22 @@ mod tests {
         assert!(c.enforcer.live.is_empty());
         enter(&mut c);
         assert!(c.enforcer.live.contains(&1));
+    }
+
+    #[test]
+    fn retaining_drops_only_the_verdicts_of_rules_that_are_gone() {
+        let mut p = Pins::default();
+        p.retain(&[]);
+        for id in 1..=3 {
+            p.set_verdict(id, Ok(digest('1')), &digest('1'));
+        }
+        let mut kept = allow_rule(APP);
+        kept.id = 2;
+        p.retain(&[kept]);
+        assert_eq!(p.map.keys().copied().collect::<Vec<_>>(), vec![2]);
+        assert!(p.is_good(2));
+        p.retain(&[]);
+        assert!(p.map.is_empty());
     }
 
     #[test]

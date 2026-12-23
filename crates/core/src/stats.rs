@@ -63,7 +63,13 @@ impl Stats {
             let oldest = self
                 .apps
                 .iter()
-                .min_by_key(|(k, s)| (s.last_seen, s.blocked, (*k).clone()))
+                .min_by(|(ka, a), (kb, b)| {
+                    (a.last_seen, a.blocked, ka.as_str()).cmp(&(
+                        b.last_seen,
+                        b.blocked,
+                        kb.as_str(),
+                    ))
+                })
                 .map(|(k, _)| k.clone());
             if let Some(k) = oldest {
                 self.apps.remove(&k);
@@ -126,12 +132,13 @@ impl<E: Enforcer> Controller<E> {
                 return;
             };
             let mut new = log.since(self.observed, usize::MAX);
+            // Many drops come from few filters. Only for this call: ids change with the filters.
+            let mut causes: HashMap<u64, Cause> = HashMap::new();
             for e in &mut new {
                 if e.event.kind == EventKind::Drop {
-                    let cause = e
-                        .event
-                        .filter_id
-                        .map_or(Cause::Other, |id| self.enforcer.origin(id));
+                    let cause = e.event.filter_id.map_or(Cause::Other, |id| {
+                        *causes.entry(id).or_insert_with(|| self.enforcer.origin(id))
+                    });
                     e.cause = Some(cause);
                     log.set_cause(e.seq, cause);
                 }
@@ -228,6 +235,50 @@ mod tests {
         );
         c.handle(Request::StatsClear, 8);
         assert!(stats(&mut c, 9).0.is_empty());
+    }
+
+    #[test]
+    fn asks_once_per_filter_and_again_in_the_next_batch() {
+        let mut c = ctl();
+        let push = |c: &Controller<crate::proto::tests::Fake>, id| {
+            let mut log = c.events.lock().unwrap();
+            log.push(drop_of(r"C:\a.exe", Some(id)));
+        };
+        c.enforcer.origins.insert(10, Cause::Rule { id: 1 });
+        for id in [10, 10, 11, 10] {
+            push(&c, id);
+        }
+        c.observe_events(1);
+        assert_eq!(c.enforcer.origin_calls.get(), 2);
+        // The id belongs to another filter now.
+        c.enforcer.origins.insert(10, Cause::NoRule);
+        push(&c, 10);
+        c.observe_events(2);
+        assert_eq!(c.enforcer.origin_calls.get(), 3);
+        let causes: Vec<_> = c.events.lock().unwrap().since(0, 9);
+        let causes: Vec<_> = causes.iter().filter_map(|e| e.cause).collect();
+        let rule = Cause::Rule { id: 1 };
+        assert_eq!(causes, vec![rule, rule, Cause::Other, rule, Cause::NoRule]);
+    }
+
+    #[test]
+    fn the_program_that_makes_room_is_the_oldest_then_least_blocked_then_first_by_name() {
+        let mut s = Stats::default();
+        let add = |s: &mut Stats, app: &str, now| s.record(&drop_of(app, None), None, now);
+        for i in 0..MAX_STAT_APPS - 3 {
+            add(&mut s, &format!(r"C:\new{i}.exe"), 9);
+        }
+        // Seen last at the same time; `b` and `c` were blocked once, `a` twice.
+        for app in [r"C:\c.exe", r"C:\a.exe", r"C:\a.exe", r"C:\b.exe"] {
+            add(&mut s, app, 5);
+        }
+        assert_eq!(s.apps.len(), MAX_STAT_APPS);
+        for (n, gone) in [r"c:\b.exe", r"c:\c.exe", r"c:\a.exe"].iter().enumerate() {
+            assert!(s.apps.contains_key(*gone));
+            add(&mut s, &format!(r"C:\newcomer{n}.exe"), 9);
+            assert!(!s.apps.contains_key(*gone), "{gone}");
+            assert_eq!(s.apps.len(), MAX_STAT_APPS);
+        }
     }
 
     #[test]

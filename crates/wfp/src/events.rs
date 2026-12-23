@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
-use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
+use windows::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
 
 type Sink = Box<dyn Fn(NetEvent) + Send + Sync>;
 
@@ -52,11 +52,23 @@ fn filetime_to_unix(ft: windows::Win32::Foundation::FILETIME) -> u64 {
 
 /// `\Device\HarddiskVolume3\dir\a.exe` -> `C:\dir\a.exe` (None when no drive matches).
 fn nt_to_drive_path(nt: &str) -> Option<String> {
-    for letter in b'A'..=b'Z' {
-        let drive: Vec<u16> = format!("{}:", char::from(letter))
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+    // Every device target starts with a backslash: `System` and the like need no lookup.
+    if !nt.starts_with('\\') {
+        return None;
+    }
+    // Only the letters that exist are asked about. Nothing is cached between events: a letter
+    // can be mapped elsewhere at any time.
+    // SAFETY: plain call without arguments.
+    let drives = match unsafe { GetLogicalDrives() } {
+        // The call failed: ask about every letter.
+        0 => u32::MAX,
+        mask => mask,
+    };
+    for (bit, letter) in (b'A'..=b'Z').enumerate() {
+        if drives & (1 << bit) == 0 {
+            continue;
+        }
+        let drive = [u16::from(letter), u16::from(b':'), 0];
         let mut buf = [0u16; 512];
         // SAFETY: `drive` is NUL terminated and `buf` is a valid writable slice.
         let n = unsafe { QueryDosDeviceW(windows::core::PCWSTR(drive.as_ptr()), Some(&mut buf)) };
@@ -218,5 +230,35 @@ mod tests {
     #[test]
     fn unknown_nt_path_is_none() {
         assert_eq!(nt_to_drive_path("\\Device\\NoSuchVolume99\\a.exe"), None);
+    }
+
+    #[test]
+    fn a_name_without_a_leading_backslash_is_none() {
+        assert_eq!(nt_to_drive_path("System"), None);
+        assert_eq!(nt_to_drive_path(""), None);
+    }
+
+    #[test]
+    fn the_nt_path_of_the_system_drive_becomes_its_letter_again() {
+        let drive = std::env::var("SystemDrive").unwrap();
+        let name: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut buf = [0u16; 512];
+        // SAFETY: `name` is NUL terminated and `buf` is a valid writable slice.
+        let n = unsafe { QueryDosDeviceW(windows::core::PCWSTR(name.as_ptr()), Some(&mut buf)) };
+        assert_ne!(n, 0);
+        let end = buf.iter().position(|&c| c == 0).unwrap();
+        let target = String::from_utf16(&buf[..end]).unwrap();
+        let want = format!(r"{drive}\Windows\notepad.exe");
+        for device in [target.clone(), target.to_ascii_uppercase()] {
+            let got = nt_to_drive_path(&format!(r"{device}\Windows\notepad.exe"));
+            assert!(
+                got.as_deref()
+                    .is_some_and(|g| g.eq_ignore_ascii_case(&want)),
+                "{device}: {got:?}"
+            );
+        }
+        // The device alone, or a longer device name, is not a file on that drive.
+        assert_eq!(nt_to_drive_path(&target), None);
+        assert_eq!(nt_to_drive_path(&format!(r"{target}0000\a.exe")), None);
     }
 }
