@@ -1,4 +1,5 @@
 use crate::secure_dir::OwnedSd;
+use netgate_core::pin::may_leave_pins_unread;
 use netgate_core::proto::{
     read_line_max, Controller, Enforcer, Request, Response, MAX_REPLY, MAX_REQUEST, PIPE_NAME,
 };
@@ -13,7 +14,7 @@ use std::mem::ManuallyDrop;
 use std::os::windows::io::FromRawHandle;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
@@ -404,19 +405,27 @@ const APPS_SAMPLE_EVERY: Duration = Duration::from_secs(3);
 
 /// While tracking is on, notes which programs are connected or listening. The tables and the
 /// program paths are read without the controller lock. It only records: nothing here makes a
-/// rule or a filter.
-fn spawn_app_sampler(ctl: Arc<Mutex<Controller<WfpEnforcer>>>) {
+/// rule or a filter. While tracking is off it waits for the request that turns it on.
+fn spawn_app_sampler(ctl: Arc<Mutex<Controller<WfpEnforcer>>>, woken: Receiver<()>) {
     std::thread::spawn(move || {
+        let tracking = || {
+            ctl.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apps
+                .tracking()
+        };
         // A failure that repeats is reported once.
         let mut failing = false;
         loop {
+            if !tracking() {
+                // An older wake costs one more look. No sender is left: look now and then.
+                if woken.recv().is_err() {
+                    std::thread::sleep(APPS_SAMPLE_EVERY);
+                }
+                continue;
+            }
             std::thread::sleep(APPS_SAMPLE_EVERY);
-            let tracking = ctl
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .apps
-                .tracking();
-            if !tracking {
+            if !tracking() {
                 continue;
             }
             match conns::current() {
@@ -668,12 +677,13 @@ pub fn run(listening: impl FnOnce(Quiesce)) -> Result<(), String> {
         timer_woken,
         unseen,
     );
-    spawn_app_sampler(Arc::clone(&ctl));
-
-    let (wake_pins, pins_woken) = channel();
+    let (wake_sampler, sampler_woken) = sync_channel(1);
+    spawn_app_sampler(Arc::clone(&ctl), sampler_woken);
+    let (wake_pins, pins_woken) = sync_channel(1);
     spawn_pin_watch(Arc::clone(&ctl), pins_woken, wake_timer.clone());
     let wake = Wakes {
         timer: wake_timer,
+        sampler: wake_sampler,
         pins: wake_pins,
     };
 
@@ -688,7 +698,8 @@ pub fn run(listening: impl FnOnce(Quiesce)) -> Result<(), String> {
 /// How a request wakes the threads that rest.
 struct Wakes {
     timer: SyncSender<()>,
-    pins: Sender<()>,
+    sampler: SyncSender<()>,
+    pins: SyncSender<()>,
 }
 
 /// Pause between two rounds over the pinned programs, at least; four times as long as the
@@ -696,6 +707,9 @@ struct Wakes {
 /// of one processor. A request that adds rules or enters allow-list mode ends the pause. A
 /// replaced program keeps its permit for at most about a round and a pause.
 const PIN_CHECK_EVERY: Duration = Duration::from_secs(5);
+/// The pause while no rule is pinned. A request that pins one ends it; it has an end of its own
+/// so that no missed wake could leave a pin unwatched for good.
+const PIN_IDLE: Duration = Duration::from_secs(5 * 60);
 /// Longest wait of the periodic check for one file: one that is being held back (an oplock, a
 /// dying disk) counts as unreadable.
 const PIN_READ_LIMIT: Duration = Duration::from_secs(15);
@@ -758,7 +772,12 @@ fn spawn_pin_watch(
             }
             said = lines;
             let pause = PIN_CHECK_EVERY.max(reading.saturating_mul(4));
-            rest(&woken, pause, pause);
+            if targets.is_empty() {
+                rest(&woken, PIN_IDLE, pause);
+            } else {
+                rest(&woken, pause, pause);
+            }
+            // Before the rules are looked at again: a wake that comes later is kept.
             while woken.try_recv().is_ok() {}
         }
     });
@@ -829,14 +848,10 @@ fn serve(
         let reply = match read {
             Ok(Some(line)) => match serde_json::from_str::<Request>(&line) {
                 Ok(req) => {
-                    // These can leave pinned rules waiting for a reading.
-                    let unread = matches!(
-                        req,
-                        Request::Add { .. } | Request::Import { .. } | Request::SetMode { .. }
-                    );
+                    let unread = may_leave_pins_unread(&req);
                     let reply = dispatch(ctl, cfg_path, wake, req);
                     if unread {
-                        let _ = wake.pins.send(());
+                        nudge(&wake.pins);
                     }
                     reply
                 }
@@ -935,6 +950,9 @@ fn dispatch(
     // Whatever the reply: a `remove` or `panic` that failed changes nothing and is retried.
     if c.needs_timer(now()) {
         nudge(&wake.timer);
+    }
+    if c.apps.tracking() {
+        nudge(&wake.sampler);
     }
     if changed {
         if let Err(e) = c.config_to_save().save(cfg_path) {

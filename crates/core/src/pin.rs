@@ -12,7 +12,7 @@
 //! ([`Controller::path_to_read`]).
 
 use crate::gate::{Filters, Installed};
-use crate::proto::{Controller, Enforcer};
+use crate::proto::{Controller, Enforcer, Request};
 use crate::rule::{AppId, Rule, RuleAction};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -202,6 +202,38 @@ impl Pins {
     }
 }
 
+/// Whether this request can leave a pinned rule waiting for a reading: the service wakes its
+/// periodic check after it, whatever the reply. That check rests while no rule is pinned, so
+/// every request that can make the first pin belongs here. No catch-all arm on purpose: a new
+/// request has to be judged.
+pub fn may_leave_pins_unread(req: &Request) -> bool {
+    match req {
+        Request::Add { .. }
+        | Request::AddPinned { .. }
+        | Request::Pin { .. }
+        | Request::Import { .. }
+        | Request::SetMode { .. } => true,
+        Request::Status
+        | Request::List
+        | Request::Remove { .. }
+        | Request::ConfirmMode
+        | Request::Panic
+        | Request::Events { .. }
+        | Request::Stats
+        | Request::StatsClear
+        | Request::LogFile { .. }
+        | Request::Apps
+        | Request::AppsTrack { .. }
+        | Request::AppsIgnore { .. }
+        | Request::AppsUnignore { .. }
+        | Request::AppsClear
+        | Request::GroupSet { .. }
+        | Request::GroupRemove { .. }
+        // Only rules for every application, which cannot be pinned.
+        | Request::GroupReplace { .. } => false,
+    }
+}
+
 impl<E: Enforcer> Controller<E> {
     /// The files the periodic check should read (without holding the controller).
     pub fn pin_targets(&self, now: u64) -> Vec<PinTarget> {
@@ -324,6 +356,76 @@ mod tests {
             Response::State { pin_problems, .. } => pin_problems,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn only_requests_that_can_make_or_need_a_reading_wake_the_check() {
+        let rule = allow_rule(APP);
+        for req in [
+            Request::Add { rule: rule.clone() },
+            Request::AddPinned { rule: rule.clone() },
+            Request::Pin {
+                id: 1,
+                expect: None,
+            },
+            Request::Import {
+                rules: vec![rule.clone()],
+            },
+            Request::SetMode {
+                mode: Mode::AllowList,
+                confirm: true,
+            },
+            Request::SetMode {
+                mode: Mode::BlockList,
+                confirm: false,
+            },
+        ] {
+            assert!(may_leave_pins_unread(&req), "{req:?}");
+        }
+        let (path, name) = (APP.to_string(), "g".to_string());
+        for req in [
+            Request::Status,
+            Request::List,
+            Request::Remove { id: 1 },
+            Request::ConfirmMode,
+            Request::Panic,
+            Request::Events { after: 0 },
+            Request::Stats,
+            Request::StatsClear,
+            Request::LogFile { on: true },
+            Request::Apps,
+            Request::AppsTrack { on: true },
+            Request::AppsIgnore { path: path.clone() },
+            Request::AppsUnignore { path },
+            Request::AppsClear,
+            Request::GroupSet {
+                name: name.clone(),
+                enabled: true,
+            },
+            Request::GroupRemove { name: name.clone() },
+            Request::GroupReplace {
+                name,
+                rules: Vec::new(),
+            },
+        ] {
+            assert!(!may_leave_pins_unread(&req), "{req:?}");
+        }
+    }
+
+    #[test]
+    fn a_blocklist_cannot_bring_a_pin() {
+        let mut c = ctl();
+        let entries = ["1.2.3.4".parse().unwrap()];
+        let mut rules = crate::blocklist::rules_for("bl.x", &entries);
+        rules[0].pin = Some(digest('1'));
+        c.handle(
+            Request::GroupReplace {
+                name: "bl.x".into(),
+                rules,
+            },
+            0,
+        );
+        assert!(c.pin_targets(0).is_empty());
     }
 
     #[test]
