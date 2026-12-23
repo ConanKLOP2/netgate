@@ -17,9 +17,12 @@ use netgate_core::{
     blocklist, fixed_permits, scope_conditions, validate_exe_path, AddrSpec, Family, FixedPermit,
     PermitLayer, Scope, ScopeCondition,
 };
+use std::collections::BTreeMap;
 use std::fmt;
 use std::mem::zeroed;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 pub use target::Target;
 use target::{prepare, AppIdBlob, Prepared};
 use windows::core::{GUID, PWSTR};
@@ -162,22 +165,77 @@ pub struct AllowListIds {
 /// `std::fs::canonicalize` on a helper thread with a time limit: a drive letter mapped to a share
 /// that no longer answers can block it for a minute or more, and the caller holds the service's
 /// controller lock (a stalled `panic` and allow-list revert). The abandoned thread ends on its own
-/// when the call finally returns.
+/// when the call finally returns; until then the same path is refused at once, so that retries do
+/// not pile up threads.
 fn canonicalize_within(
     path: &str,
     limit: std::time::Duration,
 ) -> Result<std::path::PathBuf, WfpError> {
-    let (tx, rx) = std::sync::mpsc::channel();
     let owned = path.to_string();
-    std::thread::spawn(move || {
-        let _ = tx.send(std::fs::canonicalize(owned));
-    });
+    answer_within(path, limit, move || std::fs::canonicalize(owned))
+}
+
+/// Per path, the lookups that were given up and have not come back yet.
+static OVERDUE: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+fn overdue() -> MutexGuard<'static, BTreeMap<String, usize>> {
+    OVERDUE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How one lookup ended up; only touched while the `OVERDUE` lock is held.
+#[derive(Default)]
+struct Lookup {
+    done: AtomicBool,
+    given_up: AtomicBool,
+}
+
+/// `work`, the lookup of `path`, on a thread of its own and given up after `limit`. Lookups that
+/// are merely running at the same time do not disturb each other.
+fn answer_within<T: Send + 'static>(
+    path: &str,
+    limit: std::time::Duration,
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, WfpError> {
+    if overdue().contains_key(path) {
+        return Err(WfpError::Path(
+            "an earlier lookup of this path has not returned (an unreachable drive?)".into(),
+        ));
+    }
+    let lookup = Arc::new(Lookup::default());
+    let theirs = Arc::clone(&lookup);
+    let owned = path.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let result = work();
+            {
+                let mut map = overdue();
+                theirs.done.store(true, Ordering::SeqCst);
+                if theirs.given_up.load(Ordering::SeqCst) {
+                    if let Some(n) = map.get_mut(&owned) {
+                        *n = n.saturating_sub(1);
+                        if *n == 0 {
+                            map.remove(&owned);
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(result);
+        })
+        .map_err(|e| WfpError::Path(e.to_string()))?;
     match rx.recv_timeout(limit) {
         Ok(r) => r.map_err(|e| WfpError::Path(e.to_string())),
-        Err(_) => Err(WfpError::Path(format!(
-            "the path did not answer within {} s (an unreachable drive?)",
-            limit.as_secs()
-        ))),
+        Err(_) => {
+            let mut map = overdue();
+            if !lookup.done.load(Ordering::SeqCst) {
+                lookup.given_up.store(true, Ordering::SeqCst);
+                *map.entry(path.to_string()).or_insert(0) += 1;
+            }
+            Err(WfpError::Path(format!(
+                "the path did not answer within {} s (an unreachable drive?)",
+                limit.as_secs()
+            )))
+        }
     }
 }
 
@@ -1153,5 +1211,60 @@ mod tests {
             std::time::Duration::from_secs(5),
         );
         assert!(matches!(missing, Err(WfpError::Path(_))));
+    }
+
+    #[test]
+    fn a_lookup_that_hangs_is_not_started_again_until_it_returns() {
+        let path = r"C:\held\lookup.exe";
+        let long = std::time::Duration::from_secs(5);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let first = answer_within(path, std::time::Duration::from_millis(50), move || {
+            let _ = held.recv();
+            Ok(1)
+        });
+        assert!(first.unwrap_err().to_string().contains("did not answer"));
+        let (ran, never) = std::sync::mpsc::channel::<()>();
+        let second = answer_within(path, long, move || {
+            let _ = ran.send(());
+            Ok(2)
+        });
+        assert!(second.unwrap_err().to_string().contains("has not returned"));
+        // Refused without running: the closure was dropped, not called.
+        assert!(never.recv().is_err());
+        // Another path is not affected.
+        assert_eq!(
+            answer_within(r"C:\held\other.exe", long, || Ok(3)).unwrap(),
+            3
+        );
+        release.send(()).unwrap();
+        // Once it came back the path is looked up again.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let again = loop {
+            let got = answer_within(path, long, || Ok(4));
+            if got.is_ok() || std::time::Instant::now() > deadline {
+                break got;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(again.unwrap(), 4);
+    }
+
+    #[test]
+    fn healthy_lookups_of_one_path_at_the_same_time_are_not_refused() {
+        let path = r"C:\twice\lookup.exe";
+        let long = std::time::Duration::from_secs(30);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, running) = std::sync::mpsc::channel::<()>();
+        let first = std::thread::spawn(move || {
+            answer_within(path, long, move || {
+                let _ = started.send(());
+                let _ = held.recv();
+                Ok(1)
+            })
+        });
+        running.recv().unwrap();
+        assert_eq!(answer_within(path, long, || Ok(2)).unwrap(), 2);
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap(), 1);
     }
 }
