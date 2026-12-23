@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod elevate;
+mod gpu;
 mod i18n;
 mod lock;
 mod model;
@@ -2730,18 +2731,24 @@ fn main() -> eframe::Result {
         elevate::relaunch();
         return Ok(());
     }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("netgate")
-            .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([820.0, 480.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "netgate",
-        options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
-    )
+    gpu::run(|wgpu_options, created| {
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("netgate")
+                .with_inner_size([1100.0, 700.0])
+                .with_min_inner_size([820.0, 480.0]),
+            wgpu_options,
+            ..Default::default()
+        };
+        eframe::run_native(
+            "netgate",
+            options,
+            Box::new(|cc| {
+                created.set(true);
+                Ok(Box::new(App::new(cc)))
+            }),
+        )
+    })
 }
 
 /// Headless rendering of every screen with fake state: layout assertions always run; PNG snapshots
