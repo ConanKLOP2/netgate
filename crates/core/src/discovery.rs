@@ -32,8 +32,11 @@ const MAX_FILE: u64 = 1024 * 1024;
 /// the pause between two samples or between the retries of a blocked program, so programs that
 /// are all active do not push each other out in turn.
 const KEPT_FOR_SECS: u64 = 60;
-/// Shortest time between two saves that only count observations.
+/// Shortest time between two saves of what was observed, when a program came or went.
 pub const SAVE_EVERY_SECS: u64 = 60;
+/// The same when only counts and times changed: a crash costs at most these, unless a save failed
+/// just before (it is tried again after [`SAVE_EVERY_SECS`]).
+pub const COUNTS_EVERY_SECS: u64 = 600;
 const FILE_VERSION: u32 = 1;
 
 /// One program that was noticed.
@@ -77,6 +80,9 @@ pub struct AppBook {
     /// Programs pushed out, or at least once left out, because the list or a folder was full.
     evicted: u64,
     dirty: bool,
+    /// The change that is not on disk is one of the programs listed, not only of their counts.
+    /// Also set after a failed save, whatever it carried.
+    set_changed: bool,
     /// Something the user asked for is not on disk yet: save without waiting.
     urgent: bool,
     /// The text taken last carried such a change.
@@ -108,6 +114,11 @@ fn folder(key: &str) -> &str {
 impl AppBook {
     pub fn tracking(&self) -> bool {
         self.tracking
+    }
+
+    /// Whether something is not on disk yet (see [`Self::take_save`]).
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     pub fn evicted(&self) -> u64 {
@@ -155,6 +166,8 @@ impl AppBook {
                 self.apps.remove(&oldest.0);
                 self.evicted = self.evicted.saturating_add(1);
             }
+            // The program is added below.
+            self.set_changed = true;
         }
         self.dirty = true;
         let a = self.apps.entry(key).or_insert_with(|| SeenProgram {
@@ -205,10 +218,16 @@ impl AppBook {
 
     /// Drops programs that got a rule: they need no decision and must not hold a place.
     pub(crate) fn forget_ruled(&mut self, rules: &[Rule], now: u64) {
+        if self.apps.is_empty() {
+            return;
+        }
         let ruled = ruled_paths(rules, now);
         let before = self.apps.len();
         self.apps.retain(|k, _| !ruled.contains(k));
-        self.dirty |= self.apps.len() != before;
+        if self.apps.len() != before {
+            self.dirty = true;
+            self.set_changed = true;
+        }
     }
 
     /// Hide a listed program from now on. It stays without a rule.
@@ -247,6 +266,10 @@ impl AppBook {
     /// Listed programs that no unexpired exe rule names, in the order they first appeared (so
     /// that rows do not move under the pointer).
     pub fn without_rule(&self, rules: &[Rule], now: u64) -> Vec<SeenProgram> {
+        // Also while tracking is off, which keeps the list.
+        if self.apps.is_empty() {
+            return Vec::new();
+        }
         let ruled = ruled_paths(rules, now);
         let mut v: Vec<SeenProgram> = self
             .apps
@@ -263,10 +286,16 @@ impl AppBook {
     }
 
     /// The text to write now, if anything is due: changes the user asked for at once,
-    /// observations at most every [`SAVE_EVERY_SECS`].
+    /// observations at most every [`SAVE_EVERY_SECS`], or every [`COUNTS_EVERY_SECS`] while the
+    /// programs listed stay the same.
     pub fn take_save(&mut self, now: u64) -> Option<String> {
-        let due = (self.urgent && now >= self.retry_at)
-            || now.saturating_sub(self.saved_at) >= SAVE_EVERY_SECS;
+        let pause = if self.set_changed {
+            SAVE_EVERY_SECS
+        } else {
+            COUNTS_EVERY_SECS
+        };
+        let due =
+            (self.urgent && now >= self.retry_at) || now.saturating_sub(self.saved_at) >= pause;
         if !self.dirty || !due {
             return None;
         }
@@ -278,15 +307,18 @@ impl AppBook {
         };
         let text = serde_json::to_string(&file).ok()?;
         self.dirty = false;
+        self.set_changed = false;
         self.taken_urgent = self.urgent;
         self.urgent = false;
         self.saved_at = now;
         Some(text)
     }
 
-    /// A save failed. A change the user asked for is tried again after a few seconds.
+    /// A save failed. A change the user asked for is tried again after a few seconds, anything
+    /// else within [`SAVE_EVERY_SECS`]: counts have waited long enough already.
     pub fn save_failed(&mut self) {
         self.dirty = true;
+        self.set_changed = true;
         self.urgent |= self.taken_urgent;
         self.retry_at = self.saved_at.saturating_add(RETRY_AFTER_SECS);
     }
@@ -330,6 +362,7 @@ impl AppBook {
         book.tracking = file.tracking;
         book.evicted = 0;
         book.dirty = false;
+        book.set_changed = false;
         Ok(book)
     }
 
@@ -607,6 +640,94 @@ mod tests {
     }
 
     #[test]
+    fn programs_that_come_or_go_are_saved_within_a_minute() {
+        let saved_after = |change: &dyn Fn(&mut AppBook)| {
+            let mut b = on();
+            // A full folder of programs, all on disk.
+            for i in 0..MAX_PER_FOLDER {
+                let p = format!(r"C:\one\a{i}.exe");
+                b.record_sighting(&p, Sighting::Connected, 1000 + i as u64);
+            }
+            assert!(b.take_save(2000).is_some());
+            change(&mut b);
+            [SAVE_EVERY_SECS, COUNTS_EVERY_SECS]
+                .into_iter()
+                .find(|s| b.take_save(2000 + s).is_some())
+        };
+        let seen = |p: &'static str| {
+            move |b: &mut AppBook| b.record_sighting(p, Sighting::Connected, 2001)
+        };
+        assert_eq!(saved_after(&|_| ()), None);
+        let counts = seen(r"C:\one\a0.exe");
+        assert_eq!(saved_after(&counts), Some(COUNTS_EVERY_SECS));
+        assert_eq!(saved_after(&seen(r"C:\two\b.exe")), Some(SAVE_EVERY_SECS));
+        // Takes the place of another one.
+        let pushes_out = seen(r"C:\one\b.exe");
+        assert_eq!(saved_after(&pushes_out), Some(SAVE_EVERY_SECS));
+        let ruled = |b: &mut AppBook| b.forget_ruled(&[exe_rule(r"C:\one\a1.exe")], 2001);
+        assert_eq!(saved_after(&ruled), Some(SAVE_EVERY_SECS));
+        let other_rule = |b: &mut AppBook| b.forget_ruled(&[exe_rule(r"C:\x.exe")], 2001);
+        assert_eq!(saved_after(&other_rule), None);
+        // The write of a new program fails: it is still due a minute later.
+        let mut b = on();
+        assert!(b.take_save(2000).is_some());
+        b.record_sighting(r"C:\two\b.exe", Sighting::Connected, 2001);
+        assert!(b.take_save(2000 + SAVE_EVERY_SECS).is_some());
+        b.save_failed();
+        let retry = 2000 + 2 * SAVE_EVERY_SECS;
+        assert_eq!(b.take_save(retry - 1), None);
+        assert!(b.take_save(retry).is_some());
+    }
+
+    #[test]
+    fn a_failed_save_of_counts_is_retried_within_a_minute() {
+        let mut b = on();
+        b.record_sighting(r"C:\a.exe", Sighting::Connected, 1000);
+        assert!(b.take_save(1000).is_some());
+        b.record_sighting(r"C:\a.exe", Sighting::Connected, 1001);
+        let failed = 1000 + COUNTS_EVERY_SECS;
+        assert_eq!(b.take_save(failed - 1), None);
+        assert!(b.take_save(failed).is_some());
+        b.save_failed();
+        assert_eq!(b.take_save(failed + SAVE_EVERY_SECS - 1), None);
+        let saved = failed + SAVE_EVERY_SECS;
+        assert!(b.take_save(saved).is_some());
+        // Once a save went through, counts wait for their own pace again.
+        b.record_sighting(r"C:\a.exe", Sighting::Connected, saved + 1);
+        assert_eq!(b.take_save(saved + COUNTS_EVERY_SECS - 1), None);
+        assert!(b.take_save(saved + COUNTS_EVERY_SECS).is_some());
+    }
+
+    #[test]
+    fn the_list_is_kept_and_cleaned_while_tracking_is_off() {
+        let mut b = on();
+        b.record_sighting(r"C:\a.exe", Sighting::Connected, 1);
+        b.record_sighting(r"C:\b.exe", Sighting::Connected, 1);
+        b.set_tracking(false);
+        let paths = |b: &AppBook, rules: &[Rule]| -> Vec<String> {
+            let v = b.without_rule(rules, 2);
+            v.into_iter().map(|a| a.path).collect()
+        };
+        let ruled = [exe_rule(r"C:\a.exe")];
+        assert_eq!(paths(&b, &[]), [r"C:\a.exe", r"C:\b.exe"]);
+        assert_eq!(paths(&b, &ruled), [r"C:\b.exe"]);
+        b.forget_ruled(&ruled, 2);
+        assert_eq!(paths(&b, &[]), [r"C:\b.exe"]);
+    }
+
+    #[test]
+    fn a_loaded_list_waits_for_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("apps.json");
+        let mut b = on();
+        b.record_sighting(r"C:\a.exe", Sighting::Connected, 1);
+        AppBook::write(&file, &b.take_save(1).unwrap()).unwrap();
+        let mut back = AppBook::load(&file).unwrap();
+        assert!(!back.is_dirty() && !back.set_changed);
+        assert_eq!(back.take_save(100_000), None);
+    }
+
+    #[test]
     fn a_name_that_could_not_be_converted_is_not_listed() {
         let mut b = on();
         b.record_event(&event("C:\\x\\a\u{fffd}.exe", EventKind::Drop, 1));
@@ -638,7 +759,14 @@ mod tests {
         AppBook::write(&file, &text).unwrap();
         b.record_sighting(r"C:\a.exe", Sighting::Listening, 1001);
         assert_eq!(b.take_save(1001), None, "observations wait");
-        let text = b.take_save(1000 + SAVE_EVERY_SECS).unwrap();
+        let saved = 1000 + SAVE_EVERY_SECS;
+        assert_eq!(b.take_save(saved - 1), None);
+        assert!(b.take_save(saved).is_some(), "a new program");
+        // Seen again: only its counts change.
+        b.record_sighting(r"C:\a.exe", Sighting::Connected, saved + 1);
+        assert_eq!(b.take_save(saved + SAVE_EVERY_SECS), None);
+        assert_eq!(b.take_save(saved + COUNTS_EVERY_SECS - 1), None);
+        let text = b.take_save(saved + COUNTS_EVERY_SECS).unwrap();
         AppBook::write(&file, &text).unwrap();
         let back = AppBook::load(&file).unwrap();
         assert!(back.tracking());

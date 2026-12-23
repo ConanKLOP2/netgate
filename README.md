@@ -73,7 +73,7 @@ netgate pin 3 <sha256>                                # chỉ nhận nếu file 
 
 - **Luật cho phép** không cấp quyền gì khi file ở đường dẫn đó không còn đúng mã đã ghim (bị thay, được cập nhật, bị xóa, không đọc được). Quyền được trả lại khi file đúng trở lại, hoặc khi bạn `netgate pin`.
 - **Luật chặn** vẫn giữ nguyên bộ lọc và chỉ cảnh báo. Chương trình bị đổi tên hoặc chuyển chỗ vẫn thoát được luật chặn.
-- Service đọc lại **toàn bộ nội dung** mọi file đã ghim theo vòng: nghỉ ít nhất 5 giây giữa hai vòng, lâu hơn nếu file lớn (để việc băm không chiếm quá khoảng 1/5 một nhân CPU). File bị thay vẫn giữ quyền cho tới vòng kế tiếp. File bị giữ lại (oplock, ổ hỏng) quá 15 giây (8 giây khi đang chờ lệnh `pin` / `add --pin`) tính là không đọc được.
+- Service đọc lại **toàn bộ nội dung** mọi file đã ghim theo vòng. Ở chế độ allow-list: nghỉ ít nhất 5 giây giữa hai vòng, lâu hơn nếu file lớn (để việc băm không chiếm quá khoảng 1/5 một nhân CPU). Ở chế độ block-list không có quyền nào phụ thuộc vào kết quả đọc, nên service chỉ đọc để cảnh báo: nghỉ ít nhất 20 giây, lâu hơn nếu file lớn (khoảng 1/20 một nhân CPU); vì vậy cảnh báo "file đã ghim bị đổi" có thể chậm khoảng 20 giây, lâu hơn với file rất lớn. Khi vào allow-list, mọi file được đọc lại ngay. File bị thay vẫn giữ quyền cho tới vòng kế tiếp. File bị giữ lại (oplock, ổ hỏng) quá 15 giây (8 giây khi đang chờ lệnh `pin` / `add --pin`) tính là không đọc được.
 - Sau khi service khởi động, khi vào chế độ allow-list, sau khi nhập luật hoặc thêm luật kèm mã ghim sẵn, luật cho phép chỉ được cấp quyền khi file đã được đọc lại; trong lúc đó `netgate list` ghi "chưa kiểm tra". File lớn hoặc nhiều file thì chờ lâu hơn.
 - Người có quyền ghi vào thư mục chứa chương trình và canh đúng lúc kiểm tra để tráo file qua lại vẫn có thể giữ quyền. Nên để chương trình được ghim trong thư mục chỉ quản trị viên ghi được.
 - Một luật cho phép **không ghim** của cùng chương trình vẫn cho phép nó.
@@ -94,7 +94,7 @@ netgate group remove games --yes # xóa mọi luật trong nhóm
 
 - Luật chỉ có hiệu lực trong khung giờ. Luật chặn ngoài giờ không chặn; luật cho phép (ở chế độ allow-list) ngoài giờ không cấp quyền. `--days` không kèm `--hours` là cả ngày; khung qua nửa đêm (`22:00-06:00`) tính theo ngày bắt đầu.
 - Lịch ghi sẵn độ lệch so với UTC lúc tạo (mặc định của máy, hoặc `--utc-offset +07:00`), vì người dùng thường đổi được múi giờ Windows. Đổi lại, lịch **không theo giờ mùa hè**. Giờ được xét theo đồng hồ hệ thống (đổi đồng hồ cần quyền).
-- Service xét lại mỗi giây. Thêm hoặc gỡ bộ lọc thất bại thì được báo trong `netgate status` và thử lại.
+- Service xét lại mỗi giây khi có luật theo lịch, luật có hạn hoặc việc cần thử lại (không có gì phụ thuộc thời gian thì nó ngủ tới 30 giây). Thêm hoặc gỡ bộ lọc thất bại thì được báo trong `netgate status` và thử lại.
 - Với WFP thật đã kiểm bật/tắt và gỡ nhóm luật (D46). **Lịch** cũng đã kiểm, kể cả việc tự bật và tự tắt theo giờ (D56); chưa biết kết nối đang mở có bị cắt khi khung giờ bắt đầu hay không. Chi tiết: D40 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Blocklist địa chỉ
@@ -135,6 +135,7 @@ netgate apps off
 - Trong giao diện (mục ứng dụng mới): **Cho phép** (bấm hai lần, chiều đi ra, có thể ghim), **Chặn**, **Bỏ qua**. `svchost.exe` không có nút Cho phép; hãy dùng luật theo service. Đường dẫn có ký tự vô hình hoặc đảo chiều chữ được hiện thành `\u{..}` và cũng không có nút Cho phép.
 - Luật cho phép chỉ có tác dụng ở chế độ allow-list, nên có thể duyệt trước rồi mới bật chế độ đó.
 - Lưu ở `%ProgramData%\netgate\apps.json` (chỉ SYSTEM và Administrators): đường dẫn chương trình, thời điểm và số lần; không lưu địa chỉ đích. Tối đa 500 chương trình (32 mỗi thư mục) và 256 mục bỏ qua. Người dùng thường vẫn có thể làm đầy danh sách bằng cách chạy nhiều chương trình từ nhiều thư mục.
+- Chương trình mới được lưu trong vòng một phút; khi chỉ có số lần và thời điểm thay đổi thì 10 phút lưu một lần (ghi lỗi thì thử lại sau một phút), nên nếu service bị tắt hoặc gặp sự cố có thể mất khoảng 10 phút số đếm gần nhất.
 - Chưa chạy với service thật. Chi tiết: D39 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Thống kê và file nhật ký
@@ -148,6 +149,7 @@ netgate log off
 ```
 
 - Thống kê đếm theo sự kiện WFP, giữ trong bộ nhớ của service (mất khi khởi động lại), tối đa 300 chương trình. Cột "bởi netgate" tách các lần chặn do filter của netgate khỏi Windows Firewall hay phần mềm khác. Kết nối được phép chỉ đếm được khi Windows bật audit; **không đo dung lượng**.
+- Khi giao diện không mở, và cả file nhật ký lẫn theo dõi ứng dụng đều tắt, service gom sự kiện tới 30 giây mới đếm, nên thời điểm trong thống kê có thể trễ tới 30 giây.
 - File nhật ký (gỡ cài đặt giữ lại nó, trừ khi dùng `-RemoveConfig`): `%ProgramData%\netgate\logs\netgate.log` (chỉ SYSTEM và Administrators đọc được), mỗi dòng một JSON, tối đa 5 MiB mỗi file và 4 file cũ. File chứa **địa chỉ đích** của các kết nối bị chặn (và cả kết nối được phép nếu Windows bật audit). Chương trình bất kỳ tạo ra nhiều kết nối bị chặn có thể đẩy dòng cũ ra ngoài, nên đây không phải bằng chứng kiểm toán.
 - Với WFP thật đã kiểm: sự kiện chặn được gắn đúng số luật hoặc "(no rule)" và được đếm là "bởi netgate". File nhật ký mới kiểm bằng test. Chi tiết: D42 và D46 trong [docs/DECISIONS.md](docs/DECISIONS.md).
 

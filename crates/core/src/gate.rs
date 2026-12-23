@@ -80,6 +80,11 @@ impl Filters {
         self.wait.remove(&id);
     }
 
+    /// Whether a change of filters failed and is still to be tried again.
+    fn unsettled(&self) -> bool {
+        !self.failed.is_empty() || !self.wait.is_empty()
+    }
+
     fn fail(&mut self, id: u64, why: String) {
         self.state.insert(id, Installed::Unsure);
         self.failed.insert(id, why);
@@ -101,6 +106,9 @@ impl Filters {
     }
 
     pub(crate) fn retain(&mut self, rules: &[Rule]) {
+        if self.state.is_empty() && self.failed.is_empty() && self.wait.is_empty() {
+            return;
+        }
         let ids: HashSet<u64> = rules.iter().map(|r| r.id).collect();
         self.state.retain(|id, _| ids.contains(id));
         self.failed.retain(|id, _| ids.contains(id));
@@ -157,6 +165,30 @@ impl<E: Enforcer> Controller<E> {
             && self.switched_on(r, now)
             && (r.action == RuleAction::Block
                 || (self.cfg.mode == Mode::AllowList && self.pins.may_grant(r)))
+    }
+
+    /// Whether [`Self::tick`] has to run every second: something ends, opens, is retried or waits
+    /// to be written. While this is false only a request, a pin result or new network events can
+    /// give the timer work, and whoever brings those wakes it.
+    ///
+    /// Anything with a time counts from the start, however far off it is: a long sleep towards a
+    /// deadline would be stretched by a suspend, and a permit would outlive its end.
+    pub fn needs_timer(&self, now: u64) -> bool {
+        self.pending_secs_left(now).is_some()
+            || self.panic_unfinished()
+            || self.cfg.log_to_file
+            || self.journal.is_waiting()
+            || self.apps.tracking()
+            || self.apps.is_dirty()
+            || self.filters.unsettled()
+            || self.cfg.rules.iter().any(|r| {
+                r.expires_at.is_some()
+                    || r.schedule.is_some()
+                    || match self.filters.of(r.id) {
+                        Installed::Unsure => true,
+                        have => managed(r) && (have == Installed::Filters) != self.wanted(r, now),
+                    }
+            })
     }
 
     /// Ids of stored rules that are off because of their schedule or group.
@@ -528,6 +560,157 @@ mod tests {
         );
         assert!(matches!(resp, Response::Ok { .. }), "{resp:?}");
         c.handle(Request::ConfirmMode, now);
+    }
+
+    #[test]
+    fn nothing_needs_the_timer_with_plain_rules() {
+        let mut c = ctl();
+        assert!(!c.needs_timer(0), "the default config");
+        add(&mut c, exe_rule(r"C:\a.exe"), 0);
+        add(&mut c, grouped(r"C:\b.exe", "g"), 0);
+        assert!(!c.needs_timer(0));
+        c.handle(
+            Request::GroupSet {
+                name: "g".into(),
+                enabled: false,
+            },
+            0,
+        );
+        assert!(!c.needs_timer(0), "switched off and withdrawn");
+    }
+
+    #[test]
+    fn an_unconfirmed_allow_list_needs_the_timer() {
+        let mut c = ctl();
+        let start = Request::SetMode {
+            mode: Mode::AllowList,
+            confirm: true,
+        };
+        c.handle(start.clone(), 0);
+        assert!(c.needs_timer(0) && c.needs_timer(1_000), "also when due");
+        c.handle(Request::ConfirmMode, 1);
+        assert!(!c.needs_timer(1), "confirmed");
+        c.handle(
+            Request::SetMode {
+                mode: Mode::BlockList,
+                confirm: false,
+            },
+            2,
+        );
+        c.handle(start, 3);
+        assert!(c.needs_timer(3));
+        c.tick(1_000);
+        assert_eq!(c.cfg.mode, Mode::BlockList);
+        assert!(!c.needs_timer(1_000), "reverted");
+    }
+
+    #[test]
+    fn a_failed_panic_needs_the_timer() {
+        for allow_list in [false, true] {
+            let mut c = ctl();
+            if allow_list {
+                enter(&mut c, 0);
+            }
+            c.enforcer.fail_panic = true;
+            c.handle(Request::Panic, 1);
+            assert!(c.needs_timer(1));
+            c.enforcer.fail_panic = false;
+            c.handle(Request::Panic, 2);
+            assert!(!c.needs_timer(2));
+        }
+    }
+
+    #[test]
+    fn the_log_file_needs_the_timer_until_its_last_line_is_taken() {
+        let mut c = ctl();
+        c.handle(Request::LogFile { on: true }, 0);
+        c.journal.take(0);
+        assert!(c.needs_timer(0), "on, although no line waits");
+        c.handle(Request::LogFile { on: false }, 1);
+        assert!(c.needs_timer(1), "its last line waits");
+        c.journal.take(1);
+        assert!(!c.needs_timer(1));
+        c.journal.unwritten("a line\n");
+        assert!(c.needs_timer(1), "a lost line is reported");
+        c.journal.take(2);
+        assert!(!c.needs_timer(2));
+    }
+
+    #[test]
+    fn tracking_and_an_unsaved_program_list_need_the_timer() {
+        let mut c = ctl();
+        c.handle(Request::AppsTrack { on: true }, 0);
+        assert!(c.apps.take_save(0).is_some());
+        assert!(c.needs_timer(0), "on, although all is saved");
+        c.handle(Request::AppsTrack { on: false }, 1);
+        assert!(c.needs_timer(1), "not saved yet");
+        assert!(c.apps.take_save(1).is_some());
+        assert!(!c.needs_timer(1));
+        c.apps.save_failed();
+        assert!(c.needs_timer(2), "the save is retried");
+    }
+
+    #[test]
+    fn a_rule_with_an_end_or_a_schedule_always_needs_the_timer() {
+        let mut ends = exe_rule(r"C:\a.exe");
+        ends.expires_at = Some(MONDAY + 1_000_000);
+        for rule in [
+            ends,
+            scheduled(RuleAction::Block),
+            scheduled(RuleAction::Allow),
+        ] {
+            let mut c = ctl();
+            add(&mut c, rule, MONDAY);
+            assert!(c.needs_timer(MONDAY), "however far off");
+            c.handle(Request::Remove { id: 1 }, MONDAY);
+            assert!(!c.needs_timer(MONDAY));
+        }
+    }
+
+    #[test]
+    fn a_failed_change_of_filters_needs_the_timer_until_it_is_done() {
+        // Refused by `remove`, which reports no change of the config.
+        let mut c = ctl();
+        add(&mut c, exe_rule(r"C:\a.exe"), 0);
+        c.enforcer.fail_unblock = true;
+        let (_, changed) = c.handle(Request::Remove { id: 1 }, 0);
+        assert!(!changed && c.needs_timer(0));
+        c.enforcer.fail_unblock = false;
+        c.tick(1);
+        assert!(!c.needs_timer(1));
+        // An installation that waits for its next try.
+        let mut c = ctl();
+        add(&mut c, grouped(r"C:\a.exe", "g"), 0);
+        let set = |enabled| Request::GroupSet {
+            name: "g".into(),
+            enabled,
+        };
+        c.handle(set(false), 0);
+        c.enforcer.fail_block = true;
+        c.handle(set(true), 0);
+        assert!(c.needs_timer(0));
+        c.enforcer.fail_block = false;
+        c.tick(100);
+        assert!(c.enforcer.live.contains(&1));
+        assert!(!c.needs_timer(100));
+    }
+
+    #[test]
+    fn a_managed_rule_that_is_not_what_it_should_be_needs_the_timer() {
+        // As after a start at which its installation failed: no failure is recorded.
+        let mut c = stored(vec![grouped(r"C:\a.exe", "g")]);
+        assert!(c.needs_timer(0), "wanted, not installed");
+        c.tick(0);
+        assert!(!c.needs_timer(0));
+        c.cfg.disabled_groups.push("g".into());
+        assert!(c.needs_timer(0), "installed, not wanted");
+        c.tick(1);
+        assert!(!c.needs_timer(1));
+        // A rebuild that is due, whatever kind of rule it is.
+        let mut c = stored(vec![exe_rule(r"C:\a.exe")]);
+        assert!(!c.needs_timer(0));
+        c.filters.state.insert(1, Installed::Unsure);
+        assert!(c.needs_timer(0));
     }
 
     #[test]
