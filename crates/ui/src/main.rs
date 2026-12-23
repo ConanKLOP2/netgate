@@ -137,6 +137,11 @@ enum Tab {
     Stats,
 }
 
+/// How many characters the number has when written out.
+fn digits(n: u64) -> usize {
+    n.checked_ilog10().map_or(1, |d| d as usize + 1)
+}
+
 /// State of the pipe connection as last reported by the worker.
 enum Link {
     /// No reply from the worker yet.
@@ -973,10 +978,10 @@ impl App {
                 }
                 Msg::Events(events) => {
                     let offset = local_utc_offset_secs();
+                    let held = self.held_rules();
                     for e in &events {
                         self.seen.record(e);
                         self.log.push(model::event_to_row(e, offset));
-                        let held = self.held_rules();
                         if let Some(b) = self.notifier.consider(e, &self.rules, &held, now_secs()) {
                             self.report_blocked(b);
                         }
@@ -1103,7 +1108,8 @@ impl App {
 
     fn language_menu(&mut self, ui: &mut egui::Ui) {
         let mut choice = None;
-        ui.menu_button(format!("{} ▾", self.t(Key::LangMenu)), |ui| {
+        // Segoe UI, which we load, has this arrow; a smaller one would search the system fonts.
+        ui.menu_button(format!("{} ▼", self.t(Key::LangMenu)), |ui| {
             for s in LangSetting::ALL {
                 let name = match s {
                     LangSetting::Auto => self.t(Key::LangAuto),
@@ -1702,11 +1708,11 @@ impl App {
             let [w_dir, w_act, w_exp, w_btn] = [56.0, 82.0, 94.0, 76.0];
             // The id column grows with the longest id: ids are never reused, and a wider label
             // than its cell would push Remove under the scroll bar.
-            let digits = listed.iter().map(|r| r.id.to_string().len()).max();
+            let digits = digits(listed.iter().map(|r| r.id).max().unwrap_or(0));
             let font = egui::TextStyle::Body.resolve(ui.style());
             let w_id = ui
                 .painter()
-                .layout_no_wrap("0".repeat(digits.unwrap_or(1)), font, egui::Color32::WHITE)
+                .layout_no_wrap("0".repeat(digits), font, egui::Color32::WHITE)
                 .size()
                 .x
                 .ceil()
@@ -2932,9 +2938,6 @@ mod render_tests {
             .with_size(size)
             .with_theme(theme)
             .with_pixels_per_point(scale)
-            // The real app gets system fallback fonts from eframe (e.g. for the arrow of the
-            // language menu); the harness does not, so draw a box instead of panicking.
-            .allow_missing_glyphs()
             .with_context_setup(|ctx| {
                 install_fonts(ctx);
                 apply_style(ctx);
@@ -3552,6 +3555,13 @@ mod render_tests {
         assert!(a.idle.load(Ordering::Relaxed));
         a.set_idle(false);
         assert!(!a.idle.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn digits_are_those_of_the_written_number() {
+        for n in [0, 1, 9, 10, 99, 100, 12_345, u64::MAX] {
+            assert_eq!(digits(n), n.to_string().len(), "{n}");
+        }
     }
 
     #[test]
