@@ -640,3 +640,9 @@ How to reverse: drop the `OVERDUE` check in `answer_within` (crates/wfp/src/lib.
 - Until the first event the pace stays 1 s: without a cursor the service returns only its newest 500 events, so a rare poll could skip the older ones of a burst for good.
 - The worker wakes the UI with a 30 ms delay, so the messages of one poll share a pass. The 1 s / 5 s timer in `draw` stays (password file D44, countdown, notices).
 - Reverse: make `Poller::poll_list` treat every reply as changed; set `polls` back to a fixed second.
+
+## D64 - Release profile: thin LTO and one codegen unit
+
+- `[profile.release]` sets `codegen-units = 1` and `lto = "thin"`. The three programs shrink by 3-6% (measured before the UI changes of D62/D63 were in the branch); speed was not measured.
+- Unwinding stays on: `wfp`, the tray and the fallback of D62 rely on `catch_unwind`, so no `panic = "abort"`. No `strip`: no measured gain, and it makes a crash harder to analyse.
+Reverse: delete the profile section in `Cargo.toml`.

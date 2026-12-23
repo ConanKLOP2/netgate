@@ -13,3 +13,10 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
+
+# Release size and speed. Unwinding stays on (no panic = "abort"): wfp and
+# the tray rely on catch_unwind to survive a panic. No strip: no measurement
+# yet shows a gain, and stripped binaries make crash analysis harder.
+[profile.release]
+codegen-units = 1
+lto = "thin"

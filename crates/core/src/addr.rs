@@ -10,7 +10,7 @@ use std::str::FromStr;
 /// Most address entries one scope may carry (each becomes a condition of every filter).
 pub const MAX_ADDRS: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AddrSpec {
     Single(IpAddr),
     /// Network address (host bits cleared) and prefix length (0..=32 or 0..=128).
@@ -180,27 +180,62 @@ impl Serialize for AddrSpec {
     }
 }
 
+/// Parses straight from the borrowed text: a list may hold thousands of addresses.
+struct AddrVisitor;
+
+impl de::Visitor<'_> for AddrVisitor {
+    type Value = AddrSpec;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an address, block or range")
+    }
+
+    fn visit_str<E: de::Error>(self, s: &str) -> Result<AddrSpec, E> {
+        s.parse().map_err(E::custom)
+    }
+}
+
 impl<'de> Deserialize<'de> for AddrSpec {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(d)?;
-        s.parse().map_err(de::Error::custom)
+        d.deserialize_str(AddrVisitor)
+    }
+}
+
+/// Not an untagged enum: that would buffer the whole list once more before reading it.
+struct AddrListVisitor;
+
+impl<'de> de::Visitor<'de> for AddrListVisitor {
+    type Value = Vec<AddrSpec>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("null, an address or a list of addresses")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+        Ok(vec![AddrVisitor.visit_str(s)?])
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        // The announced length is only a hint from untrusted input: cap what it reserves.
+        let mut list = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_ADDRS));
+        while let Some(a) = seq.next_element()? {
+            list.push(a);
+        }
+        Ok(list)
     }
 }
 
 /// Reads `null`, one address string (the first file format) or a list of them.
 pub fn deserialize_addr_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<AddrSpec>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum One {
-        Null(()),
-        Single(AddrSpec),
-        Many(Vec<AddrSpec>),
-    }
-    Ok(match One::deserialize(d)? {
-        One::Null(()) => Vec::new(),
-        One::Single(a) => vec![a],
-        One::Many(v) => v,
-    })
+    d.deserialize_any(AddrListVisitor)
 }
 
 #[cfg(test)]
@@ -299,7 +334,71 @@ mod tests {
         assert_eq!(get("null").unwrap(), vec![]);
         assert_eq!(get(r#""1.2.3.4""#).unwrap().len(), 1);
         assert_eq!(get(r#"["1.2.3.4","10.0.0.0/8"]"#).unwrap().len(), 2);
+        assert_eq!(get("[]").unwrap(), vec![]);
+        // An escaped string cannot be borrowed from the input; it reads the same.
+        assert_eq!(
+            get(r#""1.2.3.\u0034""#).unwrap(),
+            get(r#""1.2.3.4""#).unwrap()
+        );
         assert!(get(r#"["1.2.3.4","nope"]"#).is_err());
-        assert!(get("5").is_err());
+        for bad in [
+            "5",
+            "true",
+            "{}",
+            r#""nope""#,
+            "[5]",
+            "[null]",
+            r#"[["1.2.3.4"]]"#,
+        ] {
+            assert!(get(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// `Request` and `Response` are internally tagged, so serde hands the list over from its own
+    /// buffer and not from the JSON reader.
+    #[test]
+    fn address_lists_read_the_same_through_rules_and_tagged_messages() {
+        use crate::proto::{Request, Response};
+        use serde_json::{json, Value};
+
+        let one: AddrSpec = "1.2.3.4".parse().unwrap();
+        let net: AddrSpec = "10.0.0.0/8".parse().unwrap();
+        let rule = crate::blocklist::rules_for("bl.t", &[one]).remove(0);
+        let cases: [(Value, Option<Vec<AddrSpec>>); 6] = [
+            (Value::Null, Some(vec![])),
+            (json!("1.2.3.4"), Some(vec![one])),
+            (json!(["1.2.3.4", "10.0.0.0/8"]), Some(vec![one, net])),
+            (json!([]), Some(vec![])),
+            (json!(["1.2.3.4", "nope"]), None),
+            (json!(5), None),
+        ];
+        for (value, want) in cases {
+            let mut raw = serde_json::to_value(&rule).unwrap();
+            raw["scope"]["remote_addr"] = value.clone();
+            raw["scope"]["local_addr"] = value.clone();
+            let request = json!({"cmd": "add", "rule": raw}).to_string();
+            let response =
+                json!({"status": "state", "mode": rule_mode(), "rules": [raw]}).to_string();
+
+            let direct = serde_json::from_str::<crate::Rule>(&raw.to_string()).ok();
+            let added = match serde_json::from_str::<Request>(&request) {
+                Ok(Request::Add { rule }) => Some(rule),
+                Ok(other) => panic!("{other:?}"),
+                Err(_) => None,
+            };
+            let listed = match serde_json::from_str::<Response>(&response) {
+                Ok(Response::State { mut rules, .. }) => Some(rules.remove(0)),
+                Ok(other) => panic!("{other:?}"),
+                Err(_) => None,
+            };
+            for got in [direct, added, listed] {
+                let got = got.map(|r| (r.scope.remote_addr, r.scope.local_addr));
+                assert_eq!(got, want.clone().map(|w| (w.clone(), w)), "{value}");
+            }
+        }
+    }
+
+    fn rule_mode() -> serde_json::Value {
+        serde_json::to_value(crate::Mode::BlockList).unwrap()
     }
 }

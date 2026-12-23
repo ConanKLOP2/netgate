@@ -898,6 +898,8 @@ fn import(args: &[String]) -> Request {
     };
     let text = read_import_file(file).unwrap_or_else(|m| die(m));
     let rules = import_rules(&text, now_secs()).unwrap_or_else(|e| die(e));
+    // Not needed once parsed.
+    drop(text);
     let req = Request::Import { rules };
     match serde_json::to_string(&req) {
         Ok(j) if j.len() < MAX_REQUEST => req,
