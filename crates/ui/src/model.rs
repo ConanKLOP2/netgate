@@ -120,22 +120,63 @@ pub fn event_to_row(e: &LoggedEvent, utc_offset_secs: i64) -> LogRow {
 }
 
 /// Case-insensitive substring filter over app, protocol, remote, time and kind (neutral and
-/// localized name). Empty filter keeps all.
-pub fn row_matches(row: &LogRow, filter: &str, lang: Lang) -> bool {
-    let f = filter.trim().to_lowercase();
-    if f.is_empty() {
-        return true;
+/// localized name). Prepared once for a whole pass over the rows: the filter is trimmed and
+/// lower-cased, and so are the names of each kind.
+struct Matcher {
+    needle: String,
+    drop_names: (String, String),
+    allow_names: (String, String),
+}
+
+impl Matcher {
+    /// `None` for an empty filter, which keeps every row without allocating.
+    fn new(filter: &str, lang: Lang) -> Option<Self> {
+        let f = filter.trim();
+        if f.is_empty() {
+            return None;
+        }
+        let names = |k: EventKind| {
+            (
+                kind_label(k).to_lowercase(),
+                i18n::tr(lang, kind_key(k)).to_lowercase(),
+            )
+        };
+        Some(Self {
+            needle: f.to_lowercase(),
+            drop_names: names(EventKind::Drop),
+            allow_names: names(EventKind::Allow),
+        })
     }
-    [
-        row.app.as_str(),
-        row.proto.as_str(),
-        row.remote.as_str(),
-        kind_label(row.kind),
-        i18n::tr(lang, kind_key(row.kind)),
-        row.time.as_str(),
-    ]
-    .iter()
-    .any(|s| s.to_lowercase().contains(&f))
+
+    fn matches(&self, row: &LogRow) -> bool {
+        let (neutral, localized) = match row.kind {
+            EventKind::Drop => &self.drop_names,
+            EventKind::Allow => &self.allow_names,
+        };
+        [
+            row.app.as_str(),
+            row.proto.as_str(),
+            row.remote.as_str(),
+            row.time.as_str(),
+        ]
+        .iter()
+        .any(|s| contains_lowered(s, &self.needle))
+            || neutral.contains(&self.needle)
+            || localized.contains(&self.needle)
+    }
+}
+
+/// Whether `hay` contains `needle` once both are lower-cased. `needle` must already be
+/// lower-cased and non-empty. ASCII on both sides skips the allocation; anything else takes
+/// the full Unicode path, so the result is the same as lowering `hay` first.
+fn contains_lowered(hay: &str, needle: &str) -> bool {
+    if hay.is_ascii() && needle.is_ascii() {
+        hay.as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        hay.to_lowercase().contains(needle)
+    }
 }
 
 /// Bounded log with a pause switch: while paused, new rows wait and appear on resume.
@@ -179,10 +220,11 @@ impl LogBuffer {
 
     /// Rows matching `filter`, newest first.
     pub fn filtered<'a>(&'a self, filter: &'a str, lang: Lang) -> impl Iterator<Item = &'a LogRow> {
+        let matcher = Matcher::new(filter, lang);
         self.rows
             .iter()
             .rev()
-            .filter(move |r| row_matches(r, filter, lang))
+            .filter(move |r| matcher.as_ref().is_none_or(|m| m.matches(r)))
     }
 }
 
@@ -662,19 +704,34 @@ pub struct GroupInfo {
 /// The groups the rules name (ignoring ASCII case), sorted by name.
 pub fn groups(rules: &[Rule], disabled_groups: &[String]) -> Vec<GroupInfo> {
     let mut found: BTreeMap<String, GroupInfo> = BTreeMap::new();
+    // The lower-cased key of the previous rule's name, reused while the name repeats.
+    let mut key = String::new();
+    let mut key_of: Option<&str> = None;
     for rule in rules {
         let Some(name) = rule.group.as_deref() else {
             continue;
         };
+        if key_of != Some(name) {
+            key.clear();
+            key.push_str(name);
+            key.make_ascii_lowercase();
+            key_of = Some(name);
+        }
+        if !found.contains_key(key.as_str()) {
+            found.insert(
+                key.clone(),
+                GroupInfo {
+                    name: name.to_string(),
+                    rules: 0,
+                    enabled: !is_off(name, disabled_groups),
+                    addresses: 0,
+                    program_rules: 0,
+                },
+            );
+        }
         let g = found
-            .entry(name.to_ascii_lowercase())
-            .or_insert_with(|| GroupInfo {
-                name: name.to_string(),
-                rules: 0,
-                enabled: !is_off(name, disabled_groups),
-                addresses: 0,
-                program_rules: 0,
-            });
+            .get_mut(key.as_str())
+            .expect("the group was inserted above");
         g.rules += 1;
         if rule.app == AppId::Any {
             g.addresses = g.addresses.saturating_add(rule.scope.remote_addr.len());
@@ -716,6 +773,10 @@ mod tests {
             },
             cause: None,
         }
+    }
+
+    fn row_matches(row: &LogRow, filter: &str, lang: Lang) -> bool {
+        Matcher::new(filter, lang).is_none_or(|m| m.matches(row))
     }
 
     fn rule_for(p: &str) -> Rule {
@@ -1092,6 +1153,47 @@ mod tests {
             .map(|g| (g.name.as_str(), g.rules, g.enabled))
             .collect();
         assert_eq!(seen, [("Games", 2, false), ("work", 1, true)]);
+    }
+
+    #[test]
+    fn groups_repeated_and_interleaved_spellings() {
+        let named = |path: &str, group: &str| {
+            let mut r = rule_for(path);
+            r.group = Some(group.into());
+            r
+        };
+        let rules = [
+            named(r"C:\a.exe", "Games"),
+            named(r"C:\b.exe", "Games"),
+            named(r"C:\c.exe", "work"),
+            named(r"C:\d.exe", "GAMES"),
+            named(r"C:\e.exe", "GAMES"),
+            named(r"C:\f.exe", "Games"),
+        ];
+        let g = groups(&rules, &[]);
+        let seen: Vec<_> = g.iter().map(|g| (g.name.as_str(), g.rules)).collect();
+        assert_eq!(seen, [("Games", 5), ("work", 1)]);
+    }
+
+    #[test]
+    fn filter_ignores_case_and_accents_only_as_lowercase() {
+        let row = event_to_row(&ev(1, Some("ÉCOLE.exe"), EventKind::Drop, 0), 0);
+        assert!(row_matches(&row, "école", Lang::En));
+        assert!(row_matches(&row, "ÉCOLE", Lang::En));
+        assert!(!row_matches(&row, "ecole", Lang::En), "no accent folding");
+        assert!(row_matches(&row, "drop", Lang::Vi), "neutral kind name");
+        assert!(row_matches(&row, "CHẶN", Lang::Vi), "localized kind name");
+        assert!(!row_matches(&row, "allow", Lang::Vi));
+        assert!(row_matches(&row, "  TCP ", Lang::En), "trimmed and cased");
+        // A Kelvin sign lower-cases to an ASCII 'k', so it must still match.
+        let kelvin = LogRow {
+            app: "\u{212A}elvin.exe".into(),
+            ..row.clone()
+        };
+        assert!(row_matches(&kelvin, "kelvin", Lang::En));
+        assert!(contains_lowered("abcDEF", "cde"));
+        assert!(!contains_lowered("ab", "abc"));
+        assert!(contains_lowered("İstanbul", "i̇s"));
     }
 
     fn list(group: &str, n: usize) -> Vec<Rule> {
