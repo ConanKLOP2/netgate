@@ -22,6 +22,7 @@ use std::fmt;
 use std::mem::zeroed;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard};
 pub use target::Target;
 use target::{prepare, AppIdBlob, Prepared};
@@ -189,6 +190,28 @@ struct Lookup {
     given_up: AtomicBool,
 }
 
+/// Held by the lookup thread while it works. Dropping it records that the lookup is over, also
+/// when it ends in a panic, so that a given-up one cannot keep its path refused.
+struct Running {
+    path: String,
+    lookup: Arc<Lookup>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut map = overdue();
+        self.lookup.done.store(true, Ordering::SeqCst);
+        if self.lookup.given_up.load(Ordering::SeqCst) {
+            if let Some(n) = map.get_mut(&self.path) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    map.remove(&self.path);
+                }
+            }
+        }
+    }
+}
+
 /// `work`, the lookup of `path`, on a thread of its own and given up after `limit`. Lookups that
 /// are merely running at the same time do not disturb each other.
 fn answer_within<T: Send + 'static>(
@@ -202,30 +225,26 @@ fn answer_within<T: Send + 'static>(
         ));
     }
     let lookup = Arc::new(Lookup::default());
-    let theirs = Arc::clone(&lookup);
-    let owned = path.to_string();
+    let running = Running {
+        path: path.to_string(),
+        lookup: Arc::clone(&lookup),
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .spawn(move || {
+            let running = running;
             let result = work();
-            {
-                let mut map = overdue();
-                theirs.done.store(true, Ordering::SeqCst);
-                if theirs.given_up.load(Ordering::SeqCst) {
-                    if let Some(n) = map.get_mut(&owned) {
-                        *n = n.saturating_sub(1);
-                        if *n == 0 {
-                            map.remove(&owned);
-                        }
-                    }
-                }
-            }
+            drop(running);
             let _ = tx.send(result);
         })
         .map_err(|e| WfpError::Path(e.to_string()))?;
     match rx.recv_timeout(limit) {
         Ok(r) => r.map_err(|e| WfpError::Path(e.to_string())),
-        Err(_) => {
+        // The thread ended without an answer: nothing is stuck, the next call may try again.
+        Err(RecvTimeoutError::Disconnected) => {
+            Err(WfpError::Path("the lookup of the path failed".into()))
+        }
+        Err(RecvTimeoutError::Timeout) => {
             let mut map = overdue();
             if !lookup.done.load(Ordering::SeqCst) {
                 lookup.given_up.store(true, Ordering::SeqCst);
@@ -1247,6 +1266,34 @@ mod tests {
             std::thread::yield_now();
         };
         assert_eq!(again.unwrap(), 4);
+    }
+
+    #[test]
+    fn a_lookup_that_panics_does_not_leave_its_path_refused() {
+        let path = r"C:\panicking\lookup.exe";
+        let long = std::time::Duration::from_secs(30);
+        // `resume_unwind` unwinds like a panic but does not print one into the test output.
+        let failed = answer_within::<u8>(path, long, || std::panic::resume_unwind(Box::new(())));
+        assert!(failed.unwrap_err().to_string().contains("failed"));
+        assert_eq!(answer_within(path, long, || Ok(1)).unwrap(), 1);
+        // The same after it was given up.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let short = std::time::Duration::from_millis(50);
+        let given_up = answer_within::<u8>(path, short, move || {
+            let _ = held.recv();
+            std::panic::resume_unwind(Box::new(()))
+        });
+        assert!(given_up.unwrap_err().to_string().contains("did not answer"));
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + long;
+        let again = loop {
+            let got = answer_within(path, long, || Ok(2));
+            if got.is_ok() || std::time::Instant::now() > deadline {
+                break got;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(again.unwrap(), 2);
     }
 
     #[test]
