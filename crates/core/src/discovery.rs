@@ -34,7 +34,8 @@ const MAX_FILE: u64 = 1024 * 1024;
 const KEPT_FOR_SECS: u64 = 60;
 /// Shortest time between two saves of what was observed, when a program came or went.
 pub const SAVE_EVERY_SECS: u64 = 60;
-/// The same when only counts and times changed: a crash costs at most these.
+/// The same when only counts and times changed: a crash costs at most these, unless a save failed
+/// just before (it is tried again after [`SAVE_EVERY_SECS`]).
 pub const COUNTS_EVERY_SECS: u64 = 600;
 const FILE_VERSION: u32 = 1;
 
@@ -80,9 +81,8 @@ pub struct AppBook {
     evicted: u64,
     dirty: bool,
     /// The change that is not on disk is one of the programs listed, not only of their counts.
+    /// Also set after a failed save, whatever it carried.
     set_changed: bool,
-    /// The text taken last carried such a change.
-    taken_set: bool,
     /// Something the user asked for is not on disk yet: save without waiting.
     urgent: bool,
     /// The text taken last carried such a change.
@@ -307,7 +307,6 @@ impl AppBook {
         };
         let text = serde_json::to_string(&file).ok()?;
         self.dirty = false;
-        self.taken_set = self.set_changed;
         self.set_changed = false;
         self.taken_urgent = self.urgent;
         self.urgent = false;
@@ -315,10 +314,11 @@ impl AppBook {
         Some(text)
     }
 
-    /// A save failed. A change the user asked for is tried again after a few seconds.
+    /// A save failed. A change the user asked for is tried again after a few seconds, anything
+    /// else within [`SAVE_EVERY_SECS`]: counts have waited long enough already.
     pub fn save_failed(&mut self) {
         self.dirty = true;
-        self.set_changed |= self.taken_set;
+        self.set_changed = true;
         self.urgent |= self.taken_urgent;
         self.retry_at = self.saved_at.saturating_add(RETRY_AFTER_SECS);
     }
@@ -677,6 +677,42 @@ mod tests {
         let retry = 2000 + 2 * SAVE_EVERY_SECS;
         assert_eq!(b.take_save(retry - 1), None);
         assert!(b.take_save(retry).is_some());
+    }
+
+    #[test]
+    fn a_failed_save_of_counts_is_retried_within_a_minute() {
+        let mut b = on();
+        b.record_sighting(r"C:\a.exe", Sighting::Connected, 1000);
+        assert!(b.take_save(1000).is_some());
+        b.record_sighting(r"C:\a.exe", Sighting::Connected, 1001);
+        let failed = 1000 + COUNTS_EVERY_SECS;
+        assert_eq!(b.take_save(failed - 1), None);
+        assert!(b.take_save(failed).is_some());
+        b.save_failed();
+        assert_eq!(b.take_save(failed + SAVE_EVERY_SECS - 1), None);
+        let saved = failed + SAVE_EVERY_SECS;
+        assert!(b.take_save(saved).is_some());
+        // Once a save went through, counts wait for their own pace again.
+        b.record_sighting(r"C:\a.exe", Sighting::Connected, saved + 1);
+        assert_eq!(b.take_save(saved + COUNTS_EVERY_SECS - 1), None);
+        assert!(b.take_save(saved + COUNTS_EVERY_SECS).is_some());
+    }
+
+    #[test]
+    fn the_list_is_kept_and_cleaned_while_tracking_is_off() {
+        let mut b = on();
+        b.record_sighting(r"C:\a.exe", Sighting::Connected, 1);
+        b.record_sighting(r"C:\b.exe", Sighting::Connected, 1);
+        b.set_tracking(false);
+        let paths = |b: &AppBook, rules: &[Rule]| -> Vec<String> {
+            let v = b.without_rule(rules, 2);
+            v.into_iter().map(|a| a.path).collect()
+        };
+        let ruled = [exe_rule(r"C:\a.exe")];
+        assert_eq!(paths(&b, &[]), [r"C:\a.exe", r"C:\b.exe"]);
+        assert_eq!(paths(&b, &ruled), [r"C:\b.exe"]);
+        b.forget_ruled(&ruled, 2);
+        assert_eq!(paths(&b, &[]), [r"C:\b.exe"]);
     }
 
     #[test]
