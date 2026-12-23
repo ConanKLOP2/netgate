@@ -99,16 +99,27 @@ fn server_is_trusted(_pipe: &std::fs::File) -> Option<bool> {
 
 /// Sends one request and waits for the single reply line. Errors are short human-readable strings.
 pub fn call(req: &Request) -> Result<Response, String> {
-    call_on(PIPE_NAME, req, server_is_trusted)
+    parse_reply(&call_line(req)?)
 }
 
-/// [`call`] on the pipe `name`, judging its server with `trusted`. Separate so that tests can use a
-/// private pipe.
-fn call_on(
+/// [`call`] without reading the reply: the raw line, for a caller that polls and can tell from it
+/// that nothing changed. The server is checked and the length limited on every connection.
+pub fn call_line(req: &Request) -> Result<String, String> {
+    line_on(PIPE_NAME, req, server_is_trusted)
+}
+
+/// The reply in a line of [`call_line`].
+pub fn parse_reply(line: &str) -> Result<Response, String> {
+    serde_json::from_str(line).map_err(|e| format!("bad reply: {e}"))
+}
+
+/// [`call_line`] on the pipe `name`, judging its server with `trusted`. Separate so that tests can
+/// use a private pipe.
+fn line_on(
     name: &str,
     req: &Request,
     trusted: fn(&std::fs::File) -> Option<bool>,
-) -> Result<Response, String> {
+) -> Result<String, String> {
     let mut json = serde_json::to_string(req).map_err(|e| e.to_string())?;
     json.push('\n');
     let mut pipe = None;
@@ -149,7 +160,7 @@ fn call_on(
     let line = read_line_max(&mut BufReader::new(&mut pipe), MAX_REPLY)
         .map_err(|e| e.to_string())?
         .ok_or("service closed the connection")?;
-    serde_json::from_str(&line).map_err(|e| format!("bad reply: {e}"))
+    Ok(line)
 }
 
 #[cfg(all(test, windows))]
@@ -178,6 +189,15 @@ mod tests {
     use windows::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
     };
+
+    /// [`call`] on a private pipe.
+    fn call_on(
+        name: &str,
+        req: &Request,
+        trusted: fn(&File) -> Option<bool>,
+    ) -> Result<Response, String> {
+        parse_reply(&line_on(name, req, trusted)?)
+    }
 
     /// A pipe name nobody else uses: never the one of the real service.
     fn private_name() -> String {
@@ -322,6 +342,22 @@ mod tests {
             serde_json::to_string(&Request::List).unwrap() + "\n"
         );
         assert_eq!(seen.level, Some(SecurityIdentification));
+    }
+
+    #[test]
+    fn the_raw_line_is_the_reply_and_the_server_is_checked_first() {
+        let name = private_name();
+        let server = serve(create(&name, PIPE_ACCESS_DUPLEX), PONG);
+        let line = line_on(&name, &Request::List, |_| Some(true)).unwrap();
+        assert_eq!(line.trim_end(), PONG.trim_end());
+        assert!(is_pong(&parse_reply(&line)));
+        server.join().unwrap();
+
+        let name = private_name();
+        let server = serve(create(&name, PIPE_ACCESS_DUPLEX), PONG);
+        let why = line_on(&name, &Request::List, |_| Some(false)).unwrap_err();
+        assert!(why.contains("it is not the netgate service"), "{why}");
+        assert_eq!(server.join().unwrap().request, "");
     }
 
     #[test]

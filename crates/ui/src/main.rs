@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod elevate;
+mod gpu;
 mod i18n;
 mod lock;
 mod model;
@@ -136,6 +137,11 @@ enum Tab {
     Stats,
 }
 
+/// How many characters the number has when written out.
+fn digits(n: u64) -> usize {
+    n.checked_ilog10().map_or(1, |d| d as usize + 1)
+}
+
 /// State of the pipe connection as last reported by the worker.
 enum Link {
     /// No reply from the worker yet.
@@ -248,7 +254,7 @@ struct App {
     system_lang: Lang,
     lang: Lang,
     settings_path: Option<PathBuf>,
-    /// Shared with the worker: true while the window is minimised (it then polls slowly).
+    /// Shared with the worker: true while the window is minimised or hidden (it then polls slowly).
     idle: Arc<AtomicBool>,
     /// The optional password lock; disabled unless `new` (or a test) opens a record.
     lock: Lock,
@@ -275,8 +281,10 @@ impl App {
         let system_lang = i18n::system_lang();
         let idle = Arc::new(AtomicBool::new(false));
         let stats_shown = Arc::new(AtomicBool::new(false));
+        // A short delay: the messages of one poll make one pass, where a repaint "now" makes two
+        // for each of them.
         let worker = worker::spawn(
-            move || ctx.request_repaint(),
+            move || ctx.request_repaint_after(std::time::Duration::from_millis(30)),
             Arc::clone(&idle),
             Arc::clone(&stats_shown),
         );
@@ -367,13 +375,26 @@ impl App {
 
     /// Tells the worker whether the statistics tab is open (it asks for them only then).
     fn tell_stats_shown(&self) {
-        self.stats_shown
-            .store(self.tab == Tab::Stats, Ordering::Relaxed);
+        self.tell_worker(&self.stats_shown, self.tab == Tab::Stats);
     }
 
-    /// Tells the worker whether the window is minimised (it then polls slowly).
-    fn set_idle(&self, minimised: bool) {
-        self.idle.store(minimised, Ordering::Relaxed);
+    /// Tells the worker whether the window is out of sight (it then polls slowly). `logic` and
+    /// `draw` must agree on the answer: each change wakes the worker.
+    fn watch_idle(&self, ctx: &egui::Context) {
+        let minimised = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.set_idle(minimised || self.hidden);
+    }
+
+    fn set_idle(&self, idle: bool) {
+        self.tell_worker(&self.idle, idle);
+    }
+
+    /// Sets a flag that the worker reads when it wakes, and wakes it if that is news. Not through
+    /// [`App::send`]: a nudge gets no answer to wait for.
+    fn tell_worker(&self, flag: &AtomicBool, value: bool) {
+        if flag.swap(value, Ordering::Relaxed) != value {
+            let _ = self.worker.tx.send(Cmd::Nudge);
+        }
     }
 
     fn t(&self, key: Key) -> &'static str {
@@ -957,10 +978,10 @@ impl App {
                 }
                 Msg::Events(events) => {
                     let offset = local_utc_offset_secs();
+                    let held = self.held_rules();
                     for e in &events {
                         self.seen.record(e);
                         self.log.push(model::event_to_row(e, offset));
-                        let held = self.held_rules();
                         if let Some(b) = self.notifier.consider(e, &self.rules, &held, now_secs()) {
                             self.report_blocked(b);
                         }
@@ -1087,7 +1108,8 @@ impl App {
 
     fn language_menu(&mut self, ui: &mut egui::Ui) {
         let mut choice = None;
-        ui.menu_button(format!("{} ▾", self.t(Key::LangMenu)), |ui| {
+        // Segoe UI, which we load, has this arrow; a smaller one would search the system fonts.
+        ui.menu_button(format!("{} ▼", self.t(Key::LangMenu)), |ui| {
             for s in LangSetting::ALL {
                 let name = match s {
                     LangSetting::Auto => self.t(Key::LangAuto),
@@ -1686,11 +1708,11 @@ impl App {
             let [w_dir, w_act, w_exp, w_btn] = [56.0, 82.0, 94.0, 76.0];
             // The id column grows with the longest id: ids are never reused, and a wider label
             // than its cell would push Remove under the scroll bar.
-            let digits = listed.iter().map(|r| r.id.to_string().len()).max();
+            let digits = digits(listed.iter().map(|r| r.id).max().unwrap_or(0));
             let font = egui::TextStyle::Body.resolve(ui.style());
             let w_id = ui
                 .painter()
-                .layout_no_wrap("0".repeat(digits.unwrap_or(1)), font, egui::Color32::WHITE)
+                .layout_no_wrap("0".repeat(digits), font, egui::Color32::WHITE)
                 .size()
                 .x
                 .ceil()
@@ -2558,7 +2580,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // A minimised window runs only this: keep the worker's flag right and its channel empty.
         let minimised = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        self.set_idle(minimised || self.hidden);
+        self.watch_idle(ctx);
         self.drain();
         self.tray_events(ctx);
         self.hide_when_minimised(ctx, minimised);
@@ -2579,7 +2601,7 @@ impl eframe::App for App {
 impl App {
     /// One frame of the whole window (apart from `eframe::App::ui` so tests can draw it too).
     fn draw(&mut self, ui: &mut egui::Ui) {
-        self.set_idle(ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false)));
+        self.watch_idle(ui.ctx());
         self.drain();
         // Keep the remaining-minutes text fresh even without worker messages; tick every second
         // while the allow-list countdown runs, a button is armed or a new state is awaited.
@@ -2730,18 +2752,24 @@ fn main() -> eframe::Result {
         elevate::relaunch();
         return Ok(());
     }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("netgate")
-            .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([820.0, 480.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "netgate",
-        options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
-    )
+    gpu::run(|wgpu_options, created| {
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("netgate")
+                .with_inner_size([1100.0, 700.0])
+                .with_min_inner_size([820.0, 480.0]),
+            wgpu_options,
+            ..Default::default()
+        };
+        eframe::run_native(
+            "netgate",
+            options,
+            Box::new(|cc| {
+                created.set(true);
+                Ok(Box::new(App::new(cc)))
+            }),
+        )
+    })
 }
 
 /// Headless rendering of every screen with fake state: layout assertions always run; PNG snapshots
@@ -2910,9 +2938,6 @@ mod render_tests {
             .with_size(size)
             .with_theme(theme)
             .with_pixels_per_point(scale)
-            // The real app gets system fallback fonts from eframe (e.g. for the arrow of the
-            // language menu); the harness does not, so draw a box instead of panicking.
-            .allow_missing_glyphs()
             .with_context_setup(|ctx| {
                 install_fonts(ctx);
                 apply_style(ctx);
@@ -3223,7 +3248,7 @@ mod render_tests {
     }
 
     /// A connected window on an empty lock folder, and the commands it sends.
-    fn unlocked_on(dir: &lock::TestDir) -> (App, std::sync::mpsc::Receiver<Cmd>) {
+    fn unlocked_on(dir: &lock::TestDir) -> (App, worker::Commands) {
         let (worker, _tx, cmds) = worker::detached();
         let mut a = connected(Lang::En);
         a.worker = worker;
@@ -3533,6 +3558,38 @@ mod render_tests {
     }
 
     #[test]
+    fn digits_are_those_of_the_written_number() {
+        for n in [0, 1, 9, 10, 99, 100, 12_345, u64::MAX] {
+            assert_eq!(digits(n), n.to_string().len(), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_window_nudges_the_worker_once_and_not_in_every_pass() {
+        use eframe::App as _;
+        let (worker, _tx, cmds) = worker::detached();
+        let mut a = connected(Lang::En);
+        a.worker = worker;
+        let mut h = harness(BIG, a);
+        let ctx = h.ctx.clone();
+        let mut frame = eframe::Frame::_new_kittest();
+        // Hidden behind the icon, but not minimised as egui sees it: the two answers differ.
+        for (hidden, nudges) in [(false, 0), (true, 1), (false, 1)] {
+            h.state_mut().hidden = hidden;
+            for _ in 0..3 {
+                h.state_mut().logic(&ctx, &mut frame);
+                h.run_steps(1);
+            }
+            assert_eq!(cmds.nudges(), nudges, "hidden: {hidden}");
+            assert_eq!(h.state().idle.load(Ordering::Relaxed), hidden);
+            assert_eq!(h.state().in_flight.get(), 0, "a nudge is not waited for");
+        }
+        h.state_mut().tab = Tab::Stats;
+        h.run_steps(3);
+        assert_eq!(cmds.nudges(), 1, "the statistics are wanted now");
+    }
+
+    #[test]
     fn rules_tab_fits_at_both_sizes() {
         for (n, size) in [("rules_big", BIG), ("rules_min", MIN)] {
             check(n, connected(Lang::En), size);
@@ -3651,11 +3708,7 @@ mod render_tests {
     }
 
     /// A connected, tracking app whose commands and messages the test can see.
-    fn wired() -> (
-        App,
-        std::sync::mpsc::Sender<Msg>,
-        std::sync::mpsc::Receiver<Cmd>,
-    ) {
+    fn wired() -> (App, std::sync::mpsc::Sender<Msg>, worker::Commands) {
         let (worker, tx, rx) = worker::detached();
         let mut a = tracking(Lang::En);
         a.worker = worker;
